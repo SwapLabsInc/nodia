@@ -86,13 +86,13 @@ export function container(target: Handle<'docker'>, id: string): Provider {
       run('start', key)
       execute(cmd('exec', '-i', key, '/bin/sh', '-c', checkout), { input: seed })
     },
-    async command(script) {
+    async command(script, tty = script === undefined) {
       const { key, state } = inspect()
       if (state !== 'running') throw new Error('Run nodia resume first.')
       return cmd(
         'exec',
         '-i',
-        ...(script === undefined && process.stdin.isTTY ? ['-t'] : []),
+        ...(tty && process.stdin.isTTY ? ['-t'] : []),
         key,
         '/bin/sh',
         ...(script === undefined ? [] : ['-c', script])

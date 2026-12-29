@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { basename } from 'node:path'
+import { scheduleSync } from '../access/owner/schedule'
 import { Fault } from '../errors'
 import { git } from '../seed-plan'
 import { manifest } from './config'
 import { container, dockerTarget } from './docker'
 import { luxor, luxorTarget } from './luxor'
-import { execute, withSeed, type Provider } from './provider'
+import { execute, withSeed, word, type Provider } from './provider'
 import { inventory, locked, lookup, remove, save, type Entry, type Target } from './registry'
 import type { PortableRequest, Up } from './schema'
 import { bareMetal, sshTarget } from './ssh'
@@ -129,6 +130,12 @@ export function selected(name: string, expected?: string) {
 export async function portable(request: PortableRequest) {
   if (request.method === 'providers.list') return providers
   if (request.method === 'portable.list') return inventory().map(summary)
+  const result = await act(request)
+  scheduleSync()
+  return result
+}
+
+async function act(request: PortableRequest) {
   if (!('name' in request)) throw new Fault('invalid_request')
   return locked(request.name, async () => {
     if (request.method === 'portable.up') return up(request)
@@ -153,6 +160,25 @@ export async function portable(request: PortableRequest) {
     save(entry)
     return summary(entry)
   })
+}
+
+// Builds one noninteractive command after the provider has checked that the workspace is ours.
+export function guestCommand(name: string, expected: string, script: string) {
+  return locked(name, async () => backend(selected(name, expected)).command(script))
+}
+
+export async function runInteractive(
+  named: string | undefined,
+  script: (workspace: string, quote: (word: string) => string) => string
+) {
+  const name = named ?? defaultName()
+  const cmd = await locked(name, async () => {
+    const entry = selected(name)
+    if (!named && entry.project !== projectRoot())
+      throw new Error('This name belongs to another project. Use --name to select it explicitly.')
+    return backend(entry).command(script(entry.workspaceId, word), true)
+  })
+  return execute(cmd, { interactive: true }).code
 }
 
 export async function run(name: string, expected: string, script?: string) {

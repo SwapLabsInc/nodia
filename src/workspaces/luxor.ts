@@ -30,7 +30,7 @@ export function luxor(handle: Handle<'luxor'>, workspaceId: string, size?: strin
       if (ready.workspaceId !== workspaceId) throw new Error('Unexpected Luxor workspace identity.')
       handle.instance = ready.instanceId
     },
-    async command(script) {
+    async command(script, tty = script === undefined) {
       const { ssh: connection, directory } = await call({
         method: 'workspace.connect',
         ...current()
@@ -43,7 +43,7 @@ export function luxor(handle: Handle<'luxor'>, workspaceId: string, size?: strin
             quote(directory) +
             ' && ' +
             (script === undefined ? 'exec /bin/sh -i' : 'exec /bin/sh -c ' + word(script)),
-          script === undefined,
+          tty,
           [
             '-F',
             'none',

@@ -1,5 +1,6 @@
 import { launchSetup, configureAcceleration, updateRelay } from './launch'
 import { access } from './access/owner'
+import { scheduleSync } from './access/owner/schedule'
 import { portable } from './workspaces/service'
 import { request, type Login } from './contract'
 import { z } from 'zod'
@@ -24,6 +25,12 @@ export type WorkspaceCommand = {
 type Workspace = (input: WorkspaceCommand) => Promise<unknown>
 
 async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
+  // Phones learn about it afterwards. The caller never waits for that and never sees it fail.
+  async function changed(input: WorkspaceCommand) {
+    const result = await workspace(input)
+    scheduleSync()
+    return result
+  }
   switch (r.method) {
     case 'providers.list':
     case 'portable.list':
@@ -104,7 +111,7 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
       if (r.method === 'workspace.create') {
         const size = resources(r.size)
         if (r.setup) await launchSetup(r.setup.approval, r.size)
-        return workspace({
+        return changed({
           mode: 'create',
           name,
           size,
@@ -114,11 +121,12 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
         })
       }
       if (r.method === 'workspace.cancel')
-        return workspace({ mode: 'destroy', name, operationId: r.operationId })
+        return changed({ mode: 'destroy', name, operationId: r.operationId })
       if (r.method === 'checkpoint.list' || r.method === 'checkpoint.remove')
         return workspace({ mode: r.method, name, ref: 'ref' in r ? r.ref : undefined })
       const [boxId, sandboxId] = r.expected.split('.')
-      return workspace({
+      const lifecycle = ['workspace.pause', 'workspace.resume', 'workspace.restore', 'workspace.destroy']
+      return (lifecycle.includes(r.method) ? changed : workspace)({
         mode: r.method.replace(/^workspace\./, ''),
         name,
         expected: { boxId, sandboxId },

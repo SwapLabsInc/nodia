@@ -35,7 +35,7 @@ ${checkout}`
         { input: seed }
       )
     },
-    async command(script) {
+    async command(script, tty = script === undefined) {
       return ssh(
         target.host,
         `${owned}
@@ -43,7 +43,7 @@ test ! -L "$base/repo"
 cd "$base/repo"
 set +eu
 ${script ?? 'exec "\${SHELL:-/bin/sh}" -i'}`,
-        script === undefined
+        tty
       )
     },
     async destroy() {

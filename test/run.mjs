@@ -28,6 +28,8 @@ try {
     minifyWhitespace: true,
     legalComments: 'none'
   })
+  const cli = spawnSync(process.execPath, ['build.mjs', join(out, 'cli')], { cwd: root })
+  if (cli.status !== 0) throw new Error('CLI build failed: ' + cli.stderr)
   await build({
     entryPoints: files,
     outdir: out,
@@ -56,7 +58,13 @@ try {
     {
       stdio: 'inherit',
       cwd: root,
-      env: { ...process.env, NODIA_ROOT: root, ORCA_BACKGROUND_LAUNCH: '1', NODIA_TEST_RUNTIME: join(out, 'runtime.cjs') }
+      env: {
+        ...process.env,
+        NODIA_ROOT: root,
+        ORCA_BACKGROUND_LAUNCH: '1',
+        NODIA_TEST_RUNTIME: join(out, 'runtime.cjs'),
+        NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')
+      }
     }
   )
   process.exitCode = run.status ?? 1

@@ -11,7 +11,8 @@ export type Command = { program: 'docker' | 'ssh'; args: string[]; luxorProxy?: 
 export type Provider = {
   seed: 'git' | 'managed'
   create: (manifest: Manifest, seed?: number) => Promise<void>
-  command: (script?: string) => Promise<Command>
+  // `tty` gives a script the terminal that a plain shell gets.
+  command: (script?: string, tty?: boolean) => Promise<Command>
   pause?: () => Promise<void>
   resume?: () => Promise<void>
   destroy: () => Promise<void>

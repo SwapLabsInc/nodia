@@ -52,7 +52,8 @@ export function failure(error: unknown, readOnly: boolean) {
   const code = error instanceof Fault ? error.code : 'failed'
   return {
     code,
-    remediation: remedies[code],
+    // Access faults are written for the person reading them, and never quote a key or a path.
+    remediation: error instanceof Fault && code === 'access' ? error.message : remedies[code],
     retryable: code === 'busy' || (readOnly && code === 'failed')
   }
 }

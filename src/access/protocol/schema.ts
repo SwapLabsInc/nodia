@@ -183,7 +183,12 @@ export const payloads = {
           provider: z.enum(['luxor', 'fake']),
           // Provider identifiers stay inside this envelope. Phones only ever see the target above.
           instance: z.string().regex(/^[\w-]{1,128}\.[\w-]{1,128}$/),
-          account: z.string().regex(/^[a-f0-9]{64}$/),
+          // Hash of the provider account that owned the instance when it was bound. Without it the
+          // authority cannot tell a moved instance from the approved one, and refuses to start it.
+          account: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/)
+            .optional(),
           wake: z.boolean(),
           maxLeaseMs: z.number().int().positive(),
           budgetMs: z.number().int().positive(),
