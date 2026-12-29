@@ -135,6 +135,16 @@ export async function reconcile(client: LuxorSandbox): Promise<Candidate[]> {
     localHub().inventory(AbortSignal.timeout(15000)),
     cloudInventory(client)
   ])
+  const local = localRecords()
+  const names = new Set([
+    ...local.keys(),
+    ...hub.boxes.map((b) => b.name),
+    ...cloud.map((s) => s.name)
+  ])
+  return Array.from(names).flatMap((name) => match(name, local.get(name), hub, cloud))
+}
+
+export function localRecords() {
   const local = new Map<string, Saved>()
   if (existsSync(root)) {
     for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -143,10 +153,5 @@ export async function reconcile(client: LuxorSandbox): Promise<Candidate[]> {
       }
     }
   }
-  const names = new Set([
-    ...local.keys(),
-    ...hub.boxes.map((b) => b.name),
-    ...cloud.map((s) => s.name)
-  ])
-  return Array.from(names).flatMap((name) => match(name, local.get(name), hub, cloud))
+  return local
 }

@@ -1,3 +1,4 @@
+import { Fault } from './errors'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -59,13 +60,14 @@ export function readCredential(): {
 
 export function credentials() {
   const { key } = readCredential()
-  if (!key) throw new Error('Run nodia login tenki to connect your account.')
+  if (!key) throw new Fault('key', 'Run nodia login tenki to connect your account.')
   return key
 }
 
 export function saveCredential(key: string) {
   if (vault('write', key).status !== 0 || vault('read').stdout?.trim() !== key) {
-    throw new Error(
+    throw new Fault(
+      'vault',
       'Could not save the key. Unlock Keychain on macOS or install libsecret-tools and unlock your keyring on Linux.'
     )
   }
@@ -73,7 +75,7 @@ export function saveCredential(key: string) {
 
 export function removeCredential() {
   if (vault('delete').status !== 0)
-    throw new Error('Could not remove the Nodia key. Check your system keyring.')
+    throw new Fault('vault', 'Could not remove the Nodia key. Check your system keyring.')
 }
 
 export async function promptKey(fromPipe: boolean) {

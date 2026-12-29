@@ -1,3 +1,4 @@
+import { Fault } from './errors'
 import { readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -29,8 +30,13 @@ class MissingBox extends Error {}
 export function localHub() {
   const port = Number(process.env.AGENTBOX_RELAY_PORT ?? 8787)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid AgentBox port')
-  const token = readFileSync(join(homedir(), '.agentbox/hub/token'), 'utf8').trim()
-  if (!token) throw new Error('Missing local AgentBox hub token')
+  let token: string
+  try {
+    token = readFileSync(join(homedir(), '.agentbox/hub/token'), 'utf8').trim()
+  } catch {
+    throw new Fault('hub', 'Missing local AgentBox hub token')
+  }
+  if (!token) throw new Fault('hub', 'Missing local AgentBox hub token')
 
   async function api(path: string, body?: object, signal?: AbortSignal) {
     const timeout = AbortSignal.timeout(body && path.startsWith('/boxes/') ? 330000 : 150000)
@@ -44,7 +50,10 @@ export function localHub() {
     if (!body && path.startsWith('/boxes/') && response.status === 404)
       throw new MissingBox('Box not found')
     if (!response.ok)
-      throw new Error(`AgentBox ${path} returned HTTP ${response.status}. Check the local hub.`)
+      throw new Fault(
+        'hub',
+        `AgentBox ${path} returned HTTP ${response.status}. Check the local hub.`
+      )
     const result = await response.json()
     if (!result || typeof result !== 'object' || Array.isArray(result))
       throw new Error('Malformed AgentBox response')
@@ -60,7 +69,7 @@ export function localHub() {
           (p: { id: string; configured: boolean }) => p.id === 'tenki' && p.configured
         )
       ) {
-        throw new Error('Configure the Luxor provider on the local AgentBox hub first')
+        throw new Fault('hub', 'Configure the Luxor provider on the local AgentBox hub first')
       }
     },
     async inventory(signal?: AbortSignal) {

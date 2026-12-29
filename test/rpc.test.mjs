@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+function rpc(request, home) {
+  const proc = spawnSync(process.execPath, ['dist/nodia.cjs', 'rpc'], {
+    input: JSON.stringify({ version: 1, ...request }),
+    encoding: 'utf8',
+    timeout: 5000,
+    env: { HOME: home ?? homedir(), PATH: process.env.PATH }
+  })
+  assert.equal(proc.stderr, '')
+  const response = JSON.parse(proc.stdout)
+  assert.equal(response.version, 1)
+  assert.equal(proc.status, response.ok ? 0 : 1)
+  return response
+}
+
+test('reject incompatible clients and malformed consent before reading credentials', () => {
+  const input = { method: 'setup.prepare', acceptPlugin: true }
+  assert.equal(rpc({ ...input, version: 2 }).error.code, 'unsupported_version')
+  assert.equal(rpc(input).error.code, 'invalid_request')
+  const result = rpc({
+    method: 'auth.login',
+    login: { browser: true, token: 'private-value' },
+    disconnect: false
+  })
+  assert.equal(result.error.code, 'invalid_request')
+  assert(!JSON.stringify(result).includes('private-value'))
+})
+
+test('an old cancellation or instance cannot destroy replacement compute', (t) => {
+  const cache = join(homedir(), '.cache')
+  mkdirSync(cache, { recursive: true })
+  const home = mkdtempSync(join(cache, 'nodia-rpc-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const hub = join(home, '.agentbox', 'hub')
+  mkdirSync(hub, { recursive: true })
+  writeFileSync(join(hub, 'token'), 'unused')
+  const { workspaceId } = rpc({ method: 'workspace.identify', name: 'demo' }, home).result
+  assert.equal(workspaceId, 'ws-2a97516c354b68848cdbd8f5')
+  const dir = join(home, '.nodia', 'nodia-2a97516c354b68848cdbd8f5')
+  mkdirSync(join(home, '.nodia'), { recursive: true })
+  writeFileSync(dir + '.lock', String(process.pid))
+  const cancellation = rpc(
+    { method: 'workspace.cancel', target: { workspaceId }, operationId: 'first' },
+    home
+  )
+  assert.equal(cancellation.error.code, 'busy')
+  assert.equal(cancellation.error.retryable, true)
+  rmSync(dir + '.lock')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'create-operation'), 'second')
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ boxId: 'b', sandboxId: 'new' }))
+  const target = { workspaceId }
+  assert.equal(
+    rpc({ method: 'workspace.destroy', target, expected: 'b.old' }, home).error.code,
+    'stale_instance'
+  )
+  assert.equal(
+    rpc({ method: 'workspace.cancel', target: { name: 'demo' }, operationId: 'first' }, home).error
+      .code,
+    'stale_instance'
+  )
+})

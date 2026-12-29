@@ -1,6 +1,6 @@
 import { SessionNotFoundError } from '@tenkicloud/sandbox'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -10,21 +10,21 @@ import { fleet } from './fleet'
 import { prepare, proxy, withSession } from './ssh'
 import { credentials } from './auth'
 import { onboard } from './setup'
+import { machineName, workspaceId, quote } from './identity'
+import { Fault } from './errors'
+import { rpc, type WorkspaceCommand } from './rpc'
 
 const root = join(homedir(), '.nodia')
-const usage = `nodia status [--json] | doctor | login tenki [--browser | --token-stdin] [--stop-hub] | logout tenki [--stop-hub]
+const usage = `nodia rpc (one v1 request on stdin)
+nodia status [--json] | doctor | login tenki [--browser | --token-stdin] [--stop-hub] | logout tenki [--stop-hub]
 nodia setup [--token-stdin] [--accept-plugin] [--prepare] [--json]
 nodia create NAME [--size small|medium|large]
 nodia ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]
 nodia fleet [--stdin] | attach MACHINE --expect ID`
 
-function quote(path: string) {
-  if (/[\r\n%]/.test(path)) throw new Error('Unsupported path in SSH proxy')
-  return "'" + path.replaceAll("'", "'\\''") + "'"
-}
-
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
+  if (mode === 'rpc') return rpc(workspace, arg !== undefined)
   if (mode === 'fleet') {
     if (options.length || (arg && arg !== '--stdin')) throw new Error(usage)
     return fleet(arg === '--stdin')
@@ -47,13 +47,23 @@ async function main([mode, arg, ...options]: string[]) {
     if (extra.length) throw new Error('Invalid workspace ID')
     expected = { boxId: id(box), sandboxId: id(sandbox) }
   }
-  const hash = createHash('sha256').update(id(arg)).digest('hex').slice(0, 24)
-  const name = mode === 'attach' ? arg : 'nodia-' + hash
+  const name = mode === 'attach' ? arg : machineName(arg)
   if (!isNodiaName(name) || (mode === 'attach' && !expected)) throw new Error(usage)
+  const result = await workspace({ mode, name, expected, size })
+  if (result) console.log(JSON.stringify(result))
+}
+
+async function workspace({ mode, name, expected, size, operationId }: WorkspaceCommand) {
   const dir = join(root, name)
+  const operation = join(dir, 'create-operation')
   const key = join(dir, 'identity')
   const state = join(dir, 'state.json')
-  const prefix = [process.execPath, process.argv[1]].map(quote).join(' ')
+  const prefix = [process.execPath, process.argv[1]]
+    .map((path) => {
+      if (path.includes('%')) throw new Error('Unsupported path in SSH proxy')
+      return quote(path)
+    })
+    .join(' ')
   function target(sandboxId: string) {
     return {
       host:
@@ -65,20 +75,22 @@ async function main([mode, arg, ...options]: string[]) {
     }
   }
   function ready(boxId: string, sandboxId: string) {
-    console.log(
-      JSON.stringify({
-        id: boxId + '.' + sandboxId,
-        directory: '/workspace',
-        ssh: target(sandboxId)
-      })
-    )
+    return {
+      workspaceId: workspaceId(name),
+      id: boxId + '.' + sandboxId,
+      instanceId: boxId + '.' + sandboxId,
+      directory: '/workspace',
+      ssh: target(sandboxId)
+    }
   }
   const hub = localHub()
+  if (mode === 'create' || mode === 'destroy') mkdirSync(root, { recursive: true, mode: 0o700 })
   if (mode === 'create') {
-    credentials()
-    await hub.doctor()
-    mkdirSync(root, { recursive: true, mode: 0o700 })
     return exclusive(dir, async () => {
+      if (existsSync(dir))
+        throw new Fault('pending', 'Workspace already exists. Check its inventory.')
+      credentials()
+      await hub.doctor()
       const abort = new AbortController()
       const cancel = () => abort.abort()
       process.once('SIGTERM', cancel)
@@ -88,11 +100,12 @@ async function main([mode, arg, ...options]: string[]) {
       signal.throwIfAborted()
       mkdirSync(dir, { mode: 0o700 })
       const pendingAt = Date.now()
+      if (operationId) writeFileSync(operation, operationId, { mode: 0o600, flag: 'wx' })
       saveState(dir, { pendingAt })
       let jobId: string | undefined
       let boxId: string | undefined
       try {
-        jobId = await hub.submit(projectId, name, signal, size)
+        jobId = await hub.submit(projectId, name, signal, size ?? resources())
         saveState(dir, { jobId, pendingAt })
         boxId = await hub.wait(jobId, signal)
         const sandboxId = await hub.box(boxId)
@@ -104,7 +117,10 @@ async function main([mode, arg, ...options]: string[]) {
         return ready(boxId, sandboxId)
       } catch (error) {
         if (!jobId)
-          throw new Error(`Submission status unknown. Check AgentBox for ${name} before retrying.`)
+          throw new Fault(
+            'pending',
+            `Submission status unknown. Check AgentBox for ${name} before retrying.`
+          )
         else if (boxId) await hub.action(boxId, 'destroy')
         else await cancelJob(jobId)
         rmSync(dir, { recursive: true, force: true })
@@ -123,16 +139,25 @@ async function main([mode, arg, ...options]: string[]) {
       throw new Error('Job still running: ' + jobId)
   }
 
-  if (mode === 'destroy' && !existsSync(dir)) {
-    if (expected && (await hub.exists(expected.boxId))) {
-      throw new Error('Missing local state. Check AgentBox before destroying box ' + expected.boxId)
-    }
-    return
-  }
   async function act() {
+    if (mode === 'destroy' && !existsSync(dir)) {
+      if (expected && (await hub.exists(expected.boxId))) {
+        throw new Error(
+          'Missing local state. Check AgentBox before destroying box ' + expected.boxId
+        )
+      }
+      return
+    }
+    if (
+      mode === 'destroy' &&
+      operationId &&
+      (!existsSync(operation) || readFileSync(operation, 'utf8') !== operationId)
+    )
+      throw new Fault('stale_instance')
     const saved = JSON.parse(readFileSync(state, 'utf8'))
     if (saved.pendingAt && !saved.jobId)
-      throw new Error(
+      throw new Fault(
+        'pending',
         `No job ID received. Check AgentBox and Luxor for ${name} before removing its local record.`
       )
     if (mode === 'destroy' && saved.jobId) {
@@ -143,7 +168,7 @@ async function main([mode, arg, ...options]: string[]) {
     const boxId = id(saved.boxId)
     const sandboxId = id(saved.sandboxId)
     if (expected && (expected.boxId !== boxId || expected.sandboxId !== sandboxId))
-      throw new Error('Stale workspace ID')
+      throw new Fault('stale_instance', 'Stale workspace ID')
     if (mode === 'destroy' && !(await hub.exists(boxId))) {
       try {
         const gone = await withSession(sandboxId, async (session) => session.state === 'TERMINATED')
@@ -154,7 +179,9 @@ async function main([mode, arg, ...options]: string[]) {
       }
       return rmSync(dir, { recursive: true, force: true })
     }
-    if ((await hub.box(boxId)) !== sandboxId) throw new Error('AgentBox sandbox changed')
+    if ((await hub.box(boxId)) !== sandboxId)
+      throw new Fault('stale_instance', 'AgentBox sandbox changed')
+    if (mode === 'connect') return ready(boxId, sandboxId)
     if (mode === 'ssh' || mode === 'attach') {
       execFileSync(
         'ssh',

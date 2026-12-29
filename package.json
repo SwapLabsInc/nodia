@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "check:changed": "pnpm build && node --check dist/nodia.cjs && node dist/nodia.cjs --help"
+    "check:changed": "pnpm build && node --check dist/nodia.cjs && node dist/nodia.cjs --help && node --test --test-concurrency=1 test/rpc.test.mjs"
   },
   "dependencies": {
-    "@tenkicloud/sandbox": "1.15.0"
+    "@tenkicloud/sandbox": "1.15.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
