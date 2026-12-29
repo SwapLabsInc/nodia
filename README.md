@@ -17,6 +17,28 @@ node dist/nodia.cjs --help
 To embed the CLI in a project, run `node build.mjs /path/to/output` from this checkout.
 Keep the resulting `nodia.cjs` and Node available for SSH reconnects.
 
+### Optional release image
+
+A trusted release job can use a dedicated Luxor workspace to prepare a clean
+base once per recipe. This incurs builder and storage charges. Install
+`@madarco/agentbox@0.38.0`, `@luxorai/agentbox-provider@0.3.1` and
+`@tenkicloud/sandbox@1.15.0` in an isolated tools directory with
+`npm install --prefix "$TOOLS" --ignore-scripts`. Set `LUXOR_AUTH_TOKEN`
+from a publisher secret for the image step only. Set `NODIA_IMAGE_NAMESPACE`
+to its registry namespace and `NODIA_IMAGE_VISIBILITY` to `private` unless
+the image is intended for other workspaces. Use an empty home directory.
+
+```sh
+node release-image.mjs "$TOOLS" "$RUNNER_TEMP/nodia-image.json"
+node build.mjs dist "$RUNNER_TEMP/nodia-image.json"
+```
+
+The recipe installs generic AgentBox assets and tools. It skips the personal
+configuration upload. The release embeds a verified immutable registry reference.
+Never publish an existing personal base, repository checkout or session checkpoint.
+A verified local base still takes precedence. Without a prebuilt image, the
+client can offer recovery or a separately approved personal build.
+
 AgentBox requires Node 22.15 or later. When the client launches Nodia with
 an older Node, setup checks the installed versions under `~/.nvm/versions/node`
 and runs AgentBox with the newest compatible one. This leaves the shell default
@@ -241,6 +263,14 @@ schemas](src/contract.ts) for all required fields.
 
 - `capabilities` reports the provider, login methods, pause and resume support,
   default size, size catalog with estimated USD per hour, and timing policy.
+  For a signed-in account, `setup.status` can return `launch` with available VM
+  sizes, observed network restrictions and an image choice. Present the plan
+  before creation. Request consent for installation, a paid build or reuse of a
+  discovered image, which can include personal settings. Pass the plan through
+  `workspace.create` as `setup: { approval: launch.approval, acceptPlugin: true, acceptCharges: true }`.
+  Refresh the plan after `plan_changed`. The Node SDK reports progress via
+  `onProgress`. Only the final JSON result goes to stdout.
+
   `setup.status` includes these capabilities, readiness, `nextAction`, and
   whether changing credentials requires disconnecting hub users.
 - `auth.login` accepts `login: {browser: true}` or `login: {token: "..."}`.

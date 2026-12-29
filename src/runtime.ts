@@ -92,7 +92,7 @@ function agentBoxNode() {
 
 function run(
   node: string,
-  code: 'install' | 'provider' | 'hub' | 'image',
+  code: 'install' | 'provider' | 'hub',
   args: string[],
   error: string,
   timeout: number,
@@ -121,23 +121,37 @@ function installed(pkg: string, version: string) {
 }
 
 // Provider 0.3.1 requires the tenki account. Its BASE_IMAGE option selects a registry
-// ref, so only change the default builder request until upstream supports fromBaseImage.
+// ref. Default builds need v1 and prebuilt boxes must use image instead of snapshotId.
 function pinBuilderBase() {
   const entry = join(plugin, 'dist', 'index.js')
   const source = readFileSync(entry, 'utf8')
   const original = '...baseImage ? { image: baseImage } : {},'
   const pinned = '...baseImage ? { image: baseImage } : { fromBaseImage: "v1" },'
-  const upstream = source.replace(pinned, original)
+  const restore = 'name: safeName(req.name),\n        snapshotId,'
+  const lookup = 'const snapshotId = req.snapshot ?? readPreparedState().base?.snapshotId;'
+  const withRegistry = `const nodiaBase = req.snapshot === undefined ? readPreparedState().base : undefined;
+    const snapshotId = req.snapshot ?? nodiaBase?.snapshotId;`
+  const registry = `name: safeName(req.name),
+        ...(nodiaBase?.nodiaRegistry
+          ? { image: nodiaBase.nodiaRegistry } : { snapshotId }),`
+  const upstream = source
+    .replace(pinned, original)
+    .replace(registry, restore)
+    .replace(withRegistry, lookup)
   if (
     createHash('sha256').update(upstream).digest('hex') !==
     '0a0fc2a4852ba534862109153d91bd97b3f51eea305384accc121c13861485f2'
   ) {
     throw new Fault('provider', 'Unexpected Luxor provider build. Check the Nodia runtime.')
   }
-  if (source !== upstream) return
+  const patched = upstream
+    .replace(original, pinned)
+    .replace(restore, registry)
+    .replace(lookup, withRegistry)
+  if (source === patched) return
   const tmp = entry + '.' + randomUUID()
   try {
-    writeFileSync(tmp, upstream.replace(original, pinned), { flag: 'wx', mode: 0o600 })
+    writeFileSync(tmp, patched, { flag: 'wx', mode: 0o600 })
     renameSync(tmp, entry)
   } finally {
     rmSync(tmp, { force: true })
@@ -178,6 +192,10 @@ function install(node: string) {
   )
 }
 
+export function ensureRuntime() {
+  install(agentBoxNode())
+}
+
 export function startHub(key: string) {
   if (livePid())
     throw new Fault('hub', 'A hub is already running. Stop it before setting up Nodia.')
@@ -202,19 +220,6 @@ export function startHub(key: string) {
   const pid = livePid()
   if (!pid) throw new Fault('hub', 'AgentBox did not publish a running hub.')
   writeFileSync(marker, String(pid), { mode: 0o600 })
-}
-
-export function prepareImage(key: string) {
-  const node = agentBoxNode()
-  install(node)
-  run(
-    node,
-    'image',
-    [cli, '--hub', 'local', 'prepare', '--provider', 'tenki', '--yes'],
-    'Image preparation did not finish. Check Luxor and AgentBox before retrying.',
-    1800000,
-    { ...cloud, LUXOR_AUTH_TOKEN: key }
-  )
 }
 
 export async function stopManagedHub() {

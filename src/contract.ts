@@ -39,6 +39,13 @@ export const request = z.discriminatedUnion('method', [
     target,
     operationId: name,
     borrowing: borrowing.optional(),
+    setup: z
+      .strictObject({
+        approval: z.string().regex(/^[a-f0-9]{64}$/),
+        acceptPlugin: z.literal(true),
+        acceptCharges: z.literal(true)
+      })
+      .optional(),
     size: name.optional()
   }),
   z.strictObject({ method: z.literal('checkpoint.list'), target }),

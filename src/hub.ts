@@ -1,5 +1,5 @@
 import { Fault } from './errors'
-import { readFileSync, realpathSync } from 'node:fs'
+import { openSync, closeSync, fstatSync, readSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -23,6 +23,29 @@ function nodiaRows(rows: unknown) {
     (row): row is Record<string, unknown> & { name: string } =>
       (row?.provider === 'tenki' || row?.provider === 'luxor') && isNodiaName(row.name)
   )
+}
+
+function bakeStage(jobId: string) {
+  try {
+    const fd = openSync(join(homedir(), '.agentbox', 'logs', 'queue-' + id(jobId) + '.log'), 'r')
+    try {
+      const size = fstatSync(fd).size
+      const buf = Buffer.alloc(Math.min(size, 16384))
+      const bytes = readSync(fd, buf, 0, buf.length, size - buf.length)
+      const tail = buf.toString('utf8', 0, bytes)
+      if (tail.includes('prepare-tenki: snapshotting')) return 'Saving the base snapshot'
+      if (tail.includes('prepare-tenki: baking ') || tail.includes('prepare-tenki: staging host'))
+        return 'Applying agent configuration'
+      const step = [...tail.matchAll(/prepare-tenki: \[(\d{1,2})\/10\]/g)].at(-1)?.[1]
+      if (step) return 'Installing image components (' + step + '/10)'
+      if (tail.includes('prepare-tenki: uploading')) return 'Uploading AgentBox runtime files'
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    /* Logs are optional. */
+  }
+  return 'Waiting for the image builder'
 }
 
 class MissingBox extends Error {}
@@ -70,6 +93,46 @@ export function localHub() {
         )
       ) {
         throw new Fault('hub', 'Configure the Luxor provider on the local AgentBox hub first')
+      }
+    },
+    async preparation() {
+      const { providers } = await api('/providers', undefined, AbortSignal.timeout(5000))
+      const tenki = Array.isArray(providers) && providers.find((p) => p.id === 'tenki')
+      if (!tenki?.configured) throw new Fault('hub')
+      return tenki.jobId ? id(tenki.jobId) : undefined
+    },
+    async prepareImage(existing: string | undefined, progress: (s: string) => void) {
+      const signal = AbortSignal.timeout(1800000)
+      let last = ''
+      try {
+        const jobId = existing ?? id((await api('/providers/tenki/prepare', {}, signal)).jobId)
+        let missed = 0
+        for (;;) {
+          const job = await api('/jobs/' + id(jobId), undefined, signal).catch(() => undefined)
+          if (!job) {
+            if (++missed > 4) throw new Fault('baking')
+            await delay(2000, undefined, { signal })
+            continue
+          }
+          missed = 0
+          if (job.id !== jobId || job.provider !== 'tenki') throw new Fault('baking')
+          if (job.status === 'done') return
+          if (job.status === 'failed' || job.status === 'cancelled') {
+            throw new Fault(
+              typeof job.error === 'string' && /apt-packages|coding-agents/.test(job.error)
+                ? 'packages'
+                : 'image'
+            )
+          }
+          if (job.status !== 'queued' && job.status !== 'running') throw new Fault('baking')
+          const stage = job.status === 'queued' ? 'Image build queued' : bakeStage(jobId)
+          if (stage !== last) progress(stage)
+          last = stage
+          await delay(2000, undefined, { signal })
+        }
+      } catch (error) {
+        if (error instanceof Fault && error.code !== 'hub') throw error
+        throw new Fault('baking')
       }
     },
     async inventory(signal?: AbortSignal) {

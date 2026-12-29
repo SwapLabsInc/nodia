@@ -1,3 +1,4 @@
+import { createInterface } from 'node:readline'
 import { execFile } from 'node:child_process'
 import { z } from 'zod'
 import { request, refSchema } from './contract'
@@ -115,7 +116,12 @@ export function createClient(transport: Transport) {
 
 export function nodeClient(
   cli: string,
-  options: { cwd?: string; timeoutMs?: number; signal?: AbortSignal } = {}
+  options: {
+    cwd?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+    onProgress?: (line: string) => void
+  } = {}
 ) {
   return createClient(
     (json) =>
@@ -136,6 +142,11 @@ export function nodeClient(
             else resolve({ stdout, code: error ? Number(error.code) : 0 })
           }
         )
+        if (options.onProgress && child.stderr) {
+          createInterface({ input: child.stderr }).on('line', (line) => {
+            if (/^nodia: [A-Za-z0-9 ,.()/]{1,128}$/.test(line)) options.onProgress?.(line.slice(7))
+          })
+        }
         child.stdin?.on('error', () => reject(new Error('Nodia input closed')))
         child.stdin?.end(json)
       })

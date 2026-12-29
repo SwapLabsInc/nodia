@@ -1,3 +1,4 @@
+import { launchSetup } from './launch'
 import { request } from './contract'
 import { z } from 'zod'
 import { failure, Fault } from './errors'
@@ -71,14 +72,17 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
     default: {
       const name =
         'name' in r.target ? machineName(r.target.name) : machineFor(r.target.workspaceId)
-      if (r.method === 'workspace.create')
+      if (r.method === 'workspace.create') {
+        const size = resources(r.size)
+        if (r.setup) await launchSetup(r.setup.approval, r.size)
         return workspace({
           mode: 'create',
           name,
-          size: resources(r.size),
+          size,
           borrowCredentials: r.borrowing?.agents,
           operationId: r.operationId
         })
+      }
       if (r.method === 'workspace.cancel')
         return workspace({ mode: 'destroy', name, operationId: r.operationId })
       if (r.method === 'checkpoint.list' || r.method === 'checkpoint.remove')

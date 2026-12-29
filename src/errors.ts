@@ -1,4 +1,10 @@
 const remedies = {
+  plan_changed: 'Luxor setup changed. Select Luxor again to review the updated setup.',
+  quota:
+    'Insufficient Luxor capacity. Choose a smaller size, pause a VM or check workspace limits.',
+  base: 'The AgentBox provider requires Luxor base v1. Check workspace image permissions.',
+  packages: 'The image installer failed. Check Luxor network access and AgentBox package logs.',
+  baking: 'Image creation is still pending. Check AgentBox jobs before retrying.',
   invalid_request: 'Check the request fields.',
   unsupported_version: 'Use protocol version 1.',
   platform: 'Use a supported host platform.',

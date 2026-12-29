@@ -19,6 +19,7 @@ import { id, isNodiaName, localHub } from './hub'
 import { arm, exclusive, readLease, resources, saveState } from './policy'
 import { fleet } from './fleet'
 import { prepare, proxy, withSession } from './ssh'
+import { report } from './launch'
 import { credentials } from './auth'
 import { onboard } from './setup'
 import { machineName, workspaceId, quote } from './identity'
@@ -221,6 +222,7 @@ async function instance(
           throw new Fault('stale_instance')
         verifiedSandbox = sandboxId
         if (restore) await restoreGuest(sandboxId, restore)
+        if (!restore && operationId) report('Connecting to the workspace over SSH')
         await prepare(sandboxId, key, target(sandboxId).host, signal)
         signal.throwIfAborted()
         const lease = await withSession(sandboxId, (session) => arm(session, id(boxId)))
