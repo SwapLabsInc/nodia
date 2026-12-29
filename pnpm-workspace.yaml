@@ -1,0 +1,5 @@
+packages: []
+minimumReleaseAgeExclude:
+  - '@tenkicloud/sandbox@1.15.0'
+allowBuilds:
+  esbuild: true

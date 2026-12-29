@@ -1,0 +1,21 @@
+{
+  "name": "@swaplabs/tether",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check:changed": "pnpm build && node --check dist/tether.cjs && node dist/tether.cjs --help"
+  },
+  "dependencies": {
+    "@tenkicloud/sandbox": "1.15.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "esbuild": "0.28.2"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "packageManager": "pnpm@12.18.0"
+}
