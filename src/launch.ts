@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { agentHome, readCredential } from './auth'
 import { Fault } from './errors'
 import { exclusive, defaultSize, sizes } from './policy'
-import { hubState, startHub, snapshotId, ensureRuntime } from './runtime'
+import { hubState, startHub, snapshotId, ensureRuntime, stopManagedHub, needsRelayUpdate } from './runtime'
 import { acceleration, setChoice } from './acceleration'
 import { localHub } from './hub'
 
@@ -169,11 +169,14 @@ export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hub
           ? 'quota'
           : undefined
     const install = hub === 'stopped'
+    const relayUpdate = hub === 'managed' && needsRelayUpdate()
     const approval = createHash('sha256')
-      .update(JSON.stringify([base.workspaceId, image, hub, network]))
+      .update(JSON.stringify([base.workspaceId, image, hub, network, relayUpdate]))
       .digest('hex')
     return {
       approval,
+      relayUpdate,
+      accessScope: createHash('sha256').update(base.workspaceId).digest('hex'),
       image,
       network,
       available,
@@ -185,6 +188,21 @@ export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hub
     clearTimeout(deadline)
     client.close()
   }
+}
+
+export async function updateRelay(approval: string) {
+  return exclusive(join(root, 'setup'), async () => {
+    const { key } = readCredential()
+    if (!key || await hubState() !== 'managed') throw new Fault('hub')
+    const plan = await planLaunch(key, 'managed')
+    if (!plan.relayUpdate || plan.approval !== approval || readCredential().key !== key)
+      throw new Fault('plan_changed')
+    if (await localHub().preparation()) throw new Fault('busy')
+    ensureRuntime()
+    await stopManagedHub()
+    startHub(key)
+    await localHub().doctor()
+  })
 }
 
 export async function configureAcceleration(revision: string, enabled: boolean) {
@@ -263,6 +281,7 @@ export async function launchSetup(approval: string, size = defaultSize) {
     if (hub === 'unavailable' || (hub === 'external' && source === 'keychain'))
       throw new Fault('hub')
     const plan = await planLaunch(key, hub)
+    if (plan.relayUpdate) throw new Fault('hub', 'Restart the managed hub to update Git support.')
     if (plan.approval !== approval) throw new Fault('plan_changed')
     if (plan.issue === 'base') throw new Fault('base')
     if (!plan.available.includes(size)) throw new Fault('quota')

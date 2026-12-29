@@ -8,6 +8,29 @@ const target = z.union([z.strictObject({ workspaceId }), z.strictObject({ name }
 const active = z.array(instance)
 const token = z.string().trim().min(1).max(520)
 const agent = z.enum(['claude', 'codex'])
+const accessToken = z.string().max(64 * 1024).regex(/^[^\s]+$/)
+const email = z.string().max(320).regex(/^[^\s@]+@[^\s@]+$/)
+const login = z.discriminatedUnion('agent', [
+  z.strictObject({
+    agent: z.literal('claude'),
+    accessToken,
+    email,
+    expiresAt: z.number().int().positive(),
+    accountUuid: name.optional(),
+    organizationUuid: name.optional(),
+    scopes: z.array(z.string().min(1).max(256)).max(64).optional(),
+    subscriptionType: name.optional()
+  }),
+  z.strictObject({
+    agent: z.literal('codex'),
+    accessToken,
+    email,
+    idToken: accessToken,
+    accountId: name
+  })
+])
+export type Login = z.infer<typeof login>
+
 const borrowing = z.strictObject({
   agents: z
     .array(agent)
@@ -18,6 +41,11 @@ const borrowing = z.strictObject({
 })
 export const request = z.discriminatedUnion('method', [
   ...portableRequests,
+  z.strictObject({
+    method: z.literal('setup.updateRelay'),
+    approval: z.string().regex(/^[a-f0-9]{64}$/),
+    acceptDisconnect: z.literal(true)
+  }),
   z.strictObject({ method: z.enum(['capabilities', 'setup.status']) }),
   z.strictObject({
     method: z.literal('setup.acceleration'),
@@ -78,6 +106,13 @@ export const request = z.discriminatedUnion('method', [
     acceptSnapshot: z.literal(true),
     acceptCharges: z.literal(true),
     size: name.optional()
+  }),
+  z.strictObject({
+    method: z.literal('credentials.install'),
+    target,
+    expected: instance,
+    login,
+    acceptCredentialAccess: z.literal(true)
   }),
   z.strictObject({
     method: z.literal('credentials.renew'),

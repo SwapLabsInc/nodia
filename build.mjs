@@ -30,6 +30,7 @@ const hook = await build({
 })
 await build({
   define: {
+    NODIA_GIT_SHIM: JSON.stringify(await readFile(resolve(root, 'src/git-shim.sh'), 'utf8')),
     NODIA_IMAGE_STEPS: JSON.stringify(steps),
     NODIA_RELEASE_IMAGE: JSON.stringify(image),
     NODIA_SEED_MODULE: JSON.stringify(hook.outputFiles[0].text)

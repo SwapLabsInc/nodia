@@ -1,6 +1,6 @@
-import { launchSetup, configureAcceleration } from './launch'
+import { launchSetup, configureAcceleration, updateRelay } from './launch'
 import { portable } from './workspaces/service'
-import { request } from './contract'
+import { request, type Login } from './contract'
 import { z } from 'zod'
 import { failure, Fault } from './errors'
 import { machineFor, machineName, workspaceId as logicalId } from './identity'
@@ -16,6 +16,7 @@ export type WorkspaceCommand = {
   operationId?: string
   agent?: 'claude' | 'codex'
   trustedRepository?: boolean
+  login?: Login
   borrowCredentials?: string[]
   ref?: string
 }
@@ -34,6 +35,9 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
       return capabilities()
     case 'workspace.identify':
       return { workspaceId: logicalId(machineName(r.name)) }
+    case 'setup.updateRelay':
+      await updateRelay(r.approval)
+      return onboard('status', ['--json'], {})
     case 'setup.acceleration':
       await configureAcceleration(r.revision, r.acceptProxyAndCharges)
       return onboard('status', ['--json'], {})
@@ -107,6 +111,7 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
         expected: { boxId, sandboxId },
         ref: 'ref' in r ? r.ref : undefined,
         agent: 'agent' in r ? r.agent : undefined,
+        login: r.method === 'credentials.install' ? r.login : undefined,
         ...(r.method === 'workspace.restore'
           ? { operationId: r.operationId, size: resources(r.size) }
           : {})

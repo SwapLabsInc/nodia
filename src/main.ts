@@ -8,6 +8,7 @@ import {
   verifyPoint,
   type Point
 } from './checkpoints'
+import { installLogin } from './login'
 import { inspectGit, destroyChecked, authStatus } from './guest'
 import { SessionNotFoundError } from '@tenkicloud/sandbox'
 import { createHash } from 'node:crypto'
@@ -18,6 +19,7 @@ import { execFileSync } from 'node:child_process'
 import { id, isNodiaName, localHub } from './hub'
 import { arm, exclusive, readLease, resources, saveState } from './policy'
 import { fleet } from './fleet'
+import { ensureGitRelay } from './git-relay'
 import { prepare, proxy, withSession } from './ssh'
 import { report } from './launch'
 import { cache, maintain, schedule } from './seeds'
@@ -166,6 +168,7 @@ async function instance(
     size,
     operationId,
     borrowCredentials,
+    login,
     agent,
     trustedRepository
   }: WorkspaceCommand,
@@ -265,7 +268,10 @@ async function instance(
         verifiedSandbox = sandboxId
         if (restore) await restoreGuest(sandboxId, restore)
         if (!restore && operationId) report('Connecting to the workspace over SSH')
+        let accessScope: string | undefined
         const lease = await withSession(sandboxId, async (session) => {
+          if (session.workspaceId)
+            accessScope = createHash('sha256').update(session.workspaceId).digest('hex')
           if (
             fast &&
             fast !== 1 &&
@@ -283,7 +289,7 @@ async function instance(
         signal.throwIfAborted()
         saveState(dir, lease)
         if (fast && fast !== 1) schedule(name, fast, sandboxId)
-        return ready(boxId, sandboxId)
+        return { ...ready(boxId, sandboxId), accessScope }
       } catch (error) {
         if (!jobId)
           throw new Fault(
@@ -369,6 +375,10 @@ async function instance(
       return { ...history, running: true, git, credentials }
     }
     if (mode === 'inspect') return inspectGit(sandboxId)
+    if (mode === 'credentials.install') {
+      if (!login || !expected) throw new Fault('invalid_request')
+      return withSession(sandboxId, (session) => installLogin(session, login))
+    }
     if (mode === 'credentials.renew') await hub.renew(boxId, sandboxId, agent!)
     if (mode === 'credentials.status' || mode === 'credentials.renew')
       return authStatus(hub, sandboxId)
@@ -394,9 +404,10 @@ async function instance(
       const paused = await withSession(sandboxId, async (session) => session.state === 'PAUSED')
       if (paused) await hub.action(boxId, 'resume')
       try {
-        const lease = await withSession(sandboxId, (session) =>
-          arm(session, boxId, paused ? undefined : old)
-        )
+        const lease = await withSession(sandboxId, async (session) => {
+          await ensureGitRelay(session)
+          return arm(session, boxId, paused ? undefined : old)
+        })
         saveState(dir, lease)
       } catch (error) {
         if (paused) await hub.action(boxId, 'pause')
@@ -408,6 +419,7 @@ async function instance(
       await destroyChecked(hub, boxId, sandboxId)
       return rmSync(dir, { recursive: true, force: true })
     }
+    if (mode !== 'pause') throw new Fault('invalid_request')
     await hub.action(boxId, 'pause')
   }
   if (mode === 'ssh' || mode === 'attach') return act()

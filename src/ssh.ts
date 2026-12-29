@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import { credentials } from './auth'
 import { Fault } from './errors'
 import { id } from './hub'
+import { ensureGitRelay } from './git-relay'
 
 export async function withSession<T>(sandboxId: string, run: (session: Session) => Promise<T>) {
   // Keep gateway discovery on the authenticated service, even in a project shell.
@@ -61,6 +62,7 @@ export async function prepare(session: Session, key: string, host: string, signa
     Buffer.from(result.stdout).toString()
   )
   if (!match) throw new Error('Invalid guest host key')
+  await ensureGitRelay(session, signal)
   const ssh = join(homedir(), '.ssh')
   mkdirSync(ssh, { recursive: true, mode: 0o700 })
   appendFileSync(join(ssh, 'known_hosts'), `\n${host} ssh-ed25519 ${match[1]}\n`, { mode: 0o600 })

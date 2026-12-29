@@ -1,6 +1,7 @@
 import type { Session } from '@tenkicloud/sandbox'
 import { Fault } from './errors'
 import { withSession } from './ssh'
+import { loginStatusPath } from './login-status'
 import { localHub } from './hub'
 
 export async function runGuest(
@@ -64,9 +65,10 @@ export async function destroyChecked(
 
 const authProbe = `
 check(){
-  if ! command -v "$1" >/dev/null; then printf unavailable
-  elif timeout 10 "$@" </dev/null >/dev/null 2>&1; then printf signed_in
-  elif [[ $? == 1 ]]; then printf needs_login
+  if ! command -v "$1" >/dev/null; then printf unavailable; return; fi
+  if [[ -x ${loginStatusPath} ]]; then set -- ${loginStatusPath} "$1"; fi
+  if timeout 10 "$@" </dev/null >/dev/null 2>&1; then printf signed_in
+  elif [[ $? == 1 || $? == 65 ]]; then printf needs_login
   else printf unknown; fi
 }
 check claude auth status
