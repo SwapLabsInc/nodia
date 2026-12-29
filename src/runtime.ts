@@ -1,0 +1,163 @@
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { agentHome } from './auth'
+import { localHub } from './hub'
+
+const root = join(homedir(), '.nodia')
+const runtime = join(root, 'runtime')
+const modules = join(runtime, 'node_modules')
+const cli = join(modules, '@madarco/agentbox/bin/agentbox.js')
+const plugin = join(modules, '@luxorai/agentbox-provider')
+const launcher = join(runtime, 'local-hub.mjs')
+const cloud = {
+  LUXOR_BASE_URL: 'https://api.luxor.ai',
+  LUXOR_GATEWAY_ADDRESS: '',
+  AGENTBOX_HUB_BIN: launcher
+}
+const marker = join(root, 'hub.pid')
+
+export function snapshotId(): string | undefined {
+  const path = join(agentHome, 'tenki-prepared.json')
+  if (!existsSync(path)) return
+  const record = JSON.parse(readFileSync(path, 'utf8'))
+  if (
+    record?.schema !== 2 ||
+    typeof record.base?.snapshotId !== 'string' ||
+    !record.base.snapshotId
+  ) {
+    throw new Error('Invalid AgentBox snapshot record.')
+  }
+  return record.base.snapshotId
+}
+
+function livePid() {
+  const path = join(agentHome, 'hub.pid')
+  if (!existsSync(path)) return
+  const pid = Number(readFileSync(path, 'utf8'))
+  if (Number.isSafeInteger(pid) && pid > 1) {
+    try {
+      process.kill(pid, 0)
+      return pid
+    } catch {
+      return
+    }
+  }
+}
+
+export async function hubState() {
+  const pid = livePid()
+  try {
+    await localHub().doctor(AbortSignal.timeout(3000))
+    const owned = pid && existsSync(marker) && readFileSync(marker, 'utf8') === String(pid)
+    return owned ? 'managed' : 'external'
+  } catch {
+    return pid ? 'unavailable' : 'stopped'
+  }
+}
+
+function run(
+  program: string,
+  args: string[],
+  error: string,
+  timeout: number,
+  extra?: NodeJS.ProcessEnv
+) {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: dirname(process.execPath) + ':' + process.env.PATH
+  }
+  for (const name of Object.keys(env)) {
+    if (/^(LUXOR_|TENKI_|NODE_OPTIONS|NODE_PATH|AGENTBOX_HUB_)/.test(name)) delete env[name]
+  }
+  // Hub startup prints its bearer URL. Never relay child output to a client or log.
+  const result = spawnSync(program, args, {
+    cwd: runtime,
+    env: { ...env, ...extra },
+    timeout,
+    stdio: 'ignore'
+  })
+  if (result.status !== 0) throw new Error(error)
+}
+
+function installed(pkg: string, version: string) {
+  const path = join(modules, pkg, 'package.json')
+  return existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).version === version
+}
+
+function install() {
+  mkdirSync(runtime, { recursive: true, mode: 0o700 })
+  if (
+    !installed('@madarco/agentbox', '0.38.0') ||
+    !installed('@luxorai/agentbox-provider', '0.3.1')
+  ) {
+    run(
+      'npm',
+      [
+        'install',
+        '--prefix',
+        runtime,
+        '--ignore-scripts',
+        '--no-audit',
+        '--no-fund',
+        '--save-exact',
+        '@madarco/agentbox@0.38.0',
+        '@luxorai/agentbox-provider@0.3.1'
+      ],
+      'Could not install AgentBox. Check npm and network access, then retry.',
+      300000
+    )
+  }
+  writeFileSync(
+    launcher,
+    "process.env.AGENTBOX_HUB_HOST = '127.0.0.1'\nawait import('./node_modules/@madarco/agentbox/runtime/hub/apps/hub/server.js')\n",
+    { mode: 0o600 }
+  )
+}
+
+export function startHub(key: string) {
+  if (livePid()) throw new Error('A hub is already running. Stop it before setting up Nodia.')
+  install()
+  if (livePid()) throw new Error('AgentBox started during installation. Retry setup.')
+  run(
+    process.execPath,
+    [cli, 'plugin', 'add', plugin, '--yes'],
+    'Could not register the Luxor provider. Check AgentBox plugin conflicts.',
+    30000
+  )
+  run(
+    process.execPath,
+    [cli, 'hub', 'start', '--local', '--no-open'],
+    'Could not start the local AgentBox hub. Check its port and logs.',
+    90000,
+    { ...cloud, LUXOR_AUTH_TOKEN: key }
+  )
+  const pid = livePid()
+  if (!pid) throw new Error('AgentBox did not publish a running hub.')
+  writeFileSync(marker, String(pid), { mode: 0o600 })
+}
+
+export function prepareImage(key: string) {
+  install()
+  run(
+    process.execPath,
+    [cli, '--hub', 'local', 'prepare', '--provider', 'tenki', '--yes'],
+    'Image preparation did not finish. Check Luxor and AgentBox before retrying.',
+    1800000,
+    { ...cloud, LUXOR_AUTH_TOKEN: key }
+  )
+}
+
+export async function stopManagedHub() {
+  if ((await hubState()) !== 'managed')
+    throw new Error('Only a Nodia-managed hub can be stopped here.')
+  run(
+    process.execPath,
+    [cli, '--hub', 'local', 'hub', 'stop'],
+    'Could not stop the local hub.',
+    30000
+  )
+  if (livePid()) throw new Error('Wait for AgentBox to stop and retry.')
+  rmSync(marker, { force: true })
+}

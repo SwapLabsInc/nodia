@@ -38,8 +38,8 @@ export function localHub() {
   }
 
   return {
-    async doctor() {
-      const { providers } = await api('/providers')
+    async doctor(signal?: AbortSignal) {
+      const { providers } = await api('/providers', undefined, signal)
       if (
         !Array.isArray(providers) ||
         !providers.some(

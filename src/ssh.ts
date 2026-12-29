@@ -1,29 +1,18 @@
 import { LuxorSandbox, type Session } from '@tenkicloud/sandbox'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { parseEnv } from 'node:util'
+import { credentials } from './auth'
 import { id } from './hub'
 
-export function credentials() {
-  const file = join(homedir(), '.agentbox/secrets.env')
-  const saved = existsSync(file) ? parseEnv(readFileSync(file, 'utf8')) : {}
-  for (const source of [process.env, saved]) {
-    const key =
-      source.LUXOR_AUTH_TOKEN ||
-      source.LUXOR_API_TOKEN ||
-      source.TENKI_AUTH_TOKEN ||
-      source.TENKI_API_TOKEN
-    if (key) return key
-  }
-  throw new Error('Set LUXOR_AUTH_TOKEN in ~/.agentbox/secrets.env')
-}
-
 async function withSession(sandboxId: string, run: (session: Session) => Promise<void>) {
-  const client = new LuxorSandbox({ authToken: credentials() })
+  // Keep gateway discovery on the authenticated service, even in a project shell.
+  delete process.env.LUXOR_SANDBOX_GATEWAY_URL
+  delete process.env.TENKI_SANDBOX_GATEWAY_URL
+  const client = new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
   try {
     const session = await client.get(id(sandboxId))
     try {

@@ -17,29 +17,59 @@ node dist/nodia.cjs --help
 To embed the CLI in a project, run `node build.mjs /path/to/output` from this checkout.
 Keep the resulting `nodia.cjs` and Node available for SSH reconnects.
 
-## Before provisioning
+## Connect Tenki
 
-Use a trusted test repository and a local [AgentBox hub](https://agent-box.sh/docs/api).
-Nodia targets AgentBox 0.38.0, the [Luxor plugin](https://github.com/LuxorLabs/tenki-agentbox-provider)
-0.3.1 and the Tenki SDK version in the lockfile. Register the plugin, set
-`LUXOR_AUTH_TOKEN` in the owner's private `~/.agentbox/secrets.env`, and start the local hub.
-Keep credentials outside source control. Preparing the image and creating VMs incur provider charges.
+Use a trusted computer and project. Get a [Luxor Sandbox API key](https://luxor.ai/docs/account/api-keys).
+Have Node 24, npm and OpenSSH available. On Linux you also need Secret Service and
+`secret-tool` (libsecret-tools) to save a login. On macOS Nodia uses Keychain.
 
 ```sh
-agentbox plugin add @luxorai/agentbox-provider
-agentbox prepare --provider tenki
-agentbox hub start --local --no-open
+node dist/nodia.cjs setup
+node dist/nodia.cjs status --json
+```
+
+Setup asks for approval, then prompts for a hidden key if needed. Nodia checks it
+against the Luxor usage API before saving it. With no running hub it installs
+[AgentBox](https://agent-box.sh/docs/api) 0.38.0 and the
+[Luxor provider](https://github.com/LuxorLabs/tenki-agentbox-provider) 0.3.1
+under `~/.nodia/runtime`, registers the plugin in your local AgentBox profile
+and starts a loopback hub. These programs have access to your files and credentials.
+Setup passes the key to the hub through its environment. The hub stays running
+when the CLI exits. The default port is 8787. If you changed it in AgentBox,
+set `AGENTBOX_RELAY_PORT` to the same port.
+
+**Paid step.** If the base image is missing, run the following only after
+reviewing your account and agent configuration. Preparation can start a billable
+builder and copy local agent settings, plugins, MCP configuration and skills into
+a reusable snapshot. Review those files for embedded secrets. The provider records
+the snapshot ID in `~/.agentbox/tenki-prepared.json`. Creating workspaces also costs money.
+
+```sh
+node dist/nodia.cjs setup --prepare
 node dist/nodia.cjs doctor
 ```
 
-The last command checks for a provider token and a registered
-provider on the local hub. It does not validate the token remotely or bake an image.
-The hub token comes from `~/.agentbox/hub/token`. The loopback port defaults to 8787
-and can be set via `AGENTBOX_RELAY_PORT` in the launching environment.
+- `status --json` reports `ready`, `tenki`, `source`, `hub`, `image`, `github`, `claude`
+  and `codex`. It checks the key, provider registration and snapshot without provisioning.
+  `doctor` exits nonzero if required checks fail. Check your dashboard before retrying
+  an interrupted preparation or an unverified snapshot.
+- `login tenki` saves a key without installing software. Stop an existing hub before
+  switching accounts. Existing AgentBox token settings in the environment or
+  `~/.agentbox/secrets.env` take precedence over the keychain. An independently
+  started hub must already have matching credentials and the provider configured.
+- `logout tenki --stop-hub` disconnects the Nodia-managed hub and deletes the stored
+  login. This can interrupt other users. It does not delete VMs, revoke the API key,
+  or sign out a separately configured hub. Destroy workspaces first.
+- For integration, launch the built CLI from a trusted location. After explicit user
+  approval, run `setup --accept-plugin --token-stdin --json` with the key on stdin.
+  Omit `--token-stdin` for existing logins. Request `setup --accept-plugin --prepare --json`
+  separately after explaining charges. Do not log input or put the key in arguments.
 
 AgentBox clones the project into `/workspace` and can include local edits.
-Nodia requests a plain box so the client can launch its own agent. Agent login
-and Claude memory synchronization are outside this first trial.
+Nodia requests a plain box so the client can launch its own agent. The GitHub CLI
+indicator checks local sign-in only. The Claude and Codex indicators show whether
+AgentBox credential backups exist. They do not prove the credentials are valid.
+You may need to log in inside the VM. Claude memory synchronization is outside this trial.
 
 ## Standalone trial
 

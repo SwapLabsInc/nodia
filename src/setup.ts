@@ -1,0 +1,170 @@
+import { homedir } from 'node:os'
+import { LuxorSandbox, SnapshotNotFoundError } from '@tenkicloud/sandbox'
+import { spawnSync } from 'node:child_process'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { agentHome, promptKey, readCredential, removeCredential, saveCredential } from './auth'
+import { hubState, prepareImage, snapshotId, startHub, stopManagedHub } from './runtime'
+
+type Account = ReturnType<typeof readCredential>
+
+async function verify(key?: string) {
+  if (!key) return { tenki: 'missing', image: 'unchecked' }
+  let client: LuxorSandbox | undefined
+  const deadline = setTimeout(() => client?.close(), 12000)
+  try {
+    client = new LuxorSandbox({ authToken: key, baseUrl: 'https://api.luxor.ai' })
+    await client.getUsage()
+    try {
+      const id = snapshotId()
+      if (!id) return { tenki: 'verified', image: 'missing' }
+      const snapshot = await client.getSnapshot(id)
+      const ready =
+        snapshot.state === 'READY' &&
+        (!snapshot.expiresAt || snapshot.expiresAt.getTime() > Date.now())
+      if (['DELETED', 'FAILED'].includes(snapshot.state))
+        return { tenki: 'verified', image: 'missing' }
+      return { tenki: 'verified', image: ready ? 'ready' : 'unavailable' }
+    } catch (error) {
+      if (error instanceof SnapshotNotFoundError) return { tenki: 'verified', image: 'missing' }
+      return { tenki: 'verified', image: 'unavailable' }
+    }
+  } catch {
+    return { tenki: 'unverified', image: 'unchecked' }
+  } finally {
+    clearTimeout(deadline)
+    client?.close()
+  }
+}
+
+function backup(name: string) {
+  const file = statSync(join(agentHome, name + '-credentials.json'), { throwIfNoEntry: false })
+  return Boolean(file?.isFile() && file.size)
+}
+
+async function status({ source, key }: Account) {
+  const [cloud, hub] = await Promise.all([verify(key), hubState()])
+  const usable = hub === 'managed' || (hub === 'external' && source !== 'keychain')
+  const github =
+    spawnSync('gh', ['auth', 'status', '--active', '--hostname', 'github.com'], {
+      cwd: homedir(),
+      stdio: 'ignore',
+      timeout: 5000,
+      env: { ...process.env, GH_PROMPT_DISABLED: '1' }
+    }).status === 0
+  return {
+    ready: usable && cloud.tenki === 'verified' && cloud.image === 'ready',
+    ...cloud,
+    source,
+    hub,
+    github,
+    claude: backup('claude'),
+    codex: backup('codex')
+  }
+}
+
+async function confirmPlugin() {
+  if (!process.stdin.isTTY)
+    throw new Error('Review the provider and pass --accept-plugin to install it.')
+  const prompt = createInterface({ input: process.stdin, output: process.stderr })
+  try {
+    const answer = await prompt.question(
+      'Install AgentBox 0.38.0 and trust @luxorai/agentbox-provider 0.3.1 with host and credential access? [y/N] '
+    )
+    if (!/^y(es)?$/i.test(answer.trim())) throw new Error('Setup cancelled.')
+  } finally {
+    prompt.close()
+  }
+}
+
+export async function onboard(mode: string, args: string[]) {
+  if (!['darwin', 'linux'].includes(process.platform))
+    throw new Error('Nodia setup requires macOS or Linux.')
+  const flags = new Set(args)
+  const allowed: Record<string, string[]> = {
+    setup: ['--json', '--accept-plugin', '--prepare', '--token-stdin'],
+    login: ['--json', '--token-stdin'],
+    logout: ['--json', '--stop-hub'],
+    status: ['--json'],
+    doctor: ['--json']
+  }
+  if (['login', 'logout'].includes(mode) && args.shift() !== 'tenki')
+    throw new Error('Specify tenki as the provider.')
+  if (args.some((flag) => !allowed[mode].includes(flag)))
+    throw new Error('Unsupported option. Run nodia --help.')
+  const json = flags.has('--json')
+  const pipe = flags.has('--token-stdin')
+  const setup = mode === 'setup'
+  let account = readCredential()
+  if (mode === 'logout') {
+    if (account.source !== 'keychain')
+      throw new Error(
+        'No active Nodia keychain login. Manage environment or AgentBox keys at their source.'
+      )
+    const hub = await hubState()
+    if (hub === 'managed' && flags.has('--stop-hub')) await stopManagedHub()
+    else if (hub === 'managed' || hub === 'unavailable')
+      throw new Error(
+        'Stop the hub first. To disconnect its users and sign out, run nodia logout tenki --stop-hub.'
+      )
+    removeCredential()
+    account = readCredential()
+  }
+  if (setup && !flags.has('--accept-plugin')) await confirmPlugin()
+  if (mode === 'login' || (setup && (pipe || !account.key))) {
+    if (account.key && account.source !== 'keychain')
+      throw new Error(
+        'Remove the existing environment or AgentBox token before saving a different key.'
+      )
+    if ((await hubState()) !== 'stopped')
+      throw new Error('Stop the running AgentBox hub before changing its key.')
+    const key = await promptKey(pipe)
+    if (!/^(lx|tk)_[A-Za-z0-9_.=-]{1,512}$/.test(key) || (await verify(key)).tenki !== 'verified') {
+      throw new Error('Could not verify the key. Check the Luxor API key and network connection.')
+    }
+    saveCredential(key)
+    account = { source: 'keychain', key }
+  }
+  let result = await status(account)
+  if (setup && account.key) {
+    if (result.tenki !== 'verified')
+      throw new Error('Could not verify Tenki credentials. Check the key and network connection.')
+    if (result.hub === 'stopped') {
+      if (!json) console.error('Installing AgentBox and starting the local hub…')
+      startHub(account.key)
+      result = await status(account)
+    }
+    if (result.hub !== 'managed' && !(result.hub === 'external' && account.source !== 'keychain')) {
+      throw new Error(
+        'AgentBox is unavailable or running outside Nodia. Stop the existing hub and retry setup.'
+      )
+    }
+    if (flags.has('--prepare') && result.image === 'unavailable') {
+      throw new Error('Could not verify the recorded image. Check Luxor before retrying.')
+    }
+    if (flags.has('--prepare') && result.image === 'missing') {
+      if (!json) console.error('Preparing the Tenki image…')
+      prepareImage(account.key)
+      result = await status(account)
+      if (!result.ready)
+        throw new Error('The image could not be verified. Check the provider before trying again.')
+    }
+  }
+  if (json) console.log(JSON.stringify(result))
+  else {
+    console.log(
+      `Tenki: ${result.tenki} (${result.source})\nAgentBox: ${result.hub}\nBase image: ${result.image}`
+    )
+    console.log(
+      `GitHub CLI: ${result.github ? 'connected' : 'not detected'}\nAgentBox backups: Claude ${result.claude ? 'found' : 'not found'}, Codex ${result.codex ? 'found' : 'not found'}`
+    )
+    if (mode !== 'logout' && !result.ready)
+      console.log(
+        result.image === 'missing'
+          ? 'Run nodia setup --prepare to build the cloud image. Charges may apply.'
+          : 'Run nodia setup to connect and start AgentBox.'
+      )
+  }
+  if (mode === 'doctor' && !result.ready) process.exitCode = 1
+}

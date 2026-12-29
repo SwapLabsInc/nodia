@@ -4,11 +4,14 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { id, localHub } from './hub'
-import { credentials, prepare, proxy } from './ssh'
+import { prepare, proxy } from './ssh'
+import { credentials } from './auth'
+import { onboard } from './setup'
 
 const root = join(homedir(), '.nodia')
-const usage =
-  'nodia doctor | create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]'
+const usage = `nodia status [--json] | doctor | login tenki [--token-stdin] | logout tenki [--stop-hub]
+nodia setup [--token-stdin] [--accept-plugin] [--prepare] [--json]
+nodia create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]`
 
 function quote(path: string) {
   if (/[\r\n%]/.test(path)) throw new Error('Unsupported path in SSH proxy')
@@ -18,12 +21,8 @@ function quote(path: string) {
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
   if (mode === 'proxy') return proxy(id(arg))
-  if (mode === 'doctor') {
-    credentials()
-    await localHub().doctor()
-    return console.log(
-      'Local hub and Tenki registration found. Base image and cloud access are unverified.'
-    )
+  if (['status', 'setup', 'login', 'logout', 'doctor'].includes(mode)) {
+    return onboard(mode, process.argv.slice(3))
   }
   if (!['create', 'pause', 'resume', 'destroy', 'ssh'].includes(mode)) throw new Error(usage)
   let expected: { boxId: string; sandboxId: string } | undefined
