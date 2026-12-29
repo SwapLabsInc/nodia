@@ -122,6 +122,19 @@ function installed(pkg: string, version: string) {
 
 // Provider 0.3.1 requires the tenki account. Its BASE_IMAGE option selects a registry
 // ref. Default builds need v1 and prebuilt boxes must use image instead of snapshotId.
+declare const NODIA_SEED_MODULE: string
+const sdkFolder = join(modules, '@madarco/agentbox-provider-sdk/dist')
+function privateFile(path: string, content: string) {
+  if (existsSync(path) && readFileSync(path, 'utf8') === content) return
+  const tmp = path + '.' + randomUUID()
+  try {
+    writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 })
+    renameSync(tmp, path)
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+}
+
 function pinBuilderBase() {
   const entry = join(plugin, 'dist', 'index.js')
   const source = readFileSync(entry, 'utf8')
@@ -134,7 +147,20 @@ function pinBuilderBase() {
   const registry = `name: safeName(req.name),
         ...(nodiaBase?.nodiaRegistry
           ? { image: nodiaBase.nodiaRegistry } : { snapshotId }),`
+  const create = '() => client.create({\n        name: safeName(req.name),'
+  const seeded = '() => createSeeded(client,req,snapshotId,{\n        name: safeName(req.name),'
+  const ready = '      await session.waitReady(PROVISION_TIMEOUT_MS);'
+  const finish = ready + '\n      session.nodiaSeed = await finishSeed(session);'
+  const handle = 'return { sandboxId: session.id };'
+  const extended = 'return { sandboxId: session.id, nodiaSeed: session.nodiaSeed };'
+  const header = 'import {createSeeded,finishSeed} from "./nodia-seed.mjs";\n'
+  const sdkImport = 'from "../../../@madarco/agentbox-provider-sdk/dist/nodia-sdk.js"'
   const upstream = source
+    .replace(header, '')
+    .replace(sdkImport, 'from "@madarco/agentbox-provider-sdk"')
+    .replace(seeded, create)
+    .replace(finish, ready)
+    .replace(extended, handle)
     .replace(pinned, original)
     .replace(registry, restore)
     .replace(withRegistry, lookup)
@@ -144,23 +170,57 @@ function pinBuilderBase() {
   ) {
     throw new Fault('provider', 'Unexpected Luxor provider build. Check the Nodia runtime.')
   }
-  const patched = upstream
-    .replace(original, pinned)
-    .replace(restore, registry)
-    .replace(lookup, withRegistry)
-  if (source === patched) return
-  const tmp = entry + '.' + randomUUID()
-  try {
-    writeFileSync(tmp, patched, { flag: 'wx', mode: 0o600 })
-    renameSync(tmp, entry)
-  } finally {
-    rmSync(tmp, { force: true })
-  }
+  const sdk = readFileSync(join(sdkFolder, 'index.js'), 'utf8')
+  if (
+    createHash('sha256').update(sdk).digest('hex') !==
+    '1463509adad7c2c2de67d42d7e7cdfaed8ff18ee0a615de793652d8cd6a33a73'
+  )
+    throw new Fault('provider', 'Unexpected AgentBox provider SDK. Check the Nodia runtime.')
+  // Keep upstream delta replay, host transfer and agent registration intact.
+  privateFile(
+    join(sdkFolder, 'nodia-sdk.js'),
+    sdk
+      .replace(
+        'async function readOriginUrl(hostRepo) {',
+        'async function readOriginUrl(hostRepo) { const url = await originFromGit(hostRepo); if (url && (/^https?:[/][/][^/]*@/i.test(url) || /[\\r\\n]/.test(url))) throw new Error("Use a credential-free Git origin"); return url; } async function originFromGit(hostRepo) {'
+      )
+      .replace(
+        'return backend.provision({',
+        'return backend.provision({ nodiaRepo: req.workspacePath,'
+      )
+      .replace(
+        'overlay: Boolean(snapshotName),',
+        'overlay: Boolean(snapshotName || handle.nodiaSeed),'
+      )
+      .replace(
+        'resync = seedResult.resync &&',
+        `if (handle.nodiaSeed) {
+            const {commit,branch}=handle.nodiaSeed;
+            const checked = await backend.exec(handle,bashScript('set -e; cd /workspace; test "$(git rev-parse HEAD)" = '+quoteShellArgv([commit])+'; git update-ref '+quoteShellArgv(['refs/remotes/origin/'+branch,commit])));
+            if (checked.exitCode !== 0) throw new Error("Could not verify Git tracking ref");
+          }
+          resync = seedResult.resync &&`
+      )
+  )
+  privateFile(join(plugin, 'dist', 'nodia-seed.mjs'), NODIA_SEED_MODULE)
+  privateFile(
+    entry,
+    header +
+      upstream
+        .replace('from "@madarco/agentbox-provider-sdk"', sdkImport)
+        .replace(original, pinned)
+        .replace(restore, registry)
+        .replace(lookup, withRegistry)
+        .replace(create, seeded)
+        .replace(ready, finish)
+        .replace(handle, extended)
+  )
 }
 
 function install(node: string) {
   mkdirSync(runtime, { recursive: true, mode: 0o700 })
   if (
+    !installed('@madarco/agentbox-provider-sdk', '4.14.0') ||
     !installed('@madarco/agentbox', '0.38.0') ||
     !installed('@luxorai/agentbox-provider', '0.3.1') ||
     !installed('@tenkicloud/sandbox', '1.15.0')
@@ -177,6 +237,7 @@ function install(node: string) {
         '--no-fund',
         '--save-exact',
         '@madarco/agentbox@0.38.0',
+        '@madarco/agentbox-provider-sdk@4.14.0',
         '@luxorai/agentbox-provider@0.3.1',
         '@tenkicloud/sandbox@1.15.0'
       ],

@@ -19,7 +19,7 @@ import { localHub } from './hub'
 
 type Release = { ref: string; owner: string; imageId: string; snapshotId: string }
 declare const NODIA_RELEASE_IMAGE: Release | null
-const release = typeof NODIA_RELEASE_IMAGE === 'undefined' ? null : NODIA_RELEASE_IMAGE
+export const release = typeof NODIA_RELEASE_IMAGE === 'undefined' ? null : NODIA_RELEASE_IMAGE
 const record = join(agentHome, 'tenki-prepared.json')
 const root = join(homedir(), '.nodia')
 const gib = 2 ** 30

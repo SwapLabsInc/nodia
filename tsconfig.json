@@ -4,6 +4,7 @@
     "target": "ES2023",
     "module": "preserve",
     "strict": true,
+    "allowJs": true,
     "skipLibCheck": true,
     "noEmit": true,
     "types": ["node"]

@@ -16,8 +16,24 @@ const image = process.argv[3]
       })
       .parse(JSON.parse(await readFile(process.argv[3], 'utf8')))
   : null
+const steps = z
+  .array(z.strictObject({ name: z.string().regex(/^[a-z0-9-]+$/), command: z.string().min(1) }))
+  .parse(JSON.parse(process.env.NODIA_IMAGE_STEPS ?? '[]'))
+const hook = await build({
+  entryPoints: [resolve(root, 'src/seed-provider.ts')],
+  platform: 'node',
+  target: 'node22',
+  format: 'esm',
+  bundle: true,
+  packages: 'external',
+  write: false
+})
 await build({
-  define: { NODIA_RELEASE_IMAGE: JSON.stringify(image) },
+  define: {
+    NODIA_IMAGE_STEPS: JSON.stringify(steps),
+    NODIA_RELEASE_IMAGE: JSON.stringify(image),
+    NODIA_SEED_MODULE: JSON.stringify(hook.outputFiles[0].text)
+  },
   absWorkingDir: root,
   entryPoints: [resolve(root, 'src/main.ts')],
   outfile,

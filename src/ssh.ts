@@ -47,25 +47,23 @@ EOF
   cat host.pub
 ' nodia "$1"`
 
-export async function prepare(sandboxId: string, key: string, host: string, signal: AbortSignal) {
+export async function prepare(session: Session, key: string, host: string, signal: AbortSignal) {
   if (!existsSync(key))
     execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'nodia', '-f', key])
   const pub = readFileSync(key + '.pub', 'utf8').trim()
-  await withSession(sandboxId, async (session) => {
-    const result = await session.exec(['sh', '-c', setup, 'nodia', pub], {
-      signal,
-      timeoutMs: 30000
-    })
-    if (result.exitCode !== 0)
-      throw new Error('Tenki SSH setup failed. Check /workspace, sudo and openssh-server.')
-    const match = /^ssh-ed25519 ([A-Za-z0-9+/]{68})(?: |$)/.exec(
-      Buffer.from(result.stdout).toString()
-    )
-    if (!match) throw new Error('Invalid guest host key')
-    const ssh = join(homedir(), '.ssh')
-    mkdirSync(ssh, { recursive: true, mode: 0o700 })
-    appendFileSync(join(ssh, 'known_hosts'), `\n${host} ssh-ed25519 ${match[1]}\n`, { mode: 0o600 })
+  const result = await session.exec(['sh', '-c', setup, 'nodia', pub], {
+    signal,
+    timeoutMs: 30000
   })
+  if (result.exitCode !== 0 || result.status !== 'SUCCEEDED')
+    throw new Error('Tenki SSH setup failed. Check /workspace, sudo and openssh-server.')
+  const match = /^ssh-ed25519 ([A-Za-z0-9+/]{68})(?: |$)/.exec(
+    Buffer.from(result.stdout).toString()
+  )
+  if (!match) throw new Error('Invalid guest host key')
+  const ssh = join(homedir(), '.ssh')
+  mkdirSync(ssh, { recursive: true, mode: 0o700 })
+  appendFileSync(join(ssh, 'known_hosts'), `\n${host} ssh-ed25519 ${match[1]}\n`, { mode: 0o600 })
 }
 
 export async function proxy(sandboxId: string) {

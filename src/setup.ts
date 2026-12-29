@@ -3,7 +3,7 @@ import { Fault } from './errors'
 import { defaultSize, sizes, policy } from './policy'
 import { homedir } from 'node:os'
 import { LuxorSandbox, SnapshotNotFoundError, UnauthorizedError } from '@tenkicloud/sandbox'
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -98,15 +98,20 @@ export function discovery(result: Awaited<ReturnType<typeof status>>) {
 }
 
 async function status({ source, key }: Account) {
-  const [cloud, hub] = await Promise.all([verify(key), hubState()])
+  const gitCheck = new Promise<boolean>((resolve) => {
+    execFile(
+      'gh',
+      ['auth', 'status', '--active', '--hostname', 'github.com'],
+      {
+        cwd: homedir(),
+        timeout: 5000,
+        env: { ...process.env, GH_PROMPT_DISABLED: '1' }
+      },
+      (error) => resolve(!error)
+    )
+  })
+  const [cloud, hub, github] = await Promise.all([verify(key), hubState(), gitCheck])
   const usable = hub === 'managed' || (hub === 'external' && source !== 'keychain')
-  const github =
-    spawnSync('gh', ['auth', 'status', '--active', '--hostname', 'github.com'], {
-      cwd: homedir(),
-      stdio: 'ignore',
-      timeout: 5000,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1' }
-    }).status === 0
   return {
     ready: usable && cloud.tenki === 'verified' && cloud.image === 'ready',
     ...cloud,
