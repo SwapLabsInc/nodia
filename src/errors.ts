@@ -6,6 +6,9 @@ const remedies = {
   key: 'Check credentials and connectivity.',
   vault: 'Unlock the system credential store.',
   hub: 'Check the local AgentBox hub.',
+  node_version:
+    'AgentBox requires Node.js 22.15 or newer. Install Node.js 24 and restart the client.',
+  provider: 'Check AgentBox for a conflicting Luxor or Tenki plugin.',
   install: 'Check npm access and the provider installation.',
   image: 'Check the provider for an existing build before retrying.',
   stale_instance: 'Refresh the workspace inventory.',

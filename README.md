@@ -17,6 +17,12 @@ node dist/nodia.cjs --help
 To embed the CLI in a project, run `node build.mjs /path/to/output` from this checkout.
 Keep the resulting `nodia.cjs` and Node available for SSH reconnects.
 
+AgentBox requires Node 22.15 or later. When the client launches Nodia with
+an older Node, setup checks the installed versions under `~/.nvm/versions/node`
+and runs AgentBox with the newest compatible one. This leaves the shell default
+unchanged. Without a compatible version, setup returns `node_version` before
+running npm. An AgentBox plugin registration failure returns `provider`.
+
 ## Connect Tenki
 
 Use a trusted computer and project.

@@ -1,6 +1,6 @@
 import { Fault } from './errors'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { agentHome } from './auth'
@@ -59,8 +59,31 @@ export async function hubState() {
   }
 }
 
+function supportsAgentBox(version: string) {
+  const [major, minor] = version.replace(/^v/, '').split('.').map(Number)
+  return major > 22 || (major === 22 && minor >= 15)
+}
+
+function agentBoxNode() {
+  if (supportsAgentBox(process.versions.node)) return process.execPath
+  // GUI launches can inherit an older nvm default. Limit fallback to this user's nvm installations.
+  const versions = join(homedir(), '.nvm', 'versions', 'node')
+  if (existsSync(versions)) {
+    const candidates = readdirSync(versions)
+      .filter((version) => /^v\d+\.\d+\.\d+$/.test(version) && supportsAgentBox(version))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+    for (const version of candidates) {
+      const binary = join(versions, version, 'bin', 'node')
+      const check = spawnSync(binary, ['--version'], { env: {}, timeout: 2000, encoding: 'utf8' })
+      if (check.status === 0 && check.stdout.trim() === version) return binary
+    }
+  }
+  throw new Fault('node_version')
+}
+
 function run(
-  program: string,
+  node: string,
+  code: 'install' | 'provider' | 'hub' | 'image',
   args: string[],
   error: string,
   timeout: number,
@@ -68,22 +91,19 @@ function run(
 ) {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    PATH: dirname(process.execPath) + ':' + process.env.PATH
+    PATH: dirname(node) + ':' + process.env.PATH
   }
   for (const name of Object.keys(env)) {
     if (/^(LUXOR_|TENKI_|NODE_OPTIONS|NODE_PATH|AGENTBOX_HUB_)/.test(name)) delete env[name]
   }
   // Hub startup prints its bearer URL. Never relay child output to a client or log.
-  const result = spawnSync(program, args, {
+  const result = spawnSync(code === 'install' ? 'npm' : node, args, {
     cwd: runtime,
     env: { ...env, ...extra },
     timeout,
     stdio: 'ignore'
   })
-  if (result.status !== 0) {
-    const code = args.includes('prepare') ? 'image' : args.includes('hub') ? 'hub' : 'install'
-    throw new Fault(code, error)
-  }
+  if (result.status !== 0) throw new Fault(code, error)
 }
 
 function installed(pkg: string, version: string) {
@@ -91,14 +111,15 @@ function installed(pkg: string, version: string) {
   return existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).version === version
 }
 
-function install() {
+function install(node: string) {
   mkdirSync(runtime, { recursive: true, mode: 0o700 })
   if (
     !installed('@madarco/agentbox', '0.38.0') ||
     !installed('@luxorai/agentbox-provider', '0.3.1')
   ) {
     run(
-      'npm',
+      node,
+      'install',
       [
         'install',
         '--prefix',
@@ -124,16 +145,19 @@ function install() {
 export function startHub(key: string) {
   if (livePid())
     throw new Fault('hub', 'A hub is already running. Stop it before setting up Nodia.')
-  install()
+  const node = agentBoxNode()
+  install(node)
   if (livePid()) throw new Fault('hub', 'AgentBox started during installation. Retry setup.')
   run(
-    process.execPath,
+    node,
+    'provider',
     [cli, 'plugin', 'add', plugin, '--yes'],
     'Could not register the Luxor provider. Check AgentBox plugin conflicts.',
     30000
   )
   run(
-    process.execPath,
+    node,
+    'hub',
     [cli, 'hub', 'start', '--local', '--no-open'],
     'Could not start the local AgentBox hub. Check its port and logs.',
     90000,
@@ -145,9 +169,11 @@ export function startHub(key: string) {
 }
 
 export function prepareImage(key: string) {
-  install()
+  const node = agentBoxNode()
+  install(node)
   run(
-    process.execPath,
+    node,
+    'image',
     [cli, '--hub', 'local', 'prepare', '--provider', 'tenki', '--yes'],
     'Image preparation did not finish. Check Luxor and AgentBox before retrying.',
     1800000,
@@ -159,7 +185,8 @@ export async function stopManagedHub() {
   if ((await hubState()) !== 'managed')
     throw new Fault('hub', 'Only a Nodia-managed hub can be stopped here.')
   run(
-    process.execPath,
+    agentBoxNode(),
+    'hub',
     [cli, '--hub', 'local', 'hub', 'stop'],
     'Could not stop the local hub.',
     30000
