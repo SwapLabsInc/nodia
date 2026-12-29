@@ -10,6 +10,20 @@ export function id(value: unknown): string {
   return value
 }
 
+export function isNodiaName(name: unknown): name is string {
+  return typeof name === 'string' && /^nodia-[a-f0-9]{24}$/.test(name)
+}
+
+function nodiaRows(rows: unknown) {
+  if (!Array.isArray(rows)) {
+    throw new Error('Invalid AgentBox inventory')
+  }
+  return rows.filter(
+    (row): row is Record<string, unknown> & { name: string } =>
+      (row?.provider === 'tenki' || row?.provider === 'luxor') && isNodiaName(row.name)
+  )
+}
+
 class MissingBox extends Error {}
 
 export function localHub() {
@@ -49,22 +63,47 @@ export function localHub() {
         throw new Error('Configure the Luxor provider on the local AgentBox hub first')
       }
     },
-    async submit(name: string, signal: AbortSignal) {
+    async inventory(signal?: AbortSignal) {
+      const [{ boxes }, { jobs }] = await Promise.all([
+        api('/boxes', undefined, signal),
+        api('/jobs', undefined, signal)
+      ])
+      return {
+        // The hub also includes synthetic job rows without a sandbox.
+        boxes: nodiaRows(boxes)
+          .filter((box) => box.sandboxId !== undefined)
+          .map((box) => ({
+            name: box.name,
+            boxId: id(box.id),
+            sandboxId: id(box.sandboxId)
+          })),
+        jobs: nodiaRows(jobs).map((job) => ({
+          name: job.name,
+          jobId: id(job.id),
+          status: id(job.status),
+          boxId: job.boxId === undefined ? undefined : id(job.boxId)
+        }))
+      }
+    },
+    async project(signal: AbortSignal) {
       const project = await api('/projects', { path: process.cwd() }, signal)
       if (
         typeof project.path !== 'string' ||
         realpathSync(project.path) !== realpathSync(process.cwd())
       )
         throw new Error('AgentBox resolved another project directory')
+      return id(project.id)
+    },
+    async submit(projectId: string, name: string, signal: AbortSignal, size: string) {
       const job = await api(
         '/boxes',
         {
-          projectId: id(project.id),
+          projectId,
           name,
           provider: 'tenki',
           agent: 'none',
           foreground: true,
-          opts: { persistent: false, carrySkip: true, vnc: false }
+          opts: { persistent: false, carrySkip: true, vnc: false, size }
         },
         signal
       )

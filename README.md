@@ -90,7 +90,7 @@ From the Git project to provision, use the absolute path to the built executable
 
 ```sh
 NODIA=/absolute/path/to/nodia/dist/nodia.cjs
-"$NODIA" create demo
+"$NODIA" create demo --size medium
 "$NODIA" ssh demo
 "$NODIA" pause demo
 "$NODIA" resume demo
@@ -100,6 +100,53 @@ NODIA=/absolute/path/to/nodia/dist/nodia.cjs
 Names are unique per local user and accept 1–128 letters, digits, underscores or hyphens.
 Destroy removes the VM and local identity. Save work before destroying. There is no
 automatic backup, replacement, migration or multi-device handoff.
+
+## Runtime and cost controls
+
+Each VM starts with a 15-minute provider deadline. A client reports workspace
+activity through the CLI. Nodia refreshes the deadline up to a four-hour
+continuous runtime limit. Explicit extension adds four hours to the limit and
+keeps idle expiry enabled. A resume from paused starts a new window. An SSH
+connection alone does not renew it. No client daemon or concurrency limit is
+required. The managed hub gets the same initial timeout on its next start.
+Nodia sets and verifies the deadline again on each successful create and resume.
+
+| `--size` | vCPU | RAM | Disk | Estimated USD/hour |
+| --- | ---: | ---: | ---: | ---: |
+| small | 2 | 4 GiB | 20 GiB | 0.17 |
+| medium (default) | 4 | 8 GiB | 20 GiB | 0.33 |
+| large | 8 | 16 GiB | 40 GiB | 0.67 |
+
+Estimates use [Luxor list prices](https://luxor.ai/pricing) before credits.
+Use `nodia fleet` for actual resources, billed running seconds and total USD
+when metering is available. Paused storage can still incur charges. On expiry
+Luxor normally pauses a used VM. [Provider exceptions and retention limits](https://luxor.ai/docs/sandbox/sessions)
+apply. Check the dashboard after outages or interrupted actions.
+
+### Monitoring from a client
+
+Send one JSON request on stdin to `nodia fleet --stdin`. Use the opaque IDs
+from creation or inventory. Responses include `machines` and an `error` flag
+for partial failures. Times are Unix milliseconds. Examples use placeholder IDs.
+
+- `{"action":"list"}` reconciles the local records, hub and provider without changes.
+- `{"action":"tick","active":["box.sandbox"]}` reports recent work. Call at startup
+  and about every 30 seconds while running, even when `active` is empty. Near
+  idle expiry Nodia checks for common build tools in the guest. Custom workloads
+  should report activity directly. Warn users when `deadline` is within two minutes.
+- `{"action":"extend","id":"box.sandbox","limitAt":1800000000000}` requires the
+  last observed limit to prevent duplicate extensions.
+- `{"action":"pause","id":"box.sandbox"}` pauses one VM. `{"action":"pauseAll"}`
+  pauses verified, locally managed instances.
+- `{"action":"reconnect","id":"box.sandbox"}` recovers a matching completed
+  job or reconnects a saved VM and may resume paid compute. Run
+  `nodia attach MACHINE --expect box.sandbox` with the returned machine name.
+- `{"action":"destroy","id":"box.sandbox"}` permanently removes a verified VM.
+  Confirm the ID first. Reconciliation never deletes infrastructure automatically.
+
+Treat conflicting identities, missing local evidence and uncertain submissions
+as read-only. Check AgentBox and Luxor before removing a pending local record
+or retrying a create. A stopped hub must be restarted with `nodia setup`.
 
 ## Client integration
 

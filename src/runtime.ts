@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { agentHome } from './auth'
+import { idleMs } from './policy'
 import { localHub } from './hub'
 
 const root = join(homedir(), '.nodia')
@@ -131,7 +132,7 @@ export function startHub(key: string) {
     [cli, 'hub', 'start', '--local', '--no-open'],
     'Could not start the local AgentBox hub. Check its port and logs.',
     90000,
-    { ...cloud, LUXOR_AUTH_TOKEN: key }
+    { ...cloud, LUXOR_AUTH_TOKEN: key, AGENTBOX_LUXOR_TIMEOUT_MS: String(idleMs) }
   )
   const pid = livePid()
   if (!pid) throw new Error('AgentBox did not publish a running hub.')

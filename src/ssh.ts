@@ -1,6 +1,6 @@
 import { LuxorSandbox, type Session } from '@tenkicloud/sandbox'
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import { credentials } from './auth'
 import { id } from './hub'
 
-async function withSession(sandboxId: string, run: (session: Session) => Promise<void>) {
+export async function withSession<T>(sandboxId: string, run: (session: Session) => Promise<T>) {
   // Keep gateway discovery on the authenticated service, even in a project shell.
   delete process.env.LUXOR_SANDBOX_GATEWAY_URL
   delete process.env.TENKI_SANDBOX_GATEWAY_URL
@@ -16,7 +16,7 @@ async function withSession(sandboxId: string, run: (session: Session) => Promise
   try {
     const session = await client.get(id(sandboxId))
     try {
-      await run(session)
+      return await run(session)
     } finally {
       session.release() // close() terminates the VM.
     }
@@ -30,7 +30,7 @@ test "$(git -C /workspace rev-parse --show-toplevel)" = /workspace
 sudo -n sh -eu -c '
   install -d -m 755 /run/sshd /etc/nodia
   cd /etc/nodia
-  ssh-keygen -q -t ed25519 -N "" -f host
+  test -f host || ssh-keygen -q -t ed25519 -N "" -f host
   printf "%s\\n" "$1" > authorized_keys
   chmod 644 authorized_keys
   cat > config <<EOF
@@ -46,7 +46,8 @@ EOF
 ' nodia "$1"`
 
 export async function prepare(sandboxId: string, key: string, host: string, signal: AbortSignal) {
-  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'nodia', '-f', key])
+  if (!existsSync(key))
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'nodia', '-f', key])
   const pub = readFileSync(key + '.pub', 'utf8').trim()
   await withSession(sandboxId, async (session) => {
     const result = await session.exec(['sh', '-c', setup, 'nodia', pub], {
