@@ -4,6 +4,7 @@ Run a Git project in a disposable development workspace from a terminal, an IDE,
 Start locally with Docker, bring a machine you already have over SSH, or provision a managed
 Luxor VM through AgentBox. The same CLI and TypeScript client work across providers.
 Nodia keeps its registry on your machine. Docker and SSH work without an account or a Nodia server.
+You can also [keep working from your phone](#keep-working-from-your-phone).
 
 | Provider | Where the project runs | Pause and resume | Requirements |
 | --- | --- | --- | --- |
@@ -141,6 +142,37 @@ cleanup. Compare the ID with the Docker label `io.swaplabs.nodia.workspace`, the
 marker, or the Luxor inventory. After saving work, use `destroy --name NAME --confirm`.
 If ownership cannot be verified, resolve the mismatch first. Deleting a registry file by
 hand can leave resources running. The registry is local metadata, not a backup of guest files.
+
+## Keep working from your phone
+
+Pair a phone once and it can open your workspaces while this computer is off. Each running workspace keeps
+an encrypted copy of your list and connects outward by itself, so no tunnel from this computer is involved.
+
+```sh
+nodia pair --relay https://relay.example.com/ --app https://nodia.example.com/
+nodia agent claude          # start something both this computer and your phone can rejoin
+nodia devices               # see or revoke phones
+nodia access status
+```
+
+Nodia runs no service for this. Host [the app](apps/mobile/README.md) and `dist/nodia-relay.cjs` yourself.
+The relay forwards encrypted traffic, needs no storage, and can see addresses, timing and sizes only.
+
+| | Docker | SSH | Luxor |
+| --- | --- | --- | --- |
+| Open from a phone with this computer off | No, it runs here | Yes, while that machine is on | Yes, while the VM runs |
+| Pauses by itself | No | No | At its deadline, 15 minutes after the last activity seen here |
+| Stays up for an agent with this computer off | – | Always on | With a [lifecycle authority](docs/access-authority.md), not yet verified live |
+| Start a paused one from a phone | No | No | Not yet, see the same page |
+
+- **Opening a workspace gives the phone its shell.** It can run commands and use every login inside.
+- Workspaces need Linux on x64 or arm64 with Node.js 22.15 or newer and util-linux.
+- Only programs started with `nodia agent` or on the phone can be rejoined, not an existing terminal.
+  Claude and `nodia agent -- COMMAND` report when they are working. Codex and plain shells do not.
+- A phone keeps its access for 7 days after this computer last published. Using Nodia here renews it.
+- `nodia access disable --confirm` revokes every phone and removes what Nodia added to your workspaces.
+
+[How it works and whom it trusts](docs/access.md).
 
 ## Embed in an IDE or agent
 

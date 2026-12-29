@@ -111,3 +111,28 @@ proves a bound which survives a crash straight after resume.
 Existing leases already set a provider deadline, `sticky: false` with a `maxDurationMs` of at most the
 idle interval. Luxor documents that a used session is paused at that deadline and a never-used or
 tailnet-attached one is terminated.
+
+## What it costs to run
+
+Measured on Linux x64 with Node 24. The first two numbers are proportional memory, which leaves out what
+Node processes share.
+
+| | |
+| --- | --- |
+| Runtime in an idle workspace | 32 MB, 0.3 % of one core, no relay traffic between heartbeats |
+| Each open terminal | 32 MB, up to 1 MB of scrollback included |
+| Program copied into a workspace | 1.1 MB |
+| Directory copy with one phone | 6 KB for 1 workspace, 28 KB for 50 |
+| A short command and its output | about 630 bytes through the relay |
+| Reachable again after a relay restart | 65 to 440 ms in five tries |
+
+## Limits worth knowing
+
+- A clone of a machine is refused by comparing host name, machine ID and hardware ID. A clone that keeps
+  all three cannot be told apart. Restore through Nodia, which retires the old identity.
+- Programs in a workspace run as the same user as its runtime. They can read its keys and pretend to be that
+  one workspace, including its reports of work. They cannot act for another workspace or a phone.
+- A clock that was far ahead when a workspace started keeps access closed there until it is enrolled again.
+- Restarting a container ends its programs. They are shown as cut off, and Nodia starts the runtime again
+  the next time it syncs.
+- Right after a machine is paused the relay may list it for up to a minute, and opening it then waits.

@@ -10,11 +10,20 @@ import type { AccessRequest, AccessResult } from '../contract'
 import { runBroker } from './broker'
 import { access } from './index'
 import { latest, sync } from './publish'
-import { change, configured, erase, keyStorage, read, readSecrets, saveSecrets } from './state'
+import {
+  change,
+  configured,
+  erase,
+  keyStorage,
+  ownerKeys,
+  read,
+  readSecrets,
+  saveSecrets
+} from './state'
 
-export const accessUsage = `nodia pair [--relay URL --app URL] [--selected NAME_OR_ID…]
+export const accessUsage = `nodia pair [--relay URL --app URL] [--selected ID…]
 nodia devices [revoke DEVICE]
-nodia access status | enroll [ID…] | sync | include ID… | exclude ID…
+nodia access status [--json] | enroll [ID…] | sync | include ID… | exclude ID…
 nodia access cold --url URL (write token on stdin) | cold --off
 nodia access authority set --key=KEY --seal=SEAL [--wake] [--budget-hours 12] [--lease-hours 4] ID…
 nodia access authority snapshot | authority remove [--force]
@@ -209,7 +218,10 @@ async function manage(args: string[]) {
     case undefined:
     case 'status': {
       const capabilities = await call({ method: 'access.capabilities' })
-      if (rest[0] === '--json') return console.log(JSON.stringify(capabilities))
+      if (rest[0] === '--json') {
+        const owner = capabilities.network && (await ownerKeys()).owner.key
+        return console.log(JSON.stringify({ ...capabilities, owner }))
+      }
       if (!capabilities.enabled) return console.log('Phone access is off. Run nodia pair.')
       console.log(
         `Relay ${capabilities.relay ?? 'none'}, app ${capabilities.app ?? 'none'}, keys in ${keyStorage() === 'system' ? 'the system credential store' : 'a private file'}.`
