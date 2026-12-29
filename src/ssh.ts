@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { credentials } from './auth'
+import { Fault } from './errors'
 import { id } from './hub'
 
 export async function withSession<T>(sandboxId: string, run: (session: Session) => Promise<T>) {
@@ -16,6 +17,7 @@ export async function withSession<T>(sandboxId: string, run: (session: Session) 
   try {
     const session = await client.get(id(sandboxId))
     try {
+      if (session.id !== sandboxId) throw new Fault('stale_instance')
       return await run(session)
     } finally {
       session.release() // close() terminates the VM.

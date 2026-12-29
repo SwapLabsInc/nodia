@@ -11,6 +11,13 @@ const remedies = {
   provider: 'Check AgentBox for a conflicting Luxor or Tenki plugin.',
   install: 'Check npm access and the provider installation.',
   image: 'Check the provider for an existing build before retrying.',
+  login: 'Sign in inside the VM or renew a login previously shared with this VM.',
+  unsaved_work:
+    'Uncommitted changes, stashes or unpushed commits detected. Save and push your work or take a checkpoint before discarding it.',
+  pause_first: 'Pause the current VM before restoring a checkpoint.',
+  not_running: 'Resume the VM to inspect its work before continuing.',
+  inspection_failed: 'Could not verify the guest checkout. Check Git and every linked worktree.',
+  checkpoint: 'Check the AgentBox checkpoint and its project. The source VM is retained.',
   stale_instance: 'Refresh the workspace inventory.',
   pending: 'Check AgentBox jobs and Luxor before retrying.',
   busy: 'Wait for the current workspace operation to finish.',

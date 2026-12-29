@@ -1,3 +1,4 @@
+import { request } from './contract'
 import { z } from 'zod'
 import { failure, Fault } from './errors'
 import { machineFor, machineName, workspaceId as logicalId } from './identity'
@@ -5,68 +6,15 @@ import { activity, monitor } from './fleet'
 import { onboard, capabilities } from './setup'
 import { resources } from './policy'
 
-const name = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/)
-const workspaceId = z.string().regex(/^ws-[0-9a-f]{24}$/)
-const instance = z.string().regex(/^[\w-]{1,128}\.[\w-]{1,128}$/)
-const target = z.union([z.strictObject({ workspaceId }), z.strictObject({ name })])
-const active = z.array(instance)
-const token = z.string().trim().min(1).max(520)
-const request = z.discriminatedUnion('method', [
-  z.strictObject({ method: z.enum(['capabilities', 'setup.status']) }),
-  z.strictObject({ method: z.literal('workspace.identify'), name }),
-  z.strictObject({
-    method: z.literal('auth.login'),
-    login: z.union([z.strictObject({ token }), z.strictObject({ browser: z.literal(true) })]),
-    disconnect: z.boolean()
-  }),
-  z.strictObject({ method: z.literal('auth.logout'), disconnect: z.boolean() }),
-  z.strictObject({
-    method: z.literal('setup.install'),
-    acceptPlugin: z.literal(true),
-    token: token.optional()
-  }),
-  z.strictObject({
-    method: z.literal('setup.prepare'),
-    acceptPlugin: z.literal(true),
-    acceptCharges: z.literal(true)
-  }),
-  z.strictObject({
-    method: z.literal('workspace.create'),
-    target,
-    operationId: name,
-    size: name.optional()
-  }),
-  z.strictObject({ method: z.literal('workspace.cancel'), target, operationId: name }),
-  z.strictObject({
-    method: z.enum([
-      'workspace.connect',
-      'workspace.pause',
-      'workspace.resume',
-      'workspace.destroy'
-    ]),
-    target,
-    expected: instance
-  }),
-  z.strictObject({ method: z.literal('workspace.activity'), active }),
-  z.strictObject({ method: z.literal('workspace.list'), known: z.boolean().optional() }),
-  z.strictObject({ method: z.literal('fleet.tick'), active, known: z.boolean().optional() }),
-  z.strictObject({ method: z.literal('fleet.pauseAll') }),
-  z.strictObject({
-    method: z.enum(['fleet.reconnect', 'fleet.pause', 'fleet.destroy']),
-    id: instance
-  }),
-  z.strictObject({
-    method: z.literal('fleet.extend'),
-    id: instance,
-    limitAt: z.number().int().positive()
-  })
-])
 export type WorkspaceCommand = {
   mode: string
   name: string
   expected?: { boxId: string; sandboxId: string }
   size?: string
   operationId?: string
+  agent?: 'claude' | 'codex'
+  borrowCredentials?: string[]
+  ref?: string
 }
 type Workspace = (input: WorkspaceCommand) => Promise<unknown>
 
@@ -111,11 +59,13 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
       return monitor({ action: 'pauseAll' })
     case 'fleet.pause':
     case 'fleet.destroy':
+    case 'fleet.discard':
     case 'fleet.reconnect':
     case 'fleet.extend':
       return monitor({
         action: r.method.slice(6),
         id: r.id,
+        confirmLossOfWork: 'confirmLossOfWork' in r ? r.confirmLossOfWork : undefined,
         limitAt: 'limitAt' in r ? r.limitAt : undefined
       })
     default: {
@@ -126,12 +76,24 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
           mode: 'create',
           name,
           size: resources(r.size),
+          borrowCredentials: r.borrowing?.agents,
           operationId: r.operationId
         })
       if (r.method === 'workspace.cancel')
         return workspace({ mode: 'destroy', name, operationId: r.operationId })
+      if (r.method === 'checkpoint.list' || r.method === 'checkpoint.remove')
+        return workspace({ mode: r.method, name, ref: 'ref' in r ? r.ref : undefined })
       const [boxId, sandboxId] = r.expected.split('.')
-      return workspace({ mode: r.method.slice(10), name, expected: { boxId, sandboxId } })
+      return workspace({
+        mode: r.method.replace(/^workspace\./, ''),
+        name,
+        expected: { boxId, sandboxId },
+        ref: 'ref' in r ? r.ref : undefined,
+        agent: 'agent' in r ? r.agent : undefined,
+        ...(r.method === 'workspace.restore'
+          ? { operationId: r.operationId, size: resources(r.size) }
+          : {})
+      })
     }
   }
 }
@@ -159,9 +121,15 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
   try {
     if (extraArgs) throw new Fault('invalid_request')
     const input = await readRequest()
-    readOnly = ['capabilities', 'setup.status', 'workspace.list', 'workspace.connect'].includes(
-      input.method
-    )
+    readOnly = [
+      'capabilities',
+      'setup.status',
+      'workspace.list',
+      'workspace.connect',
+      'workspace.inspect',
+      'credentials.status',
+      'checkpoint.list'
+    ].includes(input.method)
     const result = await dispatch(input, workspace)
     console.log(JSON.stringify({ version: 1, ok: true, result: result ?? null }))
   } catch (error) {

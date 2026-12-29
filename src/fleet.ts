@@ -1,4 +1,6 @@
-import { workspaceId, quote } from './identity'
+import { lineage } from './checkpoints'
+import { destroyChecked } from './guest'
+import { quote, workspaceId } from './identity'
 import { Fault, failure } from './errors'
 import { LuxorSandbox, type Session } from '@tenkicloud/sandbox'
 import { createHash } from 'node:crypto'
@@ -22,9 +24,12 @@ const actionable = (vm: Candidate) =>
   managed(vm) && (vm.state === 'RUNNING' || vm.state === 'PAUSED')
 
 function request(raw: string) {
-  const { action, id: target, active = [], limitAt } = JSON.parse(raw)
+  const { action, id: target, active = [], limitAt, confirmLossOfWork } = JSON.parse(raw)
   if (
-    !['list', 'tick', 'pauseAll', 'pause', 'extend', 'destroy', 'reconnect'].includes(action) ||
+    !['list', 'tick', 'pauseAll', 'pause', 'extend', 'destroy', 'discard', 'reconnect'].includes(
+      action
+    ) ||
+    (action === 'discard' && confirmLossOfWork !== true) ||
     (action === 'extend' && (!Number.isSafeInteger(limitAt) || limitAt <= 0)) ||
     !Array.isArray(active) ||
     !active.every((v) => typeof v === 'string') ||
@@ -137,7 +142,9 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
     } else readLease(dir, box, sandbox)
     switch (req.action) {
       case 'destroy':
-        await hub.action(box, 'destroy')
+      case 'discard':
+        if (req.action === 'discard') await hub.action(box, 'destroy')
+        else await destroyChecked(hub, box, sandbox)
         rmSync(dir, { recursive: true, force: true })
         vm.state = 'TERMINATED'
         return
@@ -194,7 +201,9 @@ function describe(vm: Candidate) {
       ? Math.min(vm.timeoutAt ?? Infinity, lease?.idleAt ?? Infinity, lease?.limitAt ?? Infinity)
       : undefined
   return {
-    workspaceId: workspaceId(vm.name),
+    ...(managed(vm)
+      ? lineage(dir, vm.name, key(vm))
+      : { workspaceId: workspaceId(vm.name), current: false }),
     id: key(vm),
     instanceId: managed(vm) ? key(vm) : undefined,
     canExtend: Boolean(lease && vm.state === 'RUNNING'),
@@ -236,6 +245,7 @@ export async function fleet(stdin: boolean) {
 export async function monitor(input: {
   action: string
   id?: string
+  confirmLossOfWork?: boolean
   limitAt?: number
   active?: string[]
   known?: boolean

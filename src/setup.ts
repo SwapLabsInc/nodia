@@ -61,6 +61,9 @@ export function capabilities() {
     tokenLogin: true,
     pause: true,
     resume: true,
+    checkpoints: true,
+    succession: true,
+    credentialAgents: ['claude', 'codex'],
     sizes,
     defaultSize,
     policy

@@ -1,3 +1,14 @@
+import {
+  capture,
+  location,
+  points,
+  readCatalog,
+  restoreGuest,
+  saveCatalog,
+  verifyPoint,
+  type Point
+} from './checkpoints'
+import { inspectGit, destroyChecked, authStatus } from './guest'
 import { SessionNotFoundError } from '@tenkicloud/sandbox'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
@@ -53,7 +64,90 @@ async function main([mode, arg, ...options]: string[]) {
   if (result) console.log(JSON.stringify(result))
 }
 
-async function workspace({ mode, name, expected, size, operationId }: WorkspaceCommand) {
+async function workspace(input: WorkspaceCommand) {
+  const logical = input.name
+  if (input.mode === 'attach') return instance(input, logical)
+  mkdirSync(join(root, 'continuity'), { recursive: true, mode: 0o700 })
+  async function route() {
+    const data = readCatalog(logical)
+    const name = data.current
+    const owner = join(root, name, 'logical')
+    if (
+      (existsSync(owner) && readFileSync(owner, 'utf8') !== logical) ||
+      (name !== logical && existsSync(join(root, name)) && !existsSync(owner))
+    )
+      throw new Fault('stale_instance')
+    if (input.mode === 'checkpoint.list' || input.mode === 'checkpoint.remove')
+      return points(localHub(), logical, input.ref)
+    if (input.mode === 'restore') {
+      const p = data.points.find((p) => p.ref === input.ref)
+      const expected = input.expected!
+      const old = expected.boxId + '.' + expected.sandboxId
+      const candidate = machineName(
+        'restore-' +
+          createHash('sha256')
+            .update(logical + ':' + input.ref + ':' + input.operationId)
+            .digest('hex')
+      )
+      if (data.current === candidate && data.previous === old && data.replacement) {
+        const [boxId, sandboxId] = data.replacement.split('.')
+        return instance({ mode: 'connect', name, expected: { boxId, sandboxId } }, logical)
+      }
+      if (!p) throw new Fault('checkpoint')
+      const hub = localHub()
+      const dir = join(root, name)
+      return exclusive(dir, async () => {
+        if (existsSync(dir)) {
+          readLease(dir, expected.boxId, expected.sandboxId)
+          const current = await hub.details(expected.boxId)
+          if (
+            current.sandboxId !== expected.sandboxId ||
+            current.projectRoot !== p.project ||
+            current.name !== name
+          )
+            throw new Fault('stale_instance')
+          if (!(await withSession(expected.sandboxId, async (s) => s.state === 'PAUSED')))
+            throw new Fault('pause_first')
+        } else if (p.instance !== old || p.source !== name || (await hub.exists(expected.boxId))) {
+          throw new Fault('stale_instance')
+        }
+        await verifyPoint(hub, p)
+        const result = await instance(
+          { mode: 'create', name: candidate, size: input.size, expected },
+          logical,
+          p
+        )
+        if (!result || !('instanceId' in result)) throw new Fault('checkpoint')
+        // A provider-side resume during provisioning leaves the candidate unattached.
+        if (existsSync(dir)) {
+          readLease(dir, expected.boxId, expected.sandboxId)
+          if (
+            (await hub.box(expected.boxId)) !== expected.sandboxId ||
+            !(await withSession(expected.sandboxId, async (s) => s.state === 'PAUSED'))
+          )
+            throw new Fault('pending')
+        }
+        saveCatalog(logical, {
+          ...data,
+          current: candidate,
+          previous: old,
+          replacement: result.instanceId
+        })
+        return result
+      })
+    }
+    return instance({ ...input, name }, logical)
+  }
+  if (input.mode === 'ssh')
+    return instance({ ...input, name: readCatalog(logical).current }, logical)
+  return exclusive(location(logical), route)
+}
+
+async function instance(
+  { mode, name, expected, size, operationId, borrowCredentials, agent }: WorkspaceCommand,
+  logical: string,
+  restore?: Point
+) {
   const dir = join(root, name)
   const operation = join(dir, 'create-operation')
   const key = join(dir, 'identity')
@@ -76,7 +170,7 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
   }
   function ready(boxId: string, sandboxId: string) {
     return {
-      workspaceId: workspaceId(name),
+      workspaceId: workspaceId(logical),
       id: boxId + '.' + sandboxId,
       instanceId: boxId + '.' + sandboxId,
       directory: '/workspace',
@@ -96,19 +190,37 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
       process.once('SIGTERM', cancel)
       process.once('SIGINT', cancel)
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(10 * 60 * 1000)])
-      const projectId = await hub.project(signal)
+      const projectId = await hub.project(signal, restore?.project)
       signal.throwIfAborted()
       mkdirSync(dir, { mode: 0o700 })
+      if (logical !== name)
+        writeFileSync(join(dir, 'logical'), logical, { mode: 0o600, flag: 'wx' })
       const pendingAt = Date.now()
       if (operationId) writeFileSync(operation, operationId, { mode: 0o600, flag: 'wx' })
       saveState(dir, { pendingAt })
       let jobId: string | undefined
       let boxId: string | undefined
+      let verifiedSandbox: string | undefined
       try {
-        jobId = await hub.submit(projectId, name, signal, size ?? resources())
+        jobId = await hub.submit(projectId, name, signal, size ?? resources(), {
+          snapshot: restore?.ref,
+          borrowCredentials
+        })
         saveState(dir, { jobId, pendingAt })
         boxId = await hub.wait(jobId, signal)
-        const sandboxId = await hub.box(boxId)
+        const current = await hub.details(boxId)
+        const sandboxId = current.sandboxId
+        if (
+          current.name !== name ||
+          (restore &&
+            (current.projectRoot !== restore.project ||
+              restore.instance.split('.')[0] === boxId ||
+              restore.instance.split('.')[1] === sandboxId)) ||
+          (expected && (expected.boxId === boxId || expected.sandboxId === sandboxId))
+        )
+          throw new Fault('stale_instance')
+        verifiedSandbox = sandboxId
+        if (restore) await restoreGuest(sandboxId, restore)
         await prepare(sandboxId, key, target(sandboxId).host, signal)
         signal.throwIfAborted()
         const lease = await withSession(sandboxId, (session) => arm(session, id(boxId)))
@@ -121,8 +233,11 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
             'pending',
             `Submission status unknown. Check AgentBox for ${name} before retrying.`
           )
-        else if (boxId) await hub.action(boxId, 'destroy')
-        else await cancelJob(jobId)
+        else if (boxId) {
+          if (!verifiedSandbox || (await hub.box(boxId)) !== verifiedSandbox)
+            throw new Fault('stale_instance')
+          await hub.action(boxId, 'destroy')
+        } else await cancelJob(jobId)
         rmSync(dir, { recursive: true, force: true })
         throw error
       }
@@ -131,8 +246,14 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
 
   async function cancelJob(jobId: string) {
     const job = await hub.cancel(jobId)
-    if (job.boxId && !job.boxDestroyed) await hub.action(id(job.boxId), 'destroy')
-    else if (
+    if (job.id !== jobId) throw new Fault('stale_instance')
+    if (job.boxId && !job.boxDestroyed) {
+      if (job.status !== 'done') throw new Fault('pending')
+      const box = id(job.boxId)
+      const current = await hub.details(box)
+      if (current.name !== name) throw new Fault('stale_instance')
+      await destroyChecked(hub, box, current.sandboxId)
+    } else if (
       typeof job.status !== 'string' ||
       !['done', 'failed', 'cancelled'].includes(job.status)
     )
@@ -181,6 +302,19 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
     }
     if ((await hub.box(boxId)) !== sandboxId)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
+    if (mode === 'checkpoint.create') return capture(hub, logical, name, boxId, sandboxId)
+    if (mode === 'review') {
+      const running = await withSession(sandboxId, async (s) => s.state === 'RUNNING')
+      const history = await points(hub, logical)
+      if (!running) return { ...history, running: false }
+      const git = await inspectGit(sandboxId).catch(() => null)
+      const credentials = await authStatus(hub, sandboxId)
+      return { ...history, running: true, git, credentials }
+    }
+    if (mode === 'inspect') return inspectGit(sandboxId)
+    if (mode === 'credentials.renew') await hub.renew(boxId, sandboxId, agent!)
+    if (mode === 'credentials.status' || mode === 'credentials.renew')
+      return authStatus(hub, sandboxId)
     if (mode === 'connect') return ready(boxId, sandboxId)
     if (mode === 'ssh' || mode === 'attach') {
       execFileSync(
@@ -214,7 +348,7 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
       return ready(boxId, sandboxId)
     }
     if (mode === 'destroy') {
-      await hub.action(boxId, 'destroy')
+      await destroyChecked(hub, boxId, sandboxId)
       return rmSync(dir, { recursive: true, force: true })
     }
     await hub.action(boxId, 'pause')
@@ -223,7 +357,10 @@ async function workspace({ mode, name, expected, size, operationId }: WorkspaceC
   return exclusive(dir, act)
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error('Nodia:', error.message)
-  process.exitCode = 1
-})
+export { createClient, nodeClient, NodiaError } from './sdk'
+
+if (require.main === module)
+  main(process.argv.slice(2)).catch((error) => {
+    console.error('Nodia:', error.message)
+    process.exitCode = 1
+  })
