@@ -139,7 +139,8 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
   const sandbox = id(vm.sandboxId)
   return exclusive(dir, async () => {
     // One writer at a time. An authority that holds this lease has to let go of it first.
-    if (req.action !== 'tick') await takeBack(key(vm))
+    if (req.action !== 'tick')
+      await takeBack(key(vm), req.action === 'extend' || req.action === 'reconnect')
     if ((await hub.box(box)) !== sandbox)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
     if (vm.kind === 'recoverable') {
@@ -200,7 +201,11 @@ async function costs(client: LuxorSandbox, items: Candidate[]) {
 
 function describe(vm: Candidate) {
   const dir = join(root, vm.name)
-  const lease = vm.kind === 'managed' ? readLease(dir, id(vm.boxId), id(vm.sandboxId)) : undefined
+  // While somebody else keeps the lease, only the provider's own deadline means anything here.
+  const lease =
+    vm.kind === 'managed' && !delegationOf(key(vm))
+      ? readLease(dir, id(vm.boxId), id(vm.sandboxId))
+      : undefined
   const { cpu = 0, memoryMb = 0, diskGb = 0 } = vm
   const memoryGb = memoryMb / 1024
   const deadline =

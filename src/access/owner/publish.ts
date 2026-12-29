@@ -19,7 +19,7 @@ import {
 import { createSnapshot, forReader } from '../protocol/snapshot'
 import type { AccessResult } from '../contract'
 import { changeDelegations, delegations } from '../fence'
-import { wantedDelegations } from './authority'
+import { refreshLocal, wantedDelegations } from './authority'
 import { ticketsFor } from './tickets'
 import { discover, targetFor, type Candidate, type FleetReader, type Found } from './inventory'
 import {
@@ -295,6 +295,8 @@ async function acknowledge(node: string, revision: number) {
       )
     if (s.authority?.key === node)
       s.authority.acknowledged = Math.max(s.authority.acknowledged, revision)
+    // It has read a directory that no longer names it, and has stopped by the time it says so.
+    if (revision >= s.published) s.retiring = s.retiring.filter((key) => key !== node)
     const found = s.nodes.find((n) => n.key === node)
     if (found) found.acknowledged = Math.max(found.acknowledged, revision)
   })
@@ -304,7 +306,7 @@ async function acknowledge(node: string, revision: number) {
 async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
   const online = new Set<string>()
   const state = read()
-  if (!state.relay || !state.nodes.length) return online
+  if (!state.relay || (!state.nodes.length && !waiting.size)) return online
   const { owner, routing } = await ownerKeys()
   const routes = await ticketsFor(
     owner.key,
@@ -414,28 +416,33 @@ export async function sync(options: SyncOptions = {}) {
     120_000
   )
 }
-// Hands leases over only to an authority that has just answered, and never leaves two writers.
+// Hands leases over only to an authority that has just answered, takes them back only from one that has
+// confirmed that it let go, and so never leaves two writers.
 async function delegate(found: Found, guests: Map<string, Candidate>) {
   const state = read()
-  const answered = state.authority && state.authority.acknowledged >= state.published
+  const { authority, retiring, published } = state
+  if (retiring.length || (authority && authority.acknowledged < published)) return
   const wanted = wantedDelegations(state)
   const current = delegations()
-  const same = (a: typeof current) =>
-    JSON.stringify(a.map((d) => [d.instance, d.incarnation]).sort())
-  if (!answered || same(wanted) === same(current)) return
+  const same = (all: typeof current) =>
+    JSON.stringify(all.map((d) => [d.instance, d.incarnation, d.authority]).sort())
+  if (same(wanted) === same(current)) return
+  for (const { instance } of current)
+    if (!wanted.some((d) => d.instance === instance)) refreshLocal(instance)
   await changeDelegations(() => wanted)
   await change((s) => reconcile(s, found))
   const snapshot = await publish()
   if (snapshot) await distribute(snapshot, guests)
 }
 async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
-  const { published, authority, cold, devices, network } = read()
+  const { published, authority, retiring, cold, devices, network } = read()
   const waiting = new Set(
     active(read())
       .filter((n) => n.acknowledged < published)
       .map((n) => n.key)
   )
   if (authority && authority.acknowledged < published) waiting.add(authority.key)
+  for (const key of retiring) waiting.add(key)
   const online = await overRelay(snapshot, waiting)
   for (const node of active(read())) {
     const candidate = guests.get(node.workspace)

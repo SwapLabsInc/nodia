@@ -89,9 +89,12 @@ export async function serve({ directory, provider, policy, tickMs = 30_000, http
     const listed = next.manifest.authority === me.key
     mine = listed ? await openEnvelope('authority', next, me.key, keys.seal) : undefined
     current = next
-    // Losing the role ends every permission at once, including for starts not yet asked for.
-    authority.use(mine?.bindings ?? [])
-    links.set(mine?.routes ?? [])
+    // Losing the role ends every permission at once. The owner is told only after whatever was already
+    // under way has finished, because from then on its own computer may change these machines.
+    await authority.use(mine?.bindings ?? [])
+    if (mine) links.set(mine.routes)
+    // Leave time for that answer before hanging up for good.
+    else setTimeout(() => mine || links.set([]), 2000).unref()
     for (const { check } of channels) check()
   }
   let queue: Promise<unknown> = Promise.resolve()
@@ -129,11 +132,18 @@ export async function serve({ directory, provider, policy, tickMs = 30_000, http
         callers,
         handlers: {
           status: (target) => authority.status(target),
-          wake: (request) => authority.wake(remote, request),
+          wake: (request) =>
+            authority.wake(remote, request, () => {
+              try {
+                return callers().includes('wake')
+              } catch {
+                return false
+              }
+            }),
           operation: ({ operation }) => authority.operation(operation),
           activity: (report) =>
             authority.activity(remote === own.owner ? {} : { node: remote }, report),
-          reclaim: ({ epoch: _epoch, ...target }) => authority.reclaim(target),
+          reclaim: ({ epoch: _epoch, fresh, ...target }) => authority.reclaim(target, fresh),
           publish: async ({ snapshot }) => {
             await accepted(snapshot)
             return version()

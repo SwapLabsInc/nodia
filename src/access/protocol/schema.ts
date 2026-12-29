@@ -361,7 +361,8 @@ export const methods = {
     // The owner takes the lease back before its own fleet polling may change the instance.
     reclaim: method(
       ['owner'],
-      z.strictObject({ ...target.shape, epoch: count }),
+      // `fresh` is a person starting or extending it by hand. Nothing else begins a new budget.
+      z.strictObject({ ...target.shape, epoch: count, fresh: z.boolean().optional() }),
       z.strictObject({ lease: leaseView, outstanding: operationView.optional() })
     )
   },

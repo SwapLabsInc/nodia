@@ -23,7 +23,11 @@ const lease = z.strictObject({
   sequence: z.number().int().nonnegative(),
   ended: z.enum(['idle', 'budget']).optional(),
   // Until then the owner's computer may change the machine, and this service will not.
-  ownerUntil: time.optional()
+  ownerUntil: time.optional(),
+  // The owner started or extended it by hand, which begins a new budget when its turn ends.
+  fresh: z.boolean().optional(),
+  // When the owner's directory stopped listing it. The lease waits here in case that was a mistake.
+  lostAt: time.optional()
 })
 export type Lease = z.infer<typeof lease>
 const operation = z.strictObject({

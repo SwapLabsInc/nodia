@@ -256,25 +256,193 @@ test('a start whose outcome is unknown stays unknown, and is never submitted aga
   )
 })
 
-test("while the owner's computer holds the lease, this service changes nothing", async () => {
+test("the owner's turn: nothing is stopped or shortened, and work still adds time", async () => {
   const w = world()
   const a = w.make()
-  await a.activity({ node }, w.report('working'))
+  await a.activity({ node }, w.report('input'))
+  w.pass(7 * minute)
+  // A checkpoint, say: the machine is claimed, and nothing sets a new deadline.
   const { lease } = await a.reclaim(target)
   assert.ok(lease.epoch >= 2)
-  const calls = { ...w.cloud.calls }
-  w.pass(9 * minute)
+  await a.tick()
+  const left = () => (w.cloud.machine('box.sb').deadline! - w.now()) / minute
+  assert.equal(Math.round(left()), 9)
+  await a.activity({}, w.report('working'))
+  assert.equal(Math.round(left()), 16)
+  // The owner sets a longer deadline by hand. Reports during the turn never pull it back.
+  w.cloud.machine('box.sb').deadline = w.now() + 40 * minute
   await a.activity({ node }, w.report('working'))
   await a.tick()
-  assert.deepEqual(
-    [w.cloud.calls.pause, w.cloud.calls.setDeadline],
-    [calls.pause, calls.setDeadline]
-  )
-  // Work that the owner's computer can see protects the machine like any other.
-  w.pass(2 * minute)
+  assert.equal(Math.round(left()), 40)
+  assert.equal(w.cloud.calls.pause, 0)
+})
+
+test("the end of the owner's turn starts from what is true then", async () => {
+  // One unanswered reading at that moment is no reason to pause a machine with time left.
+  const w = world()
+  const a = w.make()
+  await a.activity({ node }, w.report('input'))
+  w.pass(5 * minute)
+  await a.reclaim(target)
+  w.cloud.machine('box.sb').deadline = w.now() + 15 * minute
+  w.pass(10 * minute + 1)
+  w.cloud.trouble = [{ call: 'read', how: 'refuse', times: 1 }]
   await a.tick()
-  await a.activity({}, w.report('working'))
-  w.pass(10 * minute)
   await a.tick()
+  assert.equal(w.cloud.calls.pause, 0)
   assert.equal(w.cloud.machine('box.sb').state, 'running')
+
+  // Paused and started again by hand near the end of a budget: that is a new one.
+  const v = world({ budgetMs: 60 * minute })
+  const b = v.make()
+  for (let i = 0; i < 59; i++) {
+    await b.activity({ node }, v.report('working'))
+    v.pass(minute)
+  }
+  await b.reclaim(target, true)
+  v.cloud.machine('box.sb').deadline = v.now() + 15 * minute
+  for (let i = 0; i < 40; i++) {
+    v.pass(minute)
+    await b.activity({ node }, v.report('working'))
+    await b.tick()
+  }
+  assert.equal(v.cloud.machine('box.sb').state, 'running')
+  // A checkpoint is not. The approved hour still ends when it was going to.
+  const u = world({ budgetMs: 60 * minute })
+  const c = u.make()
+  for (let i = 0; i < 90; i++) {
+    if (i === 30) await c.reclaim(target)
+    await c.activity({ node }, u.report('working')).catch(() => {})
+    u.pass(minute)
+    await c.tick()
+  }
+  assert.ok(u.cloud.ranMs('box.sb') <= 60 * minute, String(u.cloud.ranMs('box.sb') / minute))
+})
+
+test('somebody typing calls off a pause that did not happen', async () => {
+  const w = world()
+  const a = w.make()
+  await a.activity({ node }, w.report('input'))
+  w.pass(15 * minute)
+  w.cloud.trouble = [{ call: 'pause', how: 'refuse', times: 1 }]
+  await a.tick()
+  assert.equal(a.leaseOf(target)!.state, 'pausing')
+  await a.activity({ node }, w.report('input'))
+  await a.tick()
+  assert.equal(a.leaseOf(target)!.state, 'armed')
+  assert.equal(w.cloud.machine('box.sb').state, 'running')
+})
+
+// Holds back the next reading, so that something else can happen while a decision waits for it.
+function slowRead(w: ReturnType<typeof world>) {
+  const gate = Promise.withResolvers<void>()
+  const reached = Promise.withResolvers<void>()
+  const call = w.cloud.call.bind(w.cloud)
+  w.cloud.call = async (...args) => {
+    const reading = await call(...args)
+    if (args[0] === 'read') {
+      w.cloud.call = call
+      reached.resolve()
+      await gate.promise
+    }
+    return reading
+  }
+  return { reached: reached.promise, go: gate.resolve }
+}
+test('losing the permission stops a decision that was already being made', async () => {
+  const w = world()
+  const a = w.make()
+  await a.activity({ node }, w.report('input'))
+  w.pass(15 * minute)
+  const read = slowRead(w)
+  const ticking = a.tick()
+  await read.reached
+  let told = false
+  const used = a.use([]).then(() => (told = true))
+  await Promise.resolve()
+  // The owner is not told that it has the machine back while something is still under way.
+  assert.equal(told, false)
+  read.go()
+  await Promise.all([ticking, used])
+  assert.equal(w.cloud.calls.pause, 0)
+
+  const v = world({}, { state: 'paused' })
+  const b = v.make()
+  let allowed = true
+  const slow = slowRead(v)
+  const waking = b.wake('phone', v.tap('1'), () => allowed)
+  await slow.reached
+  allowed = false
+  slow.go()
+  assert.equal((await waking).state, 'blocked')
+  assert.equal(v.cloud.calls.resume, 0)
+
+  // Bindings that ran out are as good as none.
+  const u = world({ until: 1_800_000_000_000 + 5 * minute })
+  const c = u.make()
+  await c.activity({ node }, u.report('input'))
+  u.pass(20 * minute)
+  u.cloud.machine('box.sb').deadline = u.now() + 60 * minute
+  u.cloud.machine('box.sb').state = 'running'
+  await c.tick()
+  assert.equal(u.cloud.calls.pause, 0)
+})
+
+test('one incomplete directory does not hand out a second budget', async () => {
+  const w = world({ budgetMs: 60 * minute })
+  const a = w.make()
+  for (let i = 0; i < 120; i++) {
+    if (i === 50) await a.use([])
+    if (i === 52) await a.use([w.bound])
+    await a.activity({ node }, w.report('working')).catch(() => {})
+    w.pass(minute)
+    await a.tick()
+  }
+  assert.ok(w.cloud.ranMs('box.sb') <= 60 * minute, String(w.cloud.ranMs('box.sb') / minute))
+})
+
+test('a clock that was wrong for a moment does not buy hours', async () => {
+  const w = world()
+  const a = w.make()
+  await a.activity({ node }, w.report('input'))
+  w.pass(360 * minute)
+  w.cloud.machine('box.sb').state = 'running'
+  await a.activity({ node }, w.report('input'))
+  w.pass(-360 * minute)
+  for (let i = 0; i < 30 && w.cloud.machine('box.sb').state === 'running'; i++) {
+    await a.tick()
+    w.pass(minute)
+  }
+  assert.equal(w.cloud.machine('box.sb').state, 'paused')
+})
+
+test('a start that never answered does not stand in the way of the next one', async () => {
+  const w = world({}, { state: 'paused' })
+  const a = w.make()
+  const first = w.tap('1')
+  assert.equal((await a.wake('phone', first)).state, 'running_unverified')
+  for (let i = 0; i < 20; i++) {
+    w.pass(minute)
+    await a.tick()
+  }
+  const over = await a.operation(first.operation)
+  assert.deepEqual([over.state, over.mayBeBilling], ['failed', false])
+  assert.equal((await a.wake('phone', w.tap('2'))).state, 'running_unverified')
+  assert.equal(w.cloud.calls.resume, 2)
+})
+
+test('a provider that never answers holds up one call, not everything after it', async () => {
+  const w = world()
+  const a = new Authority({
+    provider: fakeProvider((call, i, at) => w.cloud.call(call, i, at), true),
+    store: memoryStore(),
+    now: w.now,
+    policy: { callMs: 50 }
+  })
+  void a.use([w.bound])
+  w.cloud.trouble = [{ call: 'setDeadline', how: 'hang', times: 1 }]
+  await a.activity({ node }, w.report('input'))
+  await a.activity({ node }, w.report('working'))
+  await a.tick()
+  assert.ok((await a.reclaim(target)).lease.epoch > 0)
 })

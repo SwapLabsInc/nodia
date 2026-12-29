@@ -95,6 +95,9 @@ const state = z.strictObject({
       acknowledged: z.number().int().nonnegative()
     })
     .optional(),
+  // Authorities that were removed or replaced and have not yet confirmed that they know it. Until then
+  // they may still act, so nobody else gets their leases.
+  retiring: z.array(key).max(8),
   cold: relayUrl.optional()
 })
 export type State = z.infer<typeof state>
@@ -224,7 +227,8 @@ export async function initialise(origins: { relay?: string; app?: string }) {
       rows: [],
       tombstones: [],
       failures: {},
-      direct: {}
+      direct: {},
+      retiring: []
     }
     durable(statePath, JSON.stringify(state.parse(fresh)))
   })

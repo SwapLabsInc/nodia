@@ -371,7 +371,7 @@ async function instance(
       return rmSync(dir, { recursive: true, force: true })
     }
     if (['pause', 'resume', 'destroy', 'checkpoint.create'].includes(mode))
-      await takeBack(boxId + '.' + sandboxId)
+      await takeBack(boxId + '.' + sandboxId, mode === 'resume')
     if ((await hub.box(boxId)) !== sandboxId)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
     if (mode === 'checkpoint.create') return capture(hub, logical, name, boxId, sandboxId)

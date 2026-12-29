@@ -20,6 +20,8 @@ export type Policy = {
   // How long an unanswered start may stay open before a paused reading settles it as not started.
   startMs: number
   consentMs: number
+  // A provider that takes longer than this has not answered. What it was asked may still happen.
+  callMs: number
 }
 export const defaultPolicy: Policy = {
   idleMs: defaultIdleMs,
@@ -27,7 +29,8 @@ export const defaultPolicy: Policy = {
   lostMs: 5 * 60_000,
   ownerMs: 10 * 60_000,
   startMs: 3 * 60_000,
-  consentMs: 5 * 60_000
+  consentMs: 5 * 60_000,
+  callMs: 20_000
 }
 type Options = {
   provider: Provider
@@ -44,6 +47,8 @@ const targetOf = ({ workspace, incarnation, generation }: Target): Target => ({
   incarnation,
   generation
 })
+const hour = 60 * 60_000
+const day = 24 * hour
 const settled = ['attach_ready', 'blocked', 'failed']
 const open = (o: Operation) => !settled.includes(o.state)
 
@@ -61,10 +66,14 @@ export class Authority {
     this.provider = options.provider
     this.ledger = options.store.read()
   }
+  // Permissions are judged by a clock that never runs backwards.
   now() {
-    const now = Math.max((this.options.now ?? Date.now)(), this.ledger.highestTime)
-    this.ledger.highestTime = now
-    return now
+    this.ledger.highestTime = Math.max(this.clock(), this.ledger.highestTime)
+    return this.ledger.highestTime
+  }
+  // Leases follow the real one, so that a clock that was wrong for a moment does not buy hours.
+  private clock() {
+    return (this.options.now ?? Date.now)()
   }
   private save() {
     this.options.store.save(this.ledger)
@@ -81,14 +90,23 @@ export class Authority {
   }
 
   // Bindings come from the owner's newest signed directory, never from a phone or a runtime.
-  use(bindings: Binding[]) {
+  // Returns once nothing decided under the previous ones can still reach the provider.
+  async use(bindings: Binding[]) {
+    const before = this.bindings
     this.bindings = new Map(bindings.map((b) => [keyOf(b), b]))
-    for (const key of Object.keys(this.ledger.leases))
-      if (!this.bindings.has(key)) delete this.ledger.leases[key]
-    const horizon = this.now() - 7 * 24 * 60 * 60_000
+    const now = this.clock()
+    for (const [key, lease] of Object.entries(this.ledger.leases)) {
+      if (this.bindings.has(key)) continue
+      // Kept, because a single incomplete listing must not hand out a second budget.
+      lease.lostAt ??= now
+      // Whoever had it keeps the rest of the turn.
+      lease.ownerUntil = Math.max(lease.ownerUntil ?? 0, now)
+      if (now - lease.lostAt > 30 * day) delete this.ledger.leases[key]
+    }
     for (const [id, o] of Object.entries(this.ledger.operations))
-      if (!open(o) && o.updatedAt < horizon) delete this.ledger.operations[id]
+      if (!open(o) && o.updatedAt < now - 7 * day) delete this.ledger.operations[id]
     this.save()
+    await Promise.all([...before.keys()].map((key) => this.queues.get(key)))
   }
   private binding(target: Target): Binding {
     const found = this.bindings.get(keyOf(target))
@@ -97,41 +115,87 @@ export class Authority {
     if (found.until <= this.now()) throw new AccessFault('expired', 'This permission has ended')
     return found
   }
+  // Asked again right before every change, because the answer can change while the provider thinks.
+  private mine(target: Target) {
+    const found = this.bindings.get(keyOf(target))
+    return found !== undefined && found.until > this.now()
+  }
+  private async limited<T>(call: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        call,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('No answer')), this.policy.callMs)
+        })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
   private async look(instance: string): Promise<Reading> {
     try {
-      return await this.provider.read(instance)
+      return await this.limited(this.provider.read(instance))
     } catch {
       // No answer is not an answer.
       return { state: 'unknown', hourlyUsd: 0 }
     }
   }
 
-  // Starts from the deadline the machine already has. Taking over never adds time by itself.
-  private async adopt(binding: Binding): Promise<Lease | undefined> {
+  // The lease of a running machine. A machine that is new here, or that the owner had to itself, starts
+  // from the deadline it has. Taking over never adds time by itself.
+  private async hold(binding: Binding): Promise<Lease | undefined> {
     const key = keyOf(binding)
     const existing = this.ledger.leases[key]
-    if (existing && (existing.state !== 'paused' || this.owned(existing))) return existing
+    const turnOver = existing?.ownerUntil !== undefined && !this.owned(existing)
+    if (existing && !turnOver && (existing.state !== 'paused' || this.owned(existing)))
+      return this.bounded(existing, binding)
     const reading = await this.look(binding.instance)
-    if (reading.state !== 'running') return existing
-    const now = this.now()
-    const until = reading.deadline ?? now + this.policy.idleMs
-    const budgetAt = now + binding.budgetMs
+    if (reading.state === 'paused' || reading.state === 'terminated') {
+      if (existing) this.stopped(existing)
+      return existing
+    }
+    // Not knowing is no reason to act on what was true before the owner's turn.
+    if (reading.state !== 'running') return
+    const now = this.clock()
+    const away = existing?.lostAt !== undefined && now - existing.lostAt > hour
+    const same =
+      existing &&
+      existing.state !== 'paused' &&
+      !existing.fresh &&
+      !(away && existing.budgetAt <= now)
+    const budgetAt = same ? existing.budgetAt : now + binding.budgetMs
     const lease: Lease = {
       ...targetOf(binding),
       instance: binding.instance,
       node: binding.node,
       epoch: (existing?.epoch ?? 0) + 1,
       state: 'armed',
-      idleAt: Math.min(until, budgetAt),
-      limitAt: Math.min(now + this.policy.windowMs, budgetAt),
+      idleAt: reading.deadline ?? now + this.policy.idleMs,
+      limitAt: same ? existing.limitAt : now + this.policy.windowMs,
       budgetAt,
       appliedAt: reading.deadline ?? 0,
       protected: 'none',
       sequence: existing?.sequence ?? 0
     }
-    this.ledger.leases[key] = lease
+    this.ledger.leases[key] = this.bounded(lease, binding)
     this.save()
     return lease
+  }
+  // No lease reaches further than its own rules allow from this moment, whatever wrote it.
+  private bounded(lease: Lease, binding: Binding) {
+    const now = this.clock()
+    lease.budgetAt = Math.min(lease.budgetAt, now + binding.budgetMs)
+    lease.idleAt = Math.min(lease.idleAt, now + this.policy.idleMs, lease.budgetAt)
+    lease.limitAt = Math.min(Math.max(lease.limitAt, lease.idleAt), now + 7 * day, lease.budgetAt)
+    return lease
+  }
+  private stopped(lease: Lease) {
+    lease.state = 'paused'
+    lease.protected = 'none'
+    delete lease.ownerUntil
+    delete lease.lostAt
+    this.save()
   }
   private view(lease: Lease): Reply<'authority', 'activity'> {
     return {
@@ -143,7 +207,7 @@ export class Authority {
     }
   }
   private owned(lease: Lease) {
-    return lease.ownerUntil !== undefined && lease.ownerUntil > this.now()
+    return lease.ownerUntil !== undefined && lease.ownerUntil > this.clock()
   }
 
   // The provider's deadline is the backstop. It sits a little behind the idle check here, so input
@@ -153,19 +217,21 @@ export class Authority {
     return Math.min(lease.idleAt + slack, lease.limitAt, lease.budgetAt)
   }
   // Sets the provider's own deadline and believes it only once it has been read back.
-  private async apply(lease: Lease) {
+  private async apply(lease: Lease, reading?: Reading) {
     const until = this.backstop(lease)
-    if (Math.abs(lease.appliedAt - until) <= this.policy.idleMs / 30) return true
-    const { epoch } = lease
-    await this.provider.setDeadline(lease.instance, until).catch(() => {})
-    const reading = await this.look(lease.instance)
-    if (lease.epoch !== epoch) return false
     const slack = Math.max(1000, this.policy.idleMs / 90)
-    const confirmed =
-      reading.state === 'running' &&
-      reading.deadline !== undefined &&
-      Math.abs(reading.deadline - until) <= slack
-    if (confirmed) lease.appliedAt = until
+    const fits = (r: Reading) =>
+      r.state === 'running' && r.deadline !== undefined && Math.abs(r.deadline - until) <= slack
+    let now = reading ?? (await this.look(lease.instance))
+    // During the owner's turn this service may add time for work, and do nothing else.
+    const later = !this.owned(lease) || (now.deadline ?? 0) < until
+    if (now.state === 'running' && !fits(now) && later && this.mine(lease)) {
+      await this.limited(this.provider.setDeadline(lease.instance, until)).catch(() => {})
+      now = await this.look(lease.instance)
+    }
+    if (now.state === 'paused' || now.state === 'terminated') this.stopped(lease)
+    const confirmed = fits(now) || (this.owned(lease) && (now.deadline ?? 0) >= until)
+    if (confirmed) lease.appliedAt = now.deadline!
     this.save()
     return confirmed
   }
@@ -173,32 +239,38 @@ export class Authority {
   activity(from: { node?: string }, report: Params<'authority', 'activity'>) {
     return this.exclusive(report, async () => {
       const binding = this.binding(report)
-      if (from.node !== undefined && from.node !== binding.node)
+      const { node } = from
+      if (node !== undefined && node !== binding.node)
         throw new AccessFault('unauthorized', 'This report is about another workspace')
-      const lease = await this.adopt(binding)
+      const lease = await this.hold(binding)
       if (!lease) throw new AccessFault('unavailable', 'This workspace is not running')
       // Late, repeated and reordered reports change nothing. The owner's computer has its own clock.
-      if (from.node !== undefined) {
+      if (node !== undefined) {
         if (report.sequence <= lease.sequence) return this.view(lease)
         lease.sequence = report.sequence
       }
-      if (lease.state !== 'armed' || this.owned(lease)) {
+      const now = this.clock()
+      const work = report.kind === 'input' || report.kind === 'working'
+      if (lease.state === 'paused' || now >= lease.budgetAt) {
         this.save()
         return this.view(lease)
       }
-      const now = this.now()
+      // A pause that has not happened yet is called off by somebody who is clearly there.
+      if (lease.state === 'pausing' && work) {
+        lease.state = 'armed'
+        delete lease.ended
+      }
       if (report.kind !== 'unknown') {
         // One idle interval from now, by this clock. A runtime cannot ask for more.
-        lease.idleAt = Math.min(now + this.policy.idleMs, lease.budgetAt)
-        lease.limitAt = Math.min(Math.max(lease.limitAt, lease.idleAt), lease.budgetAt)
+        lease.idleAt = now + this.policy.idleMs
+        this.bounded(lease, binding)
       }
       if (report.kind === 'working') {
         lease.protected = 'active'
         lease.workingAt = now
       } else if (report.kind === 'finished') lease.protected = 'none'
       this.save()
-      const applied = await this.apply(lease)
-      if (!applied && lease.protected === 'active') {
+      if (lease.state === 'armed' && !(await this.apply(lease)) && lease.protected === 'active') {
         lease.protected = 'lost'
         this.save()
       }
@@ -208,51 +280,45 @@ export class Authority {
 
   // Safe to call late, twice or from several schedulers. Each decision is made from what is true now.
   async tick() {
-    await Promise.all(
-      [...this.bindings.values()].map((binding) =>
+    // A start made here is followed to its end even if the machine is no longer managed here.
+    const adrift = Object.values(this.ledger.operations).filter(
+      (o) => open(o) && !this.bindings.has(keyOf(o))
+    )
+    await Promise.all([
+      ...adrift.map((o) => this.exclusive(o, () => this.settle(o)).catch(() => {})),
+      ...[...this.bindings.values()].map((binding) =>
         this.exclusive(binding, async () => {
           await this.settle(binding)
-          const lease = await this.adopt(binding)
+          if (!this.mine(binding)) return
+          const lease = await this.hold(binding)
           if (lease) await this.check(lease)
         }).catch((error) => this.options.trouble?.(error))
       )
-    )
+    ])
   }
   private async check(lease: Lease) {
     if (lease.state === 'paused' || this.owned(lease)) return
-    if (lease.ownerUntil !== undefined) {
-      // The owner's turn is over. Whatever it set is the new starting point.
-      delete lease.ownerUntil
-      const reading = await this.look(lease.instance)
-      if (reading.state === 'running' && reading.deadline) {
-        lease.appliedAt = reading.deadline
-        lease.idleAt = Math.min(reading.deadline, lease.budgetAt)
-      }
-      this.save()
-    }
-    const now = this.now()
+    const now = this.clock()
     if (lease.protected === 'active' && now - (lease.workingAt ?? 0) > this.policy.lostMs) {
       lease.protected = 'lost'
       this.save()
     }
-    if (lease.state === 'armed' && now < Math.min(lease.idleAt, lease.limitAt, lease.budgetAt)) {
-      await this.apply(lease)
+    let reading = await this.look(lease.instance)
+    const due = Math.min(lease.idleAt, lease.limitAt, lease.budgetAt)
+    if (lease.state === 'armed' && this.clock() < due) {
+      // Also finds a machine that stopped by itself, and a deadline that a late request changed.
+      if (reading.state !== 'unknown') await this.apply(lease, reading)
       return
     }
     lease.ended ??= now >= lease.budgetAt ? 'budget' : 'idle'
     lease.state = 'pausing'
     this.save()
-    let reading = await this.look(lease.instance)
-    if (reading.state === 'running') {
-      await this.provider.pause(lease.instance).catch(() => {})
+    if (reading.state === 'running' && this.mine(lease)) {
+      await this.limited(this.provider.pause(lease.instance)).catch(() => {})
       reading = await this.look(lease.instance)
     }
     // Only the provider's word ends it. Otherwise the next check asks again.
-    if (reading.state === 'paused' || reading.state === 'terminated') {
-      lease.state = 'paused'
-      lease.protected = 'none'
-      this.save()
-    }
+    if (reading.state === 'paused' || reading.state === 'terminated') this.stopped(lease)
   }
 
   async status(target: Target): Promise<Reply<'authority', 'status'>> {
@@ -305,7 +371,12 @@ export class Authority {
     this.save()
   }
 
-  wake(device: string, request: Params<'authority', 'wake'>): Promise<OperationView> {
+  // `allowed` says whether this phone may still do this. It is asked again at the last moment.
+  wake(
+    device: string,
+    request: Params<'authority', 'wake'>,
+    allowed: () => boolean = () => true
+  ): Promise<OperationView> {
     return this.exclusive(request, async () => {
       const { operation: id, consent } = request
       const fingerprint = createHash('sha256')
@@ -336,16 +407,18 @@ export class Authority {
       if (held && this.owned(held))
         throw new AccessFault('unavailable', 'Your computer is changing this workspace right now')
 
-      const now = this.now()
       const reading = await this.look(binding.instance)
+      const now = this.clock()
       const longest = Math.min(binding.maxLeaseMs, binding.budgetMs)
       const refusal =
         this.refusal(binding, reading) ??
-        (Math.abs(now - consent.at) > this.policy.consentMs
-          ? 'This confirmation is too old. Confirm again.'
-          : reading.hourlyUsd > consent.hourlyUsd + 1e-9 || consent.maxLeaseMs > longest
-            ? 'The price or time limit changed. Check it and confirm again.'
-            : undefined)
+        (!allowed() || !this.mine(binding)
+          ? 'This phone may not start workspaces any more.'
+          : Math.abs(now - consent.at) > this.policy.consentMs
+            ? 'This confirmation is too old. Confirm again.'
+            : reading.hourlyUsd > consent.hourlyUsd + 1e-9 || consent.maxLeaseMs > longest
+              ? 'The price or time limit changed. Check it and confirm again.'
+              : undefined)
       const created: Operation = {
         operation: id,
         ...targetOf(request),
@@ -382,7 +455,7 @@ export class Authority {
       const deadline = this.backstop(lease)
       // Everything needed to finish or undo this is on disk before the provider hears of it.
       this.mark(created, { submittedAt: now, mayBeBilling: true, deadline })
-      await this.provider.resume(binding.instance, deadline).catch(() => {})
+      await this.limited(this.provider.resume(binding.instance, deadline)).catch(() => {})
       await this.settle(created)
       return this.show(created)
     })
@@ -399,54 +472,68 @@ export class Authority {
   // Finds out what became of a start. It never submits a second one.
   private async settle(target: Target) {
     const operation = this.outstanding(target)
-    if (!operation || operation.state === 'running_unverified') return
-    const binding = this.bindings.get(keyOf(target))
     const lease = this.ledger.leases[keyOf(target)]
-    if (!binding || !lease || operation.submittedAt === undefined) {
+    if (!operation) return
+    if (!lease || operation.submittedAt === undefined) {
+      const submitted = operation.submittedAt !== undefined
       this.mark(operation, {
-        state: 'failed',
-        reason: 'This workspace changed. Nothing was started.',
-        mayBeBilling: operation.submittedAt !== undefined
+        state: submitted ? 'unknown' : 'failed',
+        reason: submitted ? 'Check this workspace on your computer.' : 'Nothing was started.',
+        mayBeBilling: submitted
       })
       return
     }
-    const reading = await this.look(binding.instance)
+    // Whoever may use this machine now, a start made here is followed until its outcome is known.
+    const { instance } = lease
+    const ended = (reason: string) => {
+      this.stopped(lease)
+      this.mark(operation, { state: 'failed', reason, mayBeBilling: false })
+    }
+    const reading = await this.look(instance)
+    if (operation.state === 'running_unverified') {
+      if (reading.state === 'paused' || reading.state === 'terminated')
+        ended('It was paused again before it answered.')
+      return
+    }
     if (reading.state === 'running') {
-      if (await this.apply(lease)) {
-        this.mark(operation, { state: 'running_unverified', deadline: lease.appliedAt })
+      if (await this.applyStarted(lease)) {
+        this.mark(operation, {
+          state: 'running_unverified',
+          reason: undefined,
+          deadline: lease.appliedAt
+        })
         return
       }
       // Without a confirmed limit it does not keep running.
-      await this.provider.pause(binding.instance).catch(() => {})
-      const after = await this.look(binding.instance)
-      const stopped = after.state === 'paused' || after.state === 'terminated'
-      if (stopped) lease.state = 'paused'
+      await this.limited(this.provider.pause(instance)).catch(() => {})
+      const after = await this.look(instance)
+      if (after.state === 'paused' || after.state === 'terminated')
+        return ended('Its time limit could not be set, so it was paused again.')
       this.mark(operation, {
-        state: stopped ? 'failed' : 'unknown',
-        reason: stopped
-          ? 'Its time limit could not be set, so it was paused again.'
-          : 'Its time limit could not be confirmed.',
-        mayBeBilling: !stopped
+        state: 'unknown',
+        reason: 'Its time limit could not be confirmed.',
+        mayBeBilling: true
       })
       return
     }
-    const waited = this.now() - operation.submittedAt
-    if (reading.state === 'paused' && waited > this.policy.startMs) {
-      lease.state = 'paused'
-      this.mark(operation, {
-        state: 'failed',
-        reason: 'The provider did not start it.',
-        mayBeBilling: false
-      })
-    } else if (reading.state === 'terminated') {
-      lease.state = 'paused'
-      this.mark(operation, {
-        state: 'failed',
-        reason: 'The provider ended this workspace.',
-        mayBeBilling: false
-      })
-    } else if (reading.state === 'unknown') this.mark(operation, { state: 'unknown' })
+    const waited = this.clock() - operation.submittedAt
+    if (reading.state === 'terminated') ended('The provider ended this workspace.')
+    else if (reading.state === 'paused' && waited > this.policy.startMs)
+      ended('The provider did not start it.')
+    else if (reading.state === 'unknown') this.mark(operation, { state: 'unknown' })
     else if (operation.state === 'unknown') this.mark(operation, { state: 'pending' })
+  }
+  // A limit on a machine that was just started here is owed even if permission ended meanwhile.
+  private async applyStarted(lease: Lease) {
+    const until = this.backstop(lease)
+    await this.limited(this.provider.setDeadline(lease.instance, until)).catch(() => {})
+    const { state, deadline } = await this.look(lease.instance)
+    const slack = Math.max(1000, this.policy.idleMs / 90)
+    if (state !== 'running' || deadline === undefined || Math.abs(deadline - until) > slack)
+      return false
+    lease.appliedAt = deadline
+    this.save()
+    return true
   }
   // Starts that wait for proof that the right machine is usable.
   unverified(): { target: Target; node: string }[] {
@@ -463,13 +550,18 @@ export class Authority {
     if (operation?.state === 'running_unverified') this.mark(operation, { state: 'attach_ready' })
   }
 
-  reclaim(target: Target): Promise<Reply<'authority', 'reclaim'>> {
+  // Hands the machine to the owner's computer. Asking again renews the turn.
+  reclaim(target: Target, fresh = false): Promise<Reply<'authority', 'reclaim'>> {
     return this.exclusive(target, async () => {
       const binding = this.binding(target)
       await this.settle(binding)
-      // A paused machine has no lease yet. The owner still gets it to itself.
-      const now = this.now()
-      const lease = ((await this.adopt(binding)) ?? this.ledger.leases[keyOf(target)]) || {
+      const outstanding = this.outstanding(target)
+      if (outstanding && outstanding.state !== 'running_unverified')
+        throw new AccessFault('conflict', 'A start is still being confirmed. Try again shortly.')
+      const now = this.clock()
+      const key = keyOf(target)
+      // A paused machine may have no lease yet. The owner still gets it to itself.
+      const lease = ((await this.hold(binding)) ?? this.ledger.leases[key]) || {
         ...targetOf(binding),
         instance: binding.instance,
         node: binding.node,
@@ -482,12 +574,10 @@ export class Authority {
         protected: 'none',
         sequence: 0
       }
-      this.ledger.leases[keyOf(target)] = lease
-      const outstanding = this.outstanding(target)
-      if (outstanding && outstanding.state !== 'running_unverified')
-        throw new AccessFault('conflict', 'A start is still being confirmed. Try again shortly.')
+      this.ledger.leases[key] = lease
       lease.epoch++
       lease.ownerUntil = now + this.policy.ownerMs
+      if (fresh) lease.fresh = true
       this.save()
       return { lease: this.view(lease), outstanding: outstanding && this.show(outstanding) }
     })

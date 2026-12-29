@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util'
 import { toString } from 'qrcode'
 import { key as keySchema, relayUrl, target } from '../protocol/schema'
 import { changeDelegations, delegations } from '../fence'
-import { takeBack } from './authority'
+import { refreshLocal } from './authority'
 import { runInteractive } from '../../workspaces/service'
 import type { AccessRequest, AccessResult } from '../contract'
 import { runBroker } from './broker'
@@ -243,15 +243,22 @@ async function authority([action, ...args]: string[]) {
     return console.log(JSON.stringify(current))
   }
   if (action === 'remove') {
-    for (const { instance } of delegations())
-      await takeBack(instance).catch((error) => {
-        if (args[0] !== '--force')
-          throw new Error(error.message + ' Stop that service first, then pass --force.')
-      })
-    await change((s) => void delete s.authority)
-    // It stops acting when it reads this revision. Only then may this computer write again.
-    const { replication } = await sync({ force: true })
-    await changeDelegations(() => [])
+    await change((s) => {
+      if (s.authority) s.retiring = [...new Set([...s.retiring, s.authority.key])]
+      delete s.authority
+    })
+    if (args[0] === '--force') {
+      // Only right once that service has really been stopped. Nothing here can check that.
+      await change((s) => void (s.retiring = []))
+      for (const { instance } of delegations()) refreshLocal(instance)
+      await changeDelegations(() => [])
+    }
+    const { replication } = await sync()
+    console.log(
+      delegations().length
+        ? 'It has not confirmed that it let go, so it still keeps the leases. Run nodia access sync when it is reachable. If it is gone for good, stop it, then add --force.'
+        : 'This computer keeps every lease again.'
+    )
     return report(replication)
   }
   if (action !== 'set') throw new Error(accessUsage)
@@ -277,6 +284,9 @@ async function authority([action, ...args]: string[]) {
   if (!workspaces.length) throw new Error('Name each workspace it may manage.')
   await change((s) => {
     const key = keySchema.parse(values.key)
+    if (s.authority && s.authority.key !== key)
+      s.retiring = [...new Set([...s.retiring, s.authority.key])]
+    s.retiring = s.retiring.filter((k) => k !== key)
     s.authority = {
       key,
       seal: keySchema.parse(values.seal),
