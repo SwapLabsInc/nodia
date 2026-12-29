@@ -188,11 +188,11 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
       NODIA_FAKE_POLICY: JSON.stringify({ idleMs, windowMs: 120_000, lostMs: 2000, startMs: 5000 })
     }
   )
-  // The phone was paired before starting was possible, so that permission is given to it now.
-  const statePath = join(pc.home, '.nodia', 'access', 'state.json')
-  const state = JSON.parse(readFileSync(statePath, 'utf8'))
-  state.devices[0].scopes = ['inventory', 'attach', 'wake']
-  writeFileSync(statePath, JSON.stringify(state))
+  // The phone was paired before starting was possible, so it is allowed to now, by hand.
+  await eventually(async () => {
+    await pc.rpc({ method: 'access.sync' })
+    return (await pc.nodia(['devices', 'allow', phone.me.key, 'start'])).code === 0
+  }, 30_000)
   const listed = await eventually(async () => {
     await pc.rpc({ method: 'access.sync' })
     const l = await pc.rpc({ method: 'access.list' })
@@ -335,12 +335,15 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
   // Back on. The computer reads what happened and changes nothing on the machines.
   const before = (await inspect('billing')).calls
   renameSync(off, pc.home)
-  // What `nodia ls` knows about the machine that nobody started again.
-  const record = join(pc.home, '.nodia', 'workspaces', 'checkout.json')
-  writeFileSync(
-    record,
-    JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')), state: 'paused' })
-  )
+  // What the registry knows once somebody has looked: both stopped when nobody was working.
+  await eventually(async () => (await inspect('billing')).machine.state === 'paused', 15_000)
+  for (const n of names) {
+    const record = join(pc.home, '.nodia', 'workspaces', n + '.json')
+    writeFileSync(
+      record,
+      JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')), state: 'paused' })
+    )
+  }
   hubWrites.length = 0
   await pc.rpc({ method: 'access.sync' })
   const home = await pc.rpc({ method: 'access.list' })

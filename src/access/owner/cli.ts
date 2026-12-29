@@ -22,7 +22,7 @@ import {
 } from './state'
 
 export const accessUsage = `nodia pair [--relay URL --app URL] [--selected ID…]
-nodia devices [revoke DEVICE]
+nodia devices [revoke DEVICE | allow DEVICE see|open|start]
 nodia access status [--json] | enroll [ID…] | sync | include ID… | exclude ID…
 nodia access cold --url URL (write token on stdin) | cold --off
 nodia access authority set --key=KEY --seal=SEAL [--wake] [--budget-hours 12] [--lease-hours 4] ID…
@@ -320,6 +320,19 @@ async function people(args: string[]) {
         : `${device.label} is revoked everywhere.`
     )
     return report(replication)
+  }
+  if (args[0] === 'allow' && args[1]) {
+    const levels = { see: 1, open: 2, start: 3 }
+    const level = levels[args[2] as keyof typeof levels]
+    if (!level) throw new Error(accessUsage)
+    if (level === 3 && !(await call({ method: 'access.capabilities' })).wake)
+      throw new Error('Nothing here can start a paused workspace yet.')
+    await change((s) => {
+      const device = s.devices.find((d) => d.key === args[1])
+      if (!device) throw new Error('That phone is not paired.')
+      device.scopes = (['inventory', 'attach', 'wake'] as const).slice(0, level)
+    })
+    return report((await sync()).replication)
   }
   if (args.length) throw new Error(accessUsage)
   const list = await call({ method: 'access.devices.list' })

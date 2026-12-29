@@ -151,7 +151,7 @@ an encrypted copy of your list and connects outward by itself, so no tunnel from
 ```sh
 nodia pair --relay https://relay.example.com/ --app https://nodia.example.com/
 nodia agent claude          # start something both this computer and your phone can rejoin
-nodia devices               # see or revoke phones
+nodia devices               # see phones, revoke one, or change what it may do
 nodia access status
 ```
 

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { utf8 } from '../../src/access/protocol/bytes'
 import { deliver, install, remove, status, type Guest } from '../../src/access/enroll'
+import { connectRelay } from '../../src/access/protocol/relay-client'
 import { AccessFault, type Snapshot, type Target } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
 import { bundle, daemonPid, eventually, localGuest, Phone, reached, scratch, sweep } from './guest'
@@ -213,6 +216,43 @@ test('access follows the newest revision on channels that are already open', asy
   assert.equal((await p.channel.call('directory.version', {})).revision, 2)
   await assert.rejects(p.channel.call('terminal.list', {}), code('unauthorized'))
   await assert.rejects(p.write(shell, 'id\n'), code('unauthorized'))
+})
+
+test('a runtime with an address of its own needs no relay, and forwards for nobody else', async (t) => {
+  bundle()
+  const relay = await startRelay({ origins: ['https://app.example'] })
+  const net = await network([`http://127.0.0.1:${relay.port}/`])
+  const probe = createServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as AddressInfo
+  probe.close()
+  const home = scratch()
+  t.after(() => sweep(home))
+  const guest = localGuest(home)
+  const target = targetOf(1)
+  const url = `http://127.0.0.1:${port}/`
+  const { node, seal } = await install(guest, {
+    network: net.id,
+    owner: net.owner.me.key,
+    target,
+    direct: { listen: { host: '127.0.0.1', port }, url, origins: ['https://app.example/'] }
+  })
+  const [phone, sibling] = await Promise.all([actor(), actor()])
+  const nodes = [{ me: { key: node }, seal, target } as unknown as Actor & { target: Target }]
+  await deliver(guest, target, await net.snapshot(1, { devices: [phone], nodes }))
+  await relay.close()
+  const p = new Phone(phone)
+  t.after(() => p.close())
+  const ticket = await net.ticket(phone.me.key, 'device')
+  await reached(() => p.connect({ url, ticket }, node, target))
+  const shell = await p.channel.call('terminal.create', { kind: 'shell', ...size })
+  await p.attach(shell)
+  await p.write(shell, 'echo "direct $((6*7))"\n')
+  await p.sees(/direct 42/)
+  await assert.rejects(
+    connectRelay({ url, identity: sibling.me, ticket: await net.ticket(sibling.me.key, 'node') }),
+    code('unauthorized')
+  )
 })
 
 test('nonsense from an admitted phone ends its own channel and nothing else', async (t) => {
