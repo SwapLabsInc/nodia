@@ -1,3 +1,5 @@
+import { Fault } from './errors'
+import { defaultSize, sizes, policy } from './policy'
 import { homedir } from 'node:os'
 import { LuxorSandbox, SnapshotNotFoundError, UnauthorizedError } from '@tenkicloud/sandbox'
 import { spawnSync } from 'node:child_process'
@@ -5,12 +7,14 @@ import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { agentHome, promptKey, readCredential, removeCredential, saveCredential } from './auth'
-import { browserKey } from './luxor'
+import { browserKey, browserLogin } from './luxor'
 import { hubState, prepareImage, snapshotId, startHub, stopManagedHub } from './runtime'
 
 type Account = ReturnType<typeof readCredential>
 
-async function verify(key?: string) {
+async function verify(
+  key?: string
+): Promise<{ tenki: string; image: string; reauthRequired?: boolean }> {
   if (!key) return { tenki: 'missing', image: 'unchecked' }
   let client: LuxorSandbox | undefined
   const deadline = setTimeout(() => client?.close(), 12000)
@@ -48,6 +52,44 @@ function backup(name: string) {
   return Boolean(file?.isFile() && file.size)
 }
 
+export function capabilities() {
+  return {
+    provider: 'luxor',
+    name: 'Luxor',
+    supported: ['darwin', 'linux'].includes(process.platform),
+    browserLogin,
+    tokenLogin: true,
+    pause: true,
+    resume: true,
+    sizes,
+    defaultSize,
+    policy
+  }
+}
+
+export function discovery(result: Awaited<ReturnType<typeof status>>) {
+  const { hub, source, image, tenki } = result
+  const hubUsable = hub === 'managed' || (hub === 'external' && source !== 'keychain')
+  const renew = result.reauthRequired && source === 'keychain'
+  let nextAction = 'retry'
+  if (result.ready) nextAction = 'ready'
+  else if (hub !== 'unavailable' && !(hub === 'external' && source === 'keychain')) {
+    if ((tenki === 'missing' && hub === 'stopped') || renew) nextAction = 'login'
+    else if (tenki === 'verified' && image !== 'unavailable') {
+      if (hub === 'stopped') nextAction = 'setup'
+      else if (hubUsable && image === 'missing') nextAction = 'prepare'
+    }
+  }
+  return {
+    ...result,
+    nextAction,
+    hubUsable,
+    canLogout: source === 'keychain' && hub !== 'unavailable',
+    disconnectRequired: hub === 'managed',
+    capabilities: capabilities()
+  }
+}
+
 async function status({ source, key }: Account) {
   const [cloud, hub] = await Promise.all([verify(key), hubState()])
   const usable = hub === 'managed' || (hub === 'external' && source !== 'keychain')
@@ -83,9 +125,9 @@ async function confirmPlugin() {
   }
 }
 
-export async function onboard(mode: string, args: string[]) {
+export async function onboard(mode: string, args: string[], rpc?: { token?: string }) {
   if (!['darwin', 'linux'].includes(process.platform))
-    throw new Error('Nodia setup requires macOS or Linux.')
+    throw new Fault('platform', 'Nodia setup requires macOS or Linux.')
   const flags = new Set(args)
   const allowed: Record<string, string[]> = {
     setup: ['--json', '--accept-plugin', '--prepare', '--token-stdin'],
@@ -106,33 +148,40 @@ export async function onboard(mode: string, args: string[]) {
   let account = readCredential()
   if (mode === 'logout') {
     if (account.source !== 'keychain')
-      throw new Error(
+      throw new Fault(
+        'key',
         'No active Nodia keychain login. Manage environment or AgentBox keys at their source.'
       )
     const hub = await hubState()
     if (hub === 'managed' && flags.has('--stop-hub')) await stopManagedHub()
     else if (hub === 'managed' || hub === 'unavailable')
-      throw new Error(
+      throw new Fault(
+        'hub',
         'Stop the hub first. To disconnect its users and sign out, run nodia logout tenki --stop-hub.'
       )
     removeCredential()
     account = readCredential()
   }
+  if (rpc && setup && !account.key && !rpc.token) throw new Fault('key')
   if (setup && !flags.has('--accept-plugin')) await confirmPlugin()
   if (mode === 'login' || (setup && (pipe || !account.key))) {
     if (account.key && account.source !== 'keychain')
-      throw new Error(
+      throw new Fault(
+        'key',
         'Remove the existing environment or AgentBox token before saving a different key.'
       )
     const hub = await hubState()
     const disconnect = hub === 'managed' && flags.has('--stop-hub') && account.source === 'keychain'
     if (hub !== 'stopped' && !disconnect)
-      throw new Error('Stop the running AgentBox hub before changing its key.')
+      throw new Fault('hub', 'Stop the running AgentBox hub before changing its key.')
     if (browser && !json)
       console.error('Opening Luxor in your browser. Sign in and choose a workspace…')
-    const key = browser ? await browserKey() : await promptKey(pipe)
+    const key = browser ? await browserKey() : rpc ? (rpc.token ?? '') : await promptKey(pipe)
     if (!/^(lx|tk)_[A-Za-z0-9_.=-]{1,512}$/.test(key) || (await verify(key)).tenki !== 'verified') {
-      throw new Error('Could not verify the key. Check the Luxor API key and network connection.')
+      throw new Fault(
+        'key',
+        'Could not verify the key. Check the Luxor API key and network connection.'
+      )
     }
     // Browser approval can take minutes. Never replace a newer login or stop an unrelated hub.
     const current = readCredential()
@@ -141,7 +190,7 @@ export async function onboard(mode: string, args: string[]) {
       current.source !== account.source ||
       (await hubState()) !== hub
     )
-      throw new Error('The login or hub changed during sign-in. Check status and try again.')
+      throw new Fault('hub', 'The login or hub changed during sign-in. Check status and try again.')
     if (disconnect) await stopManagedHub()
     saveCredential(key)
     account = { source: 'keychain', key }
@@ -149,28 +198,36 @@ export async function onboard(mode: string, args: string[]) {
   let result = await status(account)
   if (setup && account.key) {
     if (result.tenki !== 'verified')
-      throw new Error('Could not verify Tenki credentials. Check the key and network connection.')
+      throw new Fault(
+        'key',
+        'Could not verify Tenki credentials. Check the key and network connection.'
+      )
     if (result.hub === 'stopped') {
       if (!json) console.error('Installing AgentBox and starting the local hub…')
       startHub(account.key)
       result = await status(account)
     }
     if (result.hub !== 'managed' && !(result.hub === 'external' && account.source !== 'keychain')) {
-      throw new Error(
+      throw new Fault(
+        'hub',
         'AgentBox is unavailable or running outside Nodia. Stop the existing hub and retry setup.'
       )
     }
     if (flags.has('--prepare') && result.image === 'unavailable') {
-      throw new Error('Could not verify the recorded image. Check Luxor before retrying.')
+      throw new Fault('image', 'Could not verify the recorded image. Check Luxor before retrying.')
     }
     if (flags.has('--prepare') && result.image === 'missing') {
       if (!json) console.error('Preparing the Tenki image…')
       prepareImage(account.key)
       result = await status(account)
       if (!result.ready)
-        throw new Error('The image could not be verified. Check the provider before trying again.')
+        throw new Fault(
+          'image',
+          'The image could not be verified. Check the provider before trying again.'
+        )
     }
   }
+  if (rpc) return discovery(result)
   if (json) console.log(JSON.stringify(result))
   else {
     console.log(

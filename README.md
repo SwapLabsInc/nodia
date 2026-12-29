@@ -82,7 +82,9 @@ AgentBox clones the project into `/workspace` and can include local edits.
 Nodia requests a plain box so the client can launch its own agent. The GitHub CLI
 indicator checks local sign-in only. The Claude and Codex indicators show whether
 AgentBox credential backups exist. They do not prove the credentials are valid.
-You may need to log in inside the VM. Claude memory synchronization is outside this trial.
+You may need to log in inside the VM. AgentBox manages agent history and memory.
+The SSH flow still needs an end-to-end restore check. Save uncommitted changes
+before destroying a VM.
 
 ## Standalone trial
 
@@ -124,7 +126,70 @@ when metering is available. Paused storage can still incur charges. On expiry
 Luxor normally pauses a used VM. [Provider exceptions and retention limits](https://luxor.ai/docs/sandbox/sessions)
 apply. Check the dashboard after outages or interrupted actions.
 
-### Monitoring from a client
+## JSON API v1
+
+Run `node dist/nodia.cjs rpc` once per request. Send a single JSON object of at
+most 1 MiB on stdin. Use the project directory as the working directory for creation.
+Start with these read-only requests.
+
+```json
+{"version":1,"method":"capabilities"}
+```
+
+```json
+{"version":1,"method":"workspace.identify","name":"demo"}
+```
+
+Success exits 0 with `{version: 1, ok: true, result}`. Failure exits 1 with a
+safe error, for example
+
+```json
+{"version":1,"ok":false,"error":{"code":"stale_instance","remediation":"Refresh the workspace inventory.","retryable":false}}
+```
+
+Check the version, ignore unknown response fields, and branch on the code.
+Inspect inventory before repeating any ambiguous write. See [the request
+schemas](src/rpc.ts) for all required fields.
+
+- `capabilities` reports the provider, login methods, pause and resume support,
+  default size, size catalog with estimated USD per hour, and timing policy.
+  `setup.status` includes these capabilities, readiness, `nextAction`, and
+  whether changing credentials requires disconnecting hub users.
+- `auth.login` accepts `login: {browser: true}` or `login: {token: "..."}`.
+  Both login and logout require an explicit `disconnect` boolean. Keep tokens
+  off command lines and out of logs. Obtain user consent for `acceptPlugin`
+  before `setup.install` and for both `acceptPlugin` and `acceptCharges`
+  before `setup.prepare`.
+- `workspace.create` takes a target, a unique operation ID per attempt, and
+  an optional size. Persist the resulting `workspaceId` and `instanceId`.
+  A stable client name maps to the same logical ID as its legacy directory.
+  After destroy, use that ID to create fresh compute. This does not restore files.
+- `workspace.connect`, `workspace.pause`, `workspace.resume`, and
+  `workspace.destroy` require a target and the current instance ID as
+  `expected`. Connect returns SSH metadata without resuming a paused machine.
+  `workspace.cancel` takes the original target and `operationId` if the
+  create result was lost. A busy workspace can be retried after the lock clears.
+
+```json
+{"version":1,"method":"workspace.create","target":{"name":"demo"},"operationId":"attempt-1"}
+```
+
+```json
+{"version":1,"method":"workspace.pause","target":{"workspaceId":"ws-2a97516c354b68848cdbd8f5"},"expected":"box.sandbox"}
+```
+
+Use `workspace.list` for read-only inventory. Send `fleet.tick` with an
+`active` array of instance IDs on startup and after each returned `nextTickMs`.
+A null interval means to wait for a lifecycle or activity event. Set `known`
+when the client has saved machines. Only report recent input or ongoing work.
+Nodia renews those instances before inventory. For an immediate heartbeat
+without a scan, use `workspace.activity` with the same array. Check `pending`
+for unconfirmed activity. Fleet results can report partial failures through
+`error` and `failures` even when the request succeeded. Display the returned
+`warning`, `deadline`, and allowed actions. Use `fleet.pause`, `fleet.pauseAll`,
+`fleet.reconnect`, `fleet.extend`, and `fleet.destroy` with the fields described below.
+
+### Legacy fleet CLI
 
 Send one JSON request on stdin to `nodia fleet --stdin`. Use the opaque IDs
 from creation or inventory. Responses include `machines` and an `error` flag
@@ -151,7 +216,7 @@ Treat conflicting identities, missing local evidence and uncertain submissions
 as read-only. Check AgentBox and Luxor before removing a pending local record
 or retrying a create. A stopped hub must be restarted with `nodia setup`.
 
-## Client integration
+## Legacy lifecycle CLI
 
 Run the CLI in the project directory. On success, `create` and `resume` print one JSON
 object with an opaque `id`, the remote `directory` and an `ssh` object containing

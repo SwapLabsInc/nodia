@@ -1,3 +1,4 @@
+import { Fault } from './errors'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -28,7 +29,7 @@ export function snapshotId(): string | undefined {
     typeof record.base?.snapshotId !== 'string' ||
     !record.base.snapshotId
   ) {
-    throw new Error('Invalid AgentBox snapshot record.')
+    throw new Fault('hub', 'Invalid AgentBox snapshot record.')
   }
   return record.base.snapshotId
 }
@@ -79,7 +80,10 @@ function run(
     timeout,
     stdio: 'ignore'
   })
-  if (result.status !== 0) throw new Error(error)
+  if (result.status !== 0) {
+    const code = args.includes('prepare') ? 'image' : args.includes('hub') ? 'hub' : 'install'
+    throw new Fault(code, error)
+  }
 }
 
 function installed(pkg: string, version: string) {
@@ -118,9 +122,10 @@ function install() {
 }
 
 export function startHub(key: string) {
-  if (livePid()) throw new Error('A hub is already running. Stop it before setting up Nodia.')
+  if (livePid())
+    throw new Fault('hub', 'A hub is already running. Stop it before setting up Nodia.')
   install()
-  if (livePid()) throw new Error('AgentBox started during installation. Retry setup.')
+  if (livePid()) throw new Fault('hub', 'AgentBox started during installation. Retry setup.')
   run(
     process.execPath,
     [cli, 'plugin', 'add', plugin, '--yes'],
@@ -135,7 +140,7 @@ export function startHub(key: string) {
     { ...cloud, LUXOR_AUTH_TOKEN: key, AGENTBOX_LUXOR_TIMEOUT_MS: String(idleMs) }
   )
   const pid = livePid()
-  if (!pid) throw new Error('AgentBox did not publish a running hub.')
+  if (!pid) throw new Fault('hub', 'AgentBox did not publish a running hub.')
   writeFileSync(marker, String(pid), { mode: 0o600 })
 }
 
@@ -152,13 +157,13 @@ export function prepareImage(key: string) {
 
 export async function stopManagedHub() {
   if ((await hubState()) !== 'managed')
-    throw new Error('Only a Nodia-managed hub can be stopped here.')
+    throw new Fault('hub', 'Only a Nodia-managed hub can be stopped here.')
   run(
     process.execPath,
     [cli, '--hub', 'local', 'hub', 'stop'],
     'Could not stop the local hub.',
     30000
   )
-  if (livePid()) throw new Error('Wait for AgentBox to stop and retry.')
+  if (livePid()) throw new Fault('hub', 'Wait for AgentBox to stop and retry.')
   rmSync(marker, { force: true })
 }

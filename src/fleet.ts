@@ -1,3 +1,5 @@
+import { workspaceId, quote } from './identity'
+import { Fault, failure } from './errors'
 import { LuxorSandbox, type Session } from '@tenkicloud/sandbox'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
@@ -6,8 +8,8 @@ import { join } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { credentials } from './auth'
 import { id, localHub } from './hub'
-import { arm, exclusive, hourly, readLease, saveState } from './policy'
-import { reconcile, type Candidate } from './recovery'
+import { arm, exclusive, hourly, readLease, saveState, policy } from './policy'
+import { reconcile, localRecords, type Candidate } from './recovery'
 import { prepare } from './ssh'
 
 const root = join(homedir(), '.nodia')
@@ -94,10 +96,12 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   const current = await client.get(sandbox)
   const paused = current.state === 'PAUSED'
   current.release()
+  if (current.id !== sandbox) throw new Fault('stale_instance')
   if (paused) await localHub().action(box, 'resume')
   try {
     const session = await client.get(sandbox)
     try {
+      if (session.id !== sandbox) throw new Fault('stale_instance')
       const identity = join(dir, 'identity')
       if (vm.kind === 'recoverable' || !existsSync(identity)) {
         const host =
@@ -124,7 +128,8 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
   const box = id(vm.boxId)
   const sandbox = id(vm.sandboxId)
   return exclusive(dir, async () => {
-    if ((await hub.box(box)) !== sandbox) throw new Error('AgentBox sandbox changed')
+    if ((await hub.box(box)) !== sandbox)
+      throw new Fault('stale_instance', 'AgentBox sandbox changed')
     if (vm.kind === 'recoverable') {
       const pending = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       if (!vm.jobId || pending.jobId !== vm.jobId || pending.boxId)
@@ -146,6 +151,7 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
       default: {
         const session = await client.get(sandbox)
         try {
+          if (session.id !== sandbox) throw new Fault('stale_instance')
           vm.state = session.state
           if (session.state === 'RUNNING') await updateLease(session, vm, dir, req)
           else if (req.action === 'extend') throw new Error('VM already paused')
@@ -188,7 +194,16 @@ function describe(vm: Candidate) {
       ? Math.min(vm.timeoutAt ?? Infinity, lease?.idleAt ?? Infinity, lease?.limitAt ?? Infinity)
       : undefined
   return {
+    workspaceId: workspaceId(vm.name),
     id: key(vm),
+    instanceId: managed(vm) ? key(vm) : undefined,
+    canExtend: Boolean(lease && vm.state === 'RUNNING'),
+    warning:
+      lease && deadline && deadline > Date.now() && deadline - Date.now() <= policy.warningMs
+        ? lease.limitAt <= deadline + 10000
+          ? 'limit'
+          : 'idle'
+        : undefined,
     name: vm.name,
     state: vm.state ?? vm.kind.toUpperCase(),
     cpu,
@@ -209,38 +224,144 @@ function selected(vm: Candidate, req: Request) {
   if (req.action === 'tick') return vm.kind === 'managed' && vm.state === 'RUNNING'
   if (req.target !== key(vm)) return false
   if (!actionable(vm) || (req.action === 'extend' && vm.kind !== 'managed'))
-    throw new Error('Cannot confirm local ownership')
+    throw new Fault('stale_instance', 'Cannot confirm local ownership')
   return true
 }
 
 export async function fleet(stdin: boolean) {
   const req = request(stdin ? await text(process.stdin) : '{"action":"list"}')
+  console.log(JSON.stringify(await runFleet(req)))
+}
+
+export async function monitor(input: {
+  action: string
+  id?: string
+  limitAt?: number
+  active?: string[]
+  known?: boolean
+}) {
+  const req = request(JSON.stringify(input))
+  const empty =
+    (req.action === 'list' || req.action === 'tick') &&
+    !input.known &&
+    !req.active.size &&
+    !localRecords().size
+  const unavailable = { unavailable: true, machines: [], error: false, policy, nextTickMs: null }
+  if (empty && !existsSync(join(root, 'runtime'))) return unavailable
+  try {
+    return await runFleet(req)
+  } catch (error) {
+    if (empty && error instanceof Fault && error.code === 'key') return unavailable
+    throw error
+  }
+}
+
+function provider() {
   delete process.env.LUXOR_SANDBOX_GATEWAY_URL
   delete process.env.TENKI_SANDBOX_GATEWAY_URL
-  const client = new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
+  return new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
+}
+
+// Renew known instances first. Never wait for the entire cloud inventory to protect a live chat.
+async function renew(client: LuxorSandbox, req: Request) {
+  const renewed = new Map<string, Candidate>()
+  const pending = new Set(req.active)
+  if (pending.size) {
+    for (const [name, saved] of localRecords()) {
+      const { boxId, sandboxId } = saved
+      if (!boxId || !sandboxId) continue
+      const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
+      if (!pending.has(key(vm))) continue
+      try {
+        await change(client, vm, req)
+        if (vm.state === 'RUNNING') {
+          pending.delete(key(vm))
+          renewed.set(key(vm), vm)
+        }
+      } catch {
+        // Report unacknowledged activity without losing the remaining renewals.
+      }
+    }
+  }
+  return { pending: [...pending], renewed }
+}
+
+export async function activity(active: string[]) {
+  const client = provider()
   try {
+    const { pending } = await renew(client, request(JSON.stringify({ action: 'tick', active })))
+    return { pending, nextTickMs: policy.heartbeatMs }
+  } finally {
+    client.close()
+  }
+}
+
+async function runFleet(req: Request) {
+  const client = provider()
+  try {
+    const { pending, renewed } = await renew(client, req)
     const inventory = await reconcile(client)
-    const chosen = inventory.filter((vm) => selected(vm, req))
-    if (req.target && chosen.length !== 1) throw new Error('Stale workspace ID')
-    let error = false
+    // A provider list can lag behind an acknowledged per-session update.
+    for (const vm of inventory) {
+      const fresh = renewed.get(key(vm))
+      if (
+        !fresh ||
+        !vm.local ||
+        vm.name !== fresh.name ||
+        !['managed', 'missing'].includes(vm.kind)
+      )
+        continue
+      vm.state = fresh.state
+      vm.timeoutAt = fresh.timeoutAt
+      vm.kind = 'managed'
+      renewed.delete(key(vm))
+    }
+    pending.push(...renewed.keys())
+    const chosen = inventory.filter(
+      (vm) => selected(vm, req) && !(req.action === 'tick' && req.active.has(key(vm)))
+    )
+    if (req.target && chosen.length !== 1) throw new Fault('stale_instance', 'Stale workspace ID')
+    const failures: (ReturnType<typeof failure> & { id: string })[] = []
     for (const vm of chosen) {
       try {
         await change(client, vm, req)
-      } catch {
-        error = true
+      } catch (error) {
+        failures.push({ id: key(vm), ...failure(error, false) })
       }
     }
     const remaining = inventory.filter((vm) => vm.state !== 'TERMINATED')
     const billed = req.action === 'tick' ? undefined : await costs(client, remaining)
     const machines = remaining.map((vm) => {
       try {
-        return { ...describe(vm), ...billed?.get(vm.sandboxId ?? '') }
-      } catch {
-        error = true
+        const sshCommand =
+          req.action === 'reconnect' &&
+          key(vm) === req.target &&
+          vm.state === 'RUNNING' &&
+          !failures.length
+            ? [process.execPath, process.argv[1], 'attach', vm.name, '--expect', key(vm)]
+                .map(quote)
+                .join(' ')
+            : undefined
+        return { ...describe(vm), sshCommand, ...billed?.get(vm.sandboxId ?? '') }
+      } catch (error) {
+        failures.push({ id: key(vm), ...failure(error, true) })
         return describe({ ...vm, kind: 'conflict', local: false })
       }
     })
-    console.log(JSON.stringify({ machines, error }))
+    const error = failures.length > 0 || pending.length > 0
+    const running = machines.some(
+      (vm) =>
+        (vm.state === 'RUNNING' && vm.canPause) ||
+        ['PAUSING', 'RESUMING', 'PENDING'].includes(vm.state)
+    )
+    return {
+      machines,
+      error,
+      failures,
+      pending,
+      policy,
+      nextTickMs: running || error ? policy.heartbeatMs : null
+    }
   } finally {
     client.close()
   }

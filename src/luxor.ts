@@ -1,6 +1,15 @@
+import { Fault } from './errors'
 import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -11,8 +20,11 @@ const checksums: Record<string, string> = {
 }
 const root = join(homedir(), '.nodia')
 
+const platform = process.platform + '-' + (process.arch === 'x64' ? 'amd64' : process.arch)
+const opener = process.platform === 'darwin' ? '/usr/bin/open' : '/usr/bin/xdg-open'
+export const browserLogin = Boolean(checksums[platform] && existsSync(opener))
+
 async function binary(temp: string, signal: AbortSignal) {
-  const platform = process.platform + '-' + (process.arch === 'x64' ? 'amd64' : process.arch)
   const expected = checksums[platform]
   if (!expected)
     throw new Error(
@@ -72,7 +84,6 @@ function approve(cli: string, env: NodeJS.ProcessEnv, cwd: string, signal: Abort
           url.password
         )
           throw new Error()
-        const opener = process.platform === 'darwin' ? '/usr/bin/open' : '/usr/bin/xdg-open'
         const result = spawnSync(opener, [url.href], {
           cwd: homedir(),
           stdio: 'ignore',
@@ -112,7 +123,10 @@ export async function browserKey() {
     if (result.status !== 0) throw new Error()
     return result.stdout.trim()
   } catch {
-    throw new Error('Luxor browser login failed or timed out. Try again or use an API key.')
+    throw new Fault(
+      'browser',
+      'Luxor browser login failed or timed out. Try again or use an API key.'
+    )
   } finally {
     process.off('SIGINT', cancel)
     process.off('SIGTERM', cancel)
