@@ -1,5 +1,5 @@
 import { LuxorSandbox, SnapshotNotFoundError, type Session } from '@tenkicloud/sandbox'
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import {
   createReadStream,
   existsSync,
@@ -24,7 +24,7 @@ import { atomic, authorized, readChoice, repository, type Launch } from './accel
 import {
   depsChanged,
   git,
-  gitEnv,
+  pack,
   plainRepo,
   project,
   seedRoot,
@@ -62,35 +62,6 @@ async function installAgentBox(s: Session) {
     if (result.exitCode !== 0 || result.status !== 'SUCCEEDED')
       throw new Error('Could not install ' + step.name)
   }
-}
-
-export function pack(repo: Repo, commit: string, stage: string) {
-  const env = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
-  const run = (cmd: string, args: string[]) =>
-    execFileSync(cmd, args, { env, cwd: stage, stdio: 'ignore', timeout: 120000 })
-  run('git', ['init', '--template='])
-  run('git', ['symbolic-ref', 'HEAD', 'refs/heads/nodia-base'])
-  run('git', [
-    'fetch',
-    '--no-tags',
-    '--no-recurse-submodules',
-    '--depth=100',
-    '--',
-    repo.path,
-    commit
-  ])
-  run('git', ['update-ref', 'HEAD', commit])
-  const file = join(stage, 'seed.tar')
-  run('tar', [
-    '-cf',
-    file,
-    '.git/HEAD',
-    '.git/config',
-    '.git/refs',
-    '.git/objects',
-    ...(existsSync(join(stage, '.git/shallow')) ? ['.git/shallow'] : [])
-  ])
-  return file
 }
 
 export const unpack = `

@@ -25,6 +25,10 @@ const remedies = {
   inspection_failed: 'Could not verify the guest checkout. Check Git and every linked worktree.',
   checkpoint: 'Check the AgentBox checkpoint and its project. The source VM is retained.',
   stale_instance: 'Refresh the workspace inventory.',
+  charges_required: 'Luxor can incur charges. Pass --accept-charges to proceed.',
+  approval_required: 'Review nodia.yaml before passing --trust, or use --ignore-config to skip it.',
+  incomplete:
+    'Creation or setup was interrupted. Inspect the workspace before cleanup. Setup will not be replayed.',
   pending: 'Check AgentBox jobs and Luxor before retrying.',
   busy: 'Wait for the current workspace operation to finish.',
   failed: 'Check setup status and workspace inventory before retrying.'

@@ -1,0 +1,69 @@
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, isAbsolute } from 'node:path'
+import { z } from 'zod'
+import { atomic } from '../acceleration'
+import { exclusive } from '../policy'
+
+import { host, state, workspaceName } from './schema'
+const target = z.discriminatedUnion('provider', [
+  z.strictObject({
+    provider: z.literal('docker'),
+    socket: z.string().regex(/^unix:\/\/\/[^\r\n\0]+$/),
+    container: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional()
+  }),
+  z.strictObject({ provider: z.literal('ssh'), host }),
+  z.strictObject({
+    provider: z.literal('luxor'),
+    instance: z
+      .string()
+      .regex(/^[\w-]{1,128}\.[\w-]{1,128}$/)
+      .optional()
+  })
+])
+const record = z.strictObject({
+  version: z.literal(1),
+  name: workspaceName,
+  workspaceId: z.string().regex(/^ws-[0-9a-f]{24}$/),
+  project: z.string().refine(isAbsolute),
+  createdAt: z.number().int().positive(),
+  state,
+  target
+})
+export type Entry = z.infer<typeof record>
+export type Target = Entry['target']
+const root = join(homedir(), '.nodia', 'workspaces')
+function file(name: string) {
+  if (!workspaceName.safeParse(name).success)
+    throw new Error('Invalid workspace name. Use letters, numbers, underscores or hyphens.')
+  return join(root, name + '.json')
+}
+export function lookup(name: string) {
+  const path = file(name)
+  if (!existsSync(path)) return
+  const value = record.parse(JSON.parse(readFileSync(path, 'utf8')))
+  if (value.name !== name) throw new Error('Workspace registry name mismatch')
+  return value
+}
+export function inventory() {
+  if (!existsSync(root)) return []
+  return readdirSync(root)
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .flatMap((f) => lookup(f.slice(0, -5)) ?? [])
+}
+export function locked<T>(name: string, task: () => Promise<T>) {
+  mkdirSync(root, { recursive: true, mode: 0o700 })
+  return exclusive(file(name), task)
+}
+export function save(entry: Entry) {
+  atomic(file(entry.name), record.parse(entry))
+}
+export function remove(entry: Entry) {
+  const current = lookup(entry.name)
+  if (current?.workspaceId !== entry.workspaceId) throw new Error('Workspace was replaced')
+  unlinkSync(file(entry.name))
+}

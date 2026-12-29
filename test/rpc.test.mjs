@@ -37,6 +37,34 @@ test('an old cancellation or instance cannot destroy replacement compute', (t) =
   mkdirSync(cache, { recursive: true })
   const home = mkdtempSync(join(cache, 'nodia-rpc-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
+  const registry = join(home, '.nodia', 'workspaces')
+  mkdirSync(registry, { recursive: true })
+  const replacement = {
+    version: 1,
+    name: 'demo',
+    workspaceId: 'ws-111111111111111111111111',
+    createdAt: 1,
+    project: home,
+    state: 'running',
+    target: { provider: 'ssh', host: 'unused.invalid' }
+  }
+  writeFileSync(join(registry, 'demo.json'), JSON.stringify(replacement))
+  assert.equal(
+    rpc(
+      {
+        method: 'portable.destroy',
+        name: 'demo',
+        expected: 'ws-222222222222222222222222',
+        confirmLossOfWork: true
+      },
+      home
+    ).error.code,
+    'stale_instance'
+  )
+  const [registered] = rpc({ method: 'portable.list' }, home).result
+  assert.equal(registered.workspaceId, replacement.workspaceId)
+  assert(!('target' in registered || 'project' in registered))
+
   const hub = join(home, '.agentbox', 'hub')
   mkdirSync(hub, { recursive: true })
   writeFileSync(join(hub, 'token'), 'unused')
@@ -81,6 +109,9 @@ test('checkpoint restore, credential sharing and irreversible discard require se
     { method: 'credentials.renew', target, expected, agent: 'codex' },
     { method: 'workspace.create', target, operationId: 'new', borrowing: { agents: ['claude'] } },
     { method: 'fleet.discard', id: expected },
+    { method: 'portable.destroy', name: 'demo', expected: 'ws-111111111111111111111111' },
+    { method: 'portable.destroy', name: 'demo', confirmLossOfWork: true },
+    { method: 'portable.up', name: 'demo', provider: 'ssh', host: '-oProxyCommand=invalid' },
     { method: 'workspace.destroy', target, expected, confirmLossOfWork: true }
   ])
     assert.equal(rpc(body).error.code, 'invalid_request')

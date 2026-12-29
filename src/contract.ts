@@ -1,3 +1,4 @@
+import { portableRequests } from './workspaces/schema'
 import { z } from 'zod'
 export const refSchema = z.string().regex(/^cp-[a-f0-9]{32}$/)
 const name = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/)
@@ -16,6 +17,7 @@ const borrowing = z.strictObject({
   acceptCredentialAccess: z.literal(true)
 })
 export const request = z.discriminatedUnion('method', [
+  ...portableRequests,
   z.strictObject({ method: z.enum(['capabilities', 'setup.status']) }),
   z.strictObject({
     method: z.literal('setup.acceleration'),

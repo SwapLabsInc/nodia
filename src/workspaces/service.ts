@@ -1,0 +1,165 @@
+import { randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { basename } from 'node:path'
+import { Fault } from '../errors'
+import { git } from '../seed-plan'
+import { manifest } from './config'
+import { container, dockerTarget } from './docker'
+import { luxor, luxorTarget } from './luxor'
+import { execute, withSeed, type Provider } from './provider'
+import { inventory, locked, lookup, remove, save, type Entry, type Target } from './registry'
+import type { PortableRequest, Up } from './schema'
+import { bareMetal, sshTarget } from './ssh'
+
+export const providers = [
+  { provider: 'docker', pause: true, charges: false },
+  { provider: 'ssh', pause: false, charges: false },
+  { provider: 'luxor', pause: true, charges: true }
+]
+
+function backend({ target, workspaceId }: Entry, size?: string): Provider {
+  switch (target.provider) {
+    case 'docker':
+      return container(target, workspaceId)
+    case 'ssh':
+      return bareMetal(target, workspaceId)
+    case 'luxor':
+      return luxor(target, workspaceId, size)
+  }
+}
+
+function summary({ name, workspaceId, target, state, createdAt }: Entry) {
+  return { name, workspaceId, provider: target.provider, state, createdAt }
+}
+
+export function projectRoot() {
+  const cwd = realpathSync(process.cwd())
+  try {
+    const path = realpathSync(git(cwd, 'rev-parse', '--show-toplevel'))
+    git(path, 'rev-parse', '--verify', 'HEAD^{commit}')
+    return path
+  } catch {
+    throw new Error('Use a Git checkout with at least one commit.')
+  }
+}
+export function defaultName() {
+  return basename(projectRoot())
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/^-/, '_')
+    .slice(0, 128)
+}
+function charges(approved?: boolean) {
+  if (!approved) throw new Fault('charges_required')
+}
+async function prepare(r: Up): Promise<Target> {
+  switch (r.provider) {
+    case 'ssh':
+      return sshTarget(r.host)
+    case 'luxor':
+      charges(r.acceptCharges)
+      return luxorTarget()
+    default:
+      return dockerTarget()
+  }
+}
+
+async function up(r: Up) {
+  const project = projectRoot()
+  if (r.trust && r.ignoreConfig) throw new Error('Choose --trust or --ignore-config.')
+  if ((r.provider === 'ssh') !== !!r.host) throw new Error('Use --provider ssh with --host HOST.')
+  if (r.provider !== 'luxor' && (r.size || r.acceptCharges))
+    throw new Error('Only Luxor accepts --size and --accept-charges.')
+  const existing = lookup(r.name)
+  if (existing) {
+    if (
+      existing.project !== project ||
+      (r.provider && existing.target.provider !== r.provider) ||
+      (r.host && existing.target.provider === 'ssh' && existing.target.host !== r.host)
+    )
+      throw new Error('Workspace name already in use. Choose another --name.')
+    if (existing.state === 'creating' || existing.state === 'setting-up')
+      throw new Fault('incomplete')
+    return summary(existing)
+  }
+  if (process.platform === 'win32')
+    throw new Error('Use Linux, macOS or WSL to provision workspaces.')
+  if (realpathSync(process.cwd()) !== project)
+    throw new Error('Run nodia up at the Git project root.')
+  const spec = r.ignoreConfig
+    ? { version: 1 as const }
+    : manifest(project, r.provider ?? 'docker', !!r.trust)
+  const entry: Entry = {
+    version: 1,
+    workspaceId: 'ws-' + randomBytes(12).toString('hex'),
+    project,
+    name: r.name,
+    createdAt: Date.now(),
+    state: 'creating',
+    target: await prepare(r)
+  }
+  const provider = backend(entry, r.size)
+  await withSeed(entry, provider, spec, () => save(entry))
+  if (spec.setup?.length) {
+    entry.state = 'setting-up'
+    save(entry)
+    for (const [index, script] of spec.setup.entries()) {
+      try {
+        execute(await provider.command(script), { timeout: 600000 })
+      } catch {
+        throw new Error(
+          'Setup step ' +
+            (index + 1) +
+            ' failed. Use nodia run to inspect the workspace or destroy it before recreating.'
+        )
+      }
+    }
+  }
+  entry.state = 'running'
+  save(entry)
+  return summary(entry)
+}
+
+export function selected(name: string, expected?: string) {
+  const entry = lookup(name)
+  if (!entry) throw new Error('No registered workspace. Run nodia ls.')
+  if (expected !== undefined && entry.workspaceId !== expected) throw new Fault('stale_instance')
+  return entry
+}
+
+export async function portable(request: PortableRequest) {
+  if (request.method === 'providers.list') return providers
+  if (request.method === 'portable.list') return inventory().map(summary)
+  if (!('name' in request)) throw new Fault('invalid_request')
+  return locked(request.name, async () => {
+    if (request.method === 'portable.up') return up(request)
+    const entry = selected(request.name, request.expected)
+    const provider = backend(entry)
+    if (request.method === 'portable.destroy') {
+      await provider.destroy()
+      remove(entry)
+      return null
+    }
+    if (entry.state === 'creating' || entry.state === 'setting-up') throw new Fault('incomplete')
+    if (!provider.pause || !provider.resume)
+      throw new Error('This provider does not support pause or resume.')
+    if (request.method === 'portable.pause') {
+      await provider.pause()
+      entry.state = 'paused'
+    } else {
+      if (entry.target.provider === 'luxor') charges(request.acceptCharges)
+      await provider.resume()
+      entry.state = 'running'
+    }
+    save(entry)
+    return summary(entry)
+  })
+}
+
+export async function run(name: string, expected: string, script?: string) {
+  const cmd = await locked(name, async () => {
+    const entry = selected(name, expected)
+    if (entry.state === 'creating') throw new Fault('incomplete')
+    return backend(entry).command(script)
+  })
+  return execute(cmd, { interactive: true }).code
+}
