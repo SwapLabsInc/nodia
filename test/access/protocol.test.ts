@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { accept, connect } from '../../src/access/protocol/channel'
+import { accept, connect, connectUnverified } from '../../src/access/protocol/channel'
 import { exportKeys, identity, importKeys } from '../../src/access/protocol/keys'
+import {
+  commitmentTo,
+  invitationLink,
+  mailboxForCode,
+  newCode,
+  newNonce,
+  normalizeCode,
+  readInvitation,
+  verificationDigits
+} from '../../src/access/protocol/pairing'
 import { pipePair } from '../../src/access/protocol/pipe'
 import { AccessFault, invitation, relayUrl, type Caller } from '../../src/access/protocol/schema'
 import { open, sign } from '../../src/access/protocol/signed'
@@ -223,4 +233,46 @@ test('a channel refuses a wrong peer, a stale target and altered traffic', async
   send(seen.at(-1)!)
   assert.match(await channel.closed, /reset|closed|protocol/)
   assert.equal(replay.writes(), 1)
+})
+
+test('pairing digits differ on the two screens when someone sits in the middle', async () => {
+  const [owner, phone, middle] = await Promise.all([actor(), actor(), actor()])
+  const [left, right] = pipePair()
+  const answered = accept<'pairing'>(right, middle.me, () => ({
+    welcome: { software: 'test' },
+    callers: () => ['candidate'],
+    handlers: {}
+  }))
+  const channel = await connectUnverified(left, phone.me)
+  await answered
+  // The phone reports the key that really answered, so the owner's screen cannot match it.
+  assert.equal(channel.remote, middle.me.key)
+  const nonces = { deviceNonce: newNonce(), ownerNonce: newNonce() }
+  const base = { device: phone.me.key, seal: phone.seal, ...nonces }
+  const seen = await verificationDigits({ ...base, owner: channel.remote })
+  assert.match(seen, /^\d{6}$/)
+  assert.notEqual(seen, await verificationDigits({ ...base, owner: owner.me.key }))
+  assert.notEqual(await commitmentTo(nonces.deviceNonce), await commitmentTo(nonces.ownerNonce))
+})
+
+test('invitation links open only in their own app, and typed codes forgive look-alikes', async () => {
+  const owner = await actor()
+  const value = {
+    v: 1 as const,
+    relay: 'https://relay.example/',
+    mailbox: await mailboxForCode(newCode()),
+    owner: owner.me.key,
+    secret: newNonce(),
+    expiresAt: Date.now() + 1000
+  }
+  const link = invitationLink('https://app.example', value)
+  assert.ok(!new URL(link).search && new URL(link).hash.length > 100)
+  assert.deepEqual(readInvitation(link, 'https://app.example/'), value)
+  assert.throws(() => readInvitation(link, 'https://evil.example/'), code('invalid'))
+  assert.throws(
+    () => readInvitation(link, 'https://app.example/', value.expiresAt),
+    code('expired')
+  )
+  assert.equal(await mailboxForCode('o1il-0000'), await mailboxForCode('0111 0000'))
+  assert.throws(() => normalizeCode('U234-5678'), code('invalid'))
 })

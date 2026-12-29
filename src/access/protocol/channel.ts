@@ -82,8 +82,7 @@ class PipeStream extends AbstractMessageStream {
   sendResume() {}
 }
 
-async function secure(pipe: Pipe, me: Identity, expected?: string) {
-  const outbound = expected !== undefined
+async function secure(pipe: Pipe, me: Identity, outbound: boolean, expected?: string) {
   const unused = new Error('Private key is not exportable')
   const privateKey = {
     type: 'Ed25519',
@@ -103,7 +102,10 @@ async function secure(pipe: Pipe, me: Identity, expected?: string) {
   const options = {
     signal: AbortSignal.timeout(limits.handshakeMs),
     skipStreamMuxerNegotiation: true,
-    remotePeer: outbound ? peerIdFromPublicKey(publicKeyFromRaw(fromBase64(expected))) : undefined
+    remotePeer:
+      expected === undefined
+        ? undefined
+        : peerIdFromPublicKey(publicKeyFromRaw(fromBase64(expected)))
   }
   try {
     const { connection, remotePeer } = outbound
@@ -378,10 +380,24 @@ export async function connect<S extends Surface>(
   me: Identity,
   hello: Omit<Hello, 'protocol' | 'surface'> & { surface: S }
 ): Promise<Channel<S>> {
-  const { stream, remote } = await secure(pipe, me, hello.audience)
+  const { stream, remote } = await secure(pipe, me, true, hello.audience)
   const channel = new Channel<S>(pipe, stream, remote, hello.surface)
   try {
     await channel.greet({ protocol: 1, ...hello })
+    return channel
+  } catch (error) {
+    channel.close('refused')
+    throw error
+  }
+}
+
+// Only for a typed pairing code, which cannot carry the owner's key. `channel.remote` is whoever
+// answered. It must not be trusted or stored until a person has compared the digits on both screens.
+export async function connectUnverified(pipe: Pipe, me: Identity): Promise<Channel<'pairing'>> {
+  const { stream, remote } = await secure(pipe, me, true)
+  const channel = new Channel<'pairing'>(pipe, stream, remote, 'pairing')
+  try {
+    await channel.greet({ protocol: 1, surface: 'pairing', audience: remote })
     return channel
   } catch (error) {
     channel.close('refused')
@@ -395,7 +411,7 @@ export async function accept<S extends Surface>(
   me: Identity,
   authorize: (remote: string, hello: Hello) => Accepted<S> | Promise<Accepted<S>>
 ): Promise<Channel<S>> {
-  const { stream, remote } = await secure(pipe, me)
+  const { stream, remote } = await secure(pipe, me, false)
   const channel = new Channel<S>(pipe, stream, remote)
   try {
     await channel.admit((key, hello) => {
