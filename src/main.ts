@@ -30,8 +30,13 @@ import { machineName, workspaceId, quote } from './identity'
 import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
 
+import { cli, standalone, usage as standaloneUsage } from './workspaces/cli'
+
 const root = join(homedir(), '.nodia')
-const usage = `nodia rpc (one v1 request on stdin)
+const usage = `${standaloneUsage}
+
+Luxor and integration commands
+nodia rpc (one v1 request on stdin)
 nodia status [--json] | doctor | login tenki [--browser | --token-stdin] [--stop-hub] | logout tenki [--stop-hub]
 nodia setup [--token-stdin] [--accept-plugin] [--prepare] [--json]
 nodia cache status | prepare --accept-charges [--dependencies] | remove
@@ -42,6 +47,7 @@ nodia fleet [--stdin] | attach MACHINE --expect ID`
 
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
+  if (standalone(mode, arg, options[0])) return cli(mode, process.argv.slice(3))
   if (mode === 'maintain-cache') return maintain(arg, options[0])
   if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)

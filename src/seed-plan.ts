@@ -194,3 +194,32 @@ export function planSeed(
       }
   }
 }
+
+export function pack(repo: { path: string }, commit: string, stage: string) {
+  const env = { ...gitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+  const run = (cmd: string, args: string[]) =>
+    execFileSync(cmd, args, { env, cwd: stage, stdio: 'ignore', timeout: 120000 })
+  run('git', ['init', '--template='])
+  run('git', ['symbolic-ref', 'HEAD', 'refs/heads/nodia-base'])
+  run('git', [
+    'fetch',
+    '--no-tags',
+    '--no-recurse-submodules',
+    '--depth=100',
+    '--',
+    repo.path,
+    commit
+  ])
+  run('git', ['update-ref', 'HEAD', commit])
+  const file = join(stage, 'seed.tar')
+  run('tar', [
+    '-cf',
+    file,
+    '.git/HEAD',
+    '.git/config',
+    '.git/refs',
+    '.git/objects',
+    ...(existsSync(join(stage, '.git/shallow')) ? ['.git/shallow'] : [])
+  ])
+  return file
+}

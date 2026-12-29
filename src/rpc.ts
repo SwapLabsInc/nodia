@@ -1,4 +1,5 @@
 import { launchSetup, configureAcceleration } from './launch'
+import { portable } from './workspaces/service'
 import { request } from './contract'
 import { z } from 'zod'
 import { failure, Fault } from './errors'
@@ -22,6 +23,13 @@ type Workspace = (input: WorkspaceCommand) => Promise<unknown>
 
 async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
   switch (r.method) {
+    case 'providers.list':
+    case 'portable.list':
+    case 'portable.up':
+    case 'portable.pause':
+    case 'portable.resume':
+    case 'portable.destroy':
+      return portable(r)
     case 'capabilities':
       return capabilities()
     case 'workspace.identify':
@@ -131,6 +139,8 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
     if (extraArgs) throw new Fault('invalid_request')
     const input = await readRequest()
     readOnly = [
+      'providers.list',
+      'portable.list',
       'capabilities',
       'setup.status',
       'workspace.list',
