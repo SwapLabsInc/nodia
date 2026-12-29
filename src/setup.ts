@@ -1,3 +1,4 @@
+import { planLaunch, prepareAndVerify, registryStatus } from './launch'
 import { Fault } from './errors'
 import { defaultSize, sizes, policy } from './policy'
 import { homedir } from 'node:os'
@@ -7,8 +8,9 @@ import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { agentHome, promptKey, readCredential, removeCredential, saveCredential } from './auth'
+import { localHub } from './hub'
 import { browserKey, browserLogin } from './luxor'
-import { hubState, prepareImage, snapshotId, startHub, stopManagedHub } from './runtime'
+import { hubState, ensureRuntime, snapshotId, startHub, stopManagedHub } from './runtime'
 
 type Account = ReturnType<typeof readCredential>
 
@@ -24,6 +26,8 @@ async function verify(
     try {
       const id = snapshotId()
       if (!id) return { tenki: 'verified', image: 'missing' }
+      const registry = await registryStatus(client, id)
+      if (registry) return { tenki: 'verified', image: registry }
       const snapshot = await client.getSnapshot(id)
       const ready =
         snapshot.state === 'READY' &&
@@ -61,6 +65,9 @@ export function capabilities() {
     tokenLogin: true,
     pause: true,
     resume: true,
+    checkpoints: true,
+    succession: true,
+    credentialAgents: ['claude', 'codex'],
     sizes,
     defaultSize,
     policy
@@ -218,7 +225,11 @@ export async function onboard(mode: string, args: string[], rpc?: { token?: stri
     }
     if (flags.has('--prepare') && result.image === 'missing') {
       if (!json) console.error('Preparing the Tenki image…')
-      prepareImage(account.key)
+      const job = await localHub().preparation()
+      if (!job && result.hub === 'managed') ensureRuntime()
+      await prepareAndVerify(account.key, job, (line) => {
+        if (!json) console.error(line)
+      })
       result = await status(account)
       if (!result.ready)
         throw new Fault(
@@ -227,7 +238,16 @@ export async function onboard(mode: string, args: string[], rpc?: { token?: stri
         )
     }
   }
-  if (rpc) return discovery(result)
+  if (rpc) {
+    const info = discovery(result)
+    if (!account.key || result.tenki !== 'verified' || info.nextAction === 'retry') return info
+    try {
+      const launch = await planLaunch(account.key, result.hub)
+      return { ...info, launch }
+    } catch {
+      return { ...info, ready: false, nextAction: 'retry', image: 'unavailable' }
+    }
+  }
   if (json) console.log(JSON.stringify(result))
   else {
     console.log(

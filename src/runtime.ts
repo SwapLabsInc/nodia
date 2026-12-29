@@ -1,6 +1,15 @@
 import { Fault } from './errors'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { agentHome } from './auth'
@@ -83,7 +92,7 @@ function agentBoxNode() {
 
 function run(
   node: string,
-  code: 'install' | 'provider' | 'hub' | 'image',
+  code: 'install' | 'provider' | 'hub',
   args: string[],
   error: string,
   timeout: number,
@@ -111,11 +120,50 @@ function installed(pkg: string, version: string) {
   return existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).version === version
 }
 
+// Provider 0.3.1 requires the tenki account. Its BASE_IMAGE option selects a registry
+// ref. Default builds need v1 and prebuilt boxes must use image instead of snapshotId.
+function pinBuilderBase() {
+  const entry = join(plugin, 'dist', 'index.js')
+  const source = readFileSync(entry, 'utf8')
+  const original = '...baseImage ? { image: baseImage } : {},'
+  const pinned = '...baseImage ? { image: baseImage } : { fromBaseImage: "v1" },'
+  const restore = 'name: safeName(req.name),\n        snapshotId,'
+  const lookup = 'const snapshotId = req.snapshot ?? readPreparedState().base?.snapshotId;'
+  const withRegistry = `const nodiaBase = req.snapshot === undefined ? readPreparedState().base : undefined;
+    const snapshotId = req.snapshot ?? nodiaBase?.snapshotId;`
+  const registry = `name: safeName(req.name),
+        ...(nodiaBase?.nodiaRegistry
+          ? { image: nodiaBase.nodiaRegistry } : { snapshotId }),`
+  const upstream = source
+    .replace(pinned, original)
+    .replace(registry, restore)
+    .replace(withRegistry, lookup)
+  if (
+    createHash('sha256').update(upstream).digest('hex') !==
+    '0a0fc2a4852ba534862109153d91bd97b3f51eea305384accc121c13861485f2'
+  ) {
+    throw new Fault('provider', 'Unexpected Luxor provider build. Check the Nodia runtime.')
+  }
+  const patched = upstream
+    .replace(original, pinned)
+    .replace(restore, registry)
+    .replace(lookup, withRegistry)
+  if (source === patched) return
+  const tmp = entry + '.' + randomUUID()
+  try {
+    writeFileSync(tmp, patched, { flag: 'wx', mode: 0o600 })
+    renameSync(tmp, entry)
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+}
+
 function install(node: string) {
   mkdirSync(runtime, { recursive: true, mode: 0o700 })
   if (
     !installed('@madarco/agentbox', '0.38.0') ||
-    !installed('@luxorai/agentbox-provider', '0.3.1')
+    !installed('@luxorai/agentbox-provider', '0.3.1') ||
+    !installed('@tenkicloud/sandbox', '1.15.0')
   ) {
     run(
       node,
@@ -129,17 +177,23 @@ function install(node: string) {
         '--no-fund',
         '--save-exact',
         '@madarco/agentbox@0.38.0',
-        '@luxorai/agentbox-provider@0.3.1'
+        '@luxorai/agentbox-provider@0.3.1',
+        '@tenkicloud/sandbox@1.15.0'
       ],
       'Could not install AgentBox. Check npm and network access, then retry.',
       300000
     )
   }
+  pinBuilderBase()
   writeFileSync(
     launcher,
     "process.env.AGENTBOX_HUB_HOST = '127.0.0.1'\nawait import('./node_modules/@madarco/agentbox/runtime/hub/apps/hub/server.js')\n",
     { mode: 0o600 }
   )
+}
+
+export function ensureRuntime() {
+  install(agentBoxNode())
 }
 
 export function startHub(key: string) {
@@ -166,19 +220,6 @@ export function startHub(key: string) {
   const pid = livePid()
   if (!pid) throw new Fault('hub', 'AgentBox did not publish a running hub.')
   writeFileSync(marker, String(pid), { mode: 0o600 })
-}
-
-export function prepareImage(key: string) {
-  const node = agentBoxNode()
-  install(node)
-  run(
-    node,
-    'image',
-    [cli, '--hub', 'local', 'prepare', '--provider', 'tenki', '--yes'],
-    'Image preparation did not finish. Check Luxor and AgentBox before retrying.',
-    1800000,
-    { ...cloud, LUXOR_AUTH_TOKEN: key }
-  )
 }
 
 export async function stopManagedHub() {

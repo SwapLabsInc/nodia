@@ -66,3 +66,48 @@ test('an old cancellation or instance cannot destroy replacement compute', (t) =
     'stale_instance'
   )
 })
+
+test('checkpoint restore, credential sharing and irreversible discard require separate consent', () => {
+  const target = { name: 'demo' }
+  const expected = 'box.sandbox'
+  const ref = 'cp-' + 'a'.repeat(32)
+  const restore = { method: 'workspace.restore', target, expected, ref, operationId: 'once' }
+  for (const body of [
+    { ...restore, acceptSnapshot: true },
+    { ...restore, acceptCharges: true },
+    { ...restore, acceptCharges: true, acceptSnapshot: true, ref: '../wrong' },
+    { method: 'checkpoint.create', target, expected },
+    { method: 'checkpoint.remove', target, ref },
+    { method: 'credentials.renew', target, expected, agent: 'codex' },
+    { method: 'workspace.create', target, operationId: 'new', borrowing: { agents: ['claude'] } },
+    { method: 'fleet.discard', id: expected },
+    { method: 'workspace.destroy', target, expected, confirmLossOfWork: true }
+  ])
+    assert.equal(rpc(body).error.code, 'invalid_request')
+})
+
+test('the client refuses a successful response with conflicting SSH instance identifiers', async () => {
+  const { createClient, nodeClient } = await import('@swaplabs/nodia/sdk')
+  const identify = await nodeClient('dist/nodia.cjs')({
+    method: 'workspace.identify',
+    name: 'demo'
+  })
+  const call = createClient(async () => ({
+    code: 0,
+    stdout: JSON.stringify({
+      version: 1,
+      ok: true,
+      result: {
+        ...identify,
+        id: 'box.a',
+        instanceId: 'box.b',
+        directory: '/workspace',
+        ssh: { host: 'host', port: 22, user: 'user', identityFile: 'file', proxyCommand: 'proxy' }
+      }
+    })
+  }))
+  await assert.rejects(
+    call({ method: 'workspace.resume', target: identify, expected: 'box.a' }),
+    /Invalid Nodia result/
+  )
+})

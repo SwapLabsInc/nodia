@@ -17,6 +17,28 @@ node dist/nodia.cjs --help
 To embed the CLI in a project, run `node build.mjs /path/to/output` from this checkout.
 Keep the resulting `nodia.cjs` and Node available for SSH reconnects.
 
+### Optional release image
+
+A trusted release job can use a dedicated Luxor workspace to prepare a clean
+base once per recipe. This incurs builder and storage charges. Install
+`@madarco/agentbox@0.38.0`, `@luxorai/agentbox-provider@0.3.1` and
+`@tenkicloud/sandbox@1.15.0` in an isolated tools directory with
+`npm install --prefix "$TOOLS" --ignore-scripts`. Set `LUXOR_AUTH_TOKEN`
+from a publisher secret for the image step only. Set `NODIA_IMAGE_NAMESPACE`
+to its registry namespace and `NODIA_IMAGE_VISIBILITY` to `private` unless
+the image is intended for other workspaces. Use an empty home directory.
+
+```sh
+node release-image.mjs "$TOOLS" "$RUNNER_TEMP/nodia-image.json"
+node build.mjs dist "$RUNNER_TEMP/nodia-image.json"
+```
+
+The recipe installs generic AgentBox assets and tools. It skips the personal
+configuration upload. The release embeds a verified immutable registry reference.
+Never publish an existing personal base, repository checkout or session checkpoint.
+A verified local base still takes precedence. Without a prebuilt image, the
+client can offer recovery or a separately approved personal build.
+
 AgentBox requires Node 22.15 or later. When the client launches Nodia with
 an older Node, setup checks the installed versions under `~/.nvm/versions/node`
 and runs AgentBox with the newest compatible one. This leaves the shell default
@@ -52,6 +74,11 @@ and starts a loopback hub. These programs have access to your files and credenti
 Setup passes the key to the hub through its environment. The hub stays running
 when the CLI exits. The default port is 8787. If you changed it in AgentBox,
 set `AGENTBOX_RELAY_PORT` to the same port.
+
+The Luxor provider requires the `tenki` guest account. Nodia applies a checksum-guarded
+compatibility patch to its own provider 0.3.1 installation so new builders request
+Luxor base v1. The v2 default uses `sandbox`. This leaves workspace defaults,
+explicit registry images and existing snapshots unchanged.
 
 **Paid step.** If the base image is missing, run the following only after
 reviewing your account and agent configuration. Preparation can start a billable
@@ -106,8 +133,8 @@ NODIA=/absolute/path/to/nodia/dist/nodia.cjs
 ```
 
 Names are unique per local user and accept 1–128 letters, digits, underscores or hyphens.
-Destroy removes the VM and local identity. Save work before destroying. There is no
-automatic backup, replacement, migration or multi-device handoff.
+Destroy removes the VM and local identity. Save work before destroying. Checkpointing and replacement require explicit requests.
+There is no automatic backup, migration or multi-device handoff.
 
 ## Runtime and cost controls
 
@@ -132,6 +159,83 @@ when metering is available. Paused storage can still incur charges. On expiry
 Luxor normally pauses a used VM. [Provider exceptions and retention limits](https://luxor.ai/docs/sandbox/sessions)
 apply. Check the dashboard after outages or interrupted actions.
 
+## Typed client and workspace recovery
+
+Build once, then import `@swaplabs/nodia/sdk` from the local package or load
+`nodeClient` from the same `dist/nodia.cjs` you bundle. The SDK runs one RPC per
+call. Use `createClient(transport)` for a custom subprocess runner. The transport
+receives JSON for stdin and returns `{ stdout, code }`. A rejected RPC raises
+`NodiaError` with a safe `detail` object. No IDE, server or global install is needed
+to use the client. Provisioning requires the local AgentBox hub.
+
+```ts
+import { nodeClient } from '@swaplabs/nodia/sdk'
+import { randomUUID } from 'node:crypto'
+
+const call = nodeClient('/path/to/nodia.cjs', { cwd: '/path/to/project' })
+const target = { name: 'demo' }
+const { workspaceId } = await call({ method: 'workspace.identify', ...target })
+const inventory = await call({ method: 'workspace.list' })
+const current = inventory.machines.find(vm => vm.current && vm.workspaceId === workspaceId)
+if (!current?.instanceId) throw new Error('Check workspace inventory')
+const expected = current.instanceId
+const review = await call({ method: 'workspace.review', target, expected })
+```
+
+**Before destruction**, stop edits and builds. Normal destroy and cancellation of
+a completed create refuse dirty, untracked or stashed changes, commits outside
+remote-tracking refs and inconclusive checks across linked Git worktrees.
+Resume paused VMs for inspection. Git checks use the last fetched remote refs
+and exclude ignored files. They cannot prevent writes after inspection or
+recover a worktree an IDE deleted first. Save other files separately.
+`fleet.discard` with the exact instance `id` and `confirmLossOfWork: true`
+permanently bypasses inspection, including for a retained paused predecessor.
+Only use it after reviewing backups and verifying the instance.
+
+**Access.** `credentials.status` takes the same target and expected ID and
+returns the host Git broker mode, guest Claude and Codex status, and suggested
+login commands. A configured broker does not establish repository permissions.
+Run interactive commands in the indicated terminal. Never pass Git tokens to
+Nodia. For a trusted new workspace, `workspace.create` optionally accepts
+`borrowing: { agents: ['codex'], acceptCredentialAccess: true }`. Select
+`claude`, `codex` or both only with informed approval. AgentBox can copy a
+reusable host login into the guest and sync it to configured credential storage.
+Verify the guest status after creation. To refresh an already borrowed default
+login after host sign-in, use `credentials.renew` with `target`, `expected`,
+`agent` and `acceptCredentialAccess: true`. The request targets one running box
+on the pinned hub version. Guest sign-in remains available if seeding fails.
+
+**Paid recovery.** A checkpoint can contain credentials, ignored files,
+agent history and SSH keys. Keep it private. Allow space for a second checkout.
+After approval, create a checkpoint on a running VM and inspect
+`checkpoint.list` with the same target. Pause the source before restoring.
+
+```ts
+const { ref } = await call({ method: 'checkpoint.create', target, expected,
+  acceptSnapshot: true })
+await call({ method: 'workspace.pause', target, expected })
+// Persist the operation ID before submitting. Confirm charges and snapshot trust first.
+const operationId = randomUUID()
+const next = await call({ method: 'workspace.restore', target, expected,
+  ref, operationId, acceptCharges: true, acceptSnapshot: true })
+```
+
+Reopen SSH using the returned connection and store the new instance ID.
+The workspace ID stays stable. AgentBox restores a snapshot on a new VM and
+may overlay the host checkout. Nodia verifies and restores a private copy of
+`/workspace` inside the VM and rotates SSH keys before switching the local
+mapping. The previous VM stays paused and can still cost money. Validate work,
+agent memory and access before retiring it. A failed or interrupted operation
+can leave an unattached VM. Inspect inventory before retrying, and reuse the
+same restore operation ID. A completed replay returns the same replacement.
+
+The private catalog under `~/.nodia/continuity` and the original host project
+must remain available. After deliberate destruction, use the saved checkpoint
+and its exact source ID for recovery. To delete a checkpoint, call
+`checkpoint.remove` with `target`, `ref` and `confirm: true`. Removing a VM
+does not delete checkpoints. Only AgentBox manages cloud snapshots and
+agent history. This flow does not restore live processes.
+
 ## JSON API v1
 
 Run `node dist/nodia.cjs rpc` once per request. Send a single JSON object of at
@@ -155,10 +259,18 @@ safe error, for example
 
 Check the version, ignore unknown response fields, and branch on the code.
 Inspect inventory before repeating any ambiguous write. See [the request
-schemas](src/rpc.ts) for all required fields.
+schemas](src/contract.ts) for all required fields.
 
 - `capabilities` reports the provider, login methods, pause and resume support,
   default size, size catalog with estimated USD per hour, and timing policy.
+  For a signed-in account, `setup.status` can return `launch` with available VM
+  sizes, observed network restrictions and an image choice. Present the plan
+  before creation. Request consent for installation, a paid build or reuse of a
+  discovered image, which can include personal settings. Pass the plan through
+  `workspace.create` as `setup: { approval: launch.approval, acceptPlugin: true, acceptCharges: true }`.
+  Refresh the plan after `plan_changed`. The Node SDK reports progress via
+  `onProgress`. Only the final JSON result goes to stdout.
+
   `setup.status` includes these capabilities, readiness, `nextAction`, and
   whether changing credentials requires disconnecting hub users.
 - `auth.login` accepts `login: {browser: true}` or `login: {token: "..."}`.

@@ -1,5 +1,5 @@
 import { Fault } from './errors'
-import { readFileSync, realpathSync } from 'node:fs'
+import { openSync, closeSync, fstatSync, readSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -25,6 +25,29 @@ function nodiaRows(rows: unknown) {
   )
 }
 
+function bakeStage(jobId: string) {
+  try {
+    const fd = openSync(join(homedir(), '.agentbox', 'logs', 'queue-' + id(jobId) + '.log'), 'r')
+    try {
+      const size = fstatSync(fd).size
+      const buf = Buffer.alloc(Math.min(size, 16384))
+      const bytes = readSync(fd, buf, 0, buf.length, size - buf.length)
+      const tail = buf.toString('utf8', 0, bytes)
+      if (tail.includes('prepare-tenki: snapshotting')) return 'Saving the base snapshot'
+      if (tail.includes('prepare-tenki: baking ') || tail.includes('prepare-tenki: staging host'))
+        return 'Applying agent configuration'
+      const step = [...tail.matchAll(/prepare-tenki: \[(\d{1,2})\/10\]/g)].at(-1)?.[1]
+      if (step) return 'Installing image components (' + step + '/10)'
+      if (tail.includes('prepare-tenki: uploading')) return 'Uploading AgentBox runtime files'
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    /* Logs are optional. */
+  }
+  return 'Waiting for the image builder'
+}
+
 class MissingBox extends Error {}
 
 export function localHub() {
@@ -38,10 +61,10 @@ export function localHub() {
   }
   if (!token) throw new Fault('hub', 'Missing local AgentBox hub token')
 
-  async function api(path: string, body?: object, signal?: AbortSignal) {
+  async function api(path: string, body?: object, signal?: AbortSignal, remove = false) {
     const timeout = AbortSignal.timeout(body && path.startsWith('/boxes/') ? 330000 : 150000)
     const response = await fetch(`http://127.0.0.1:${port}/api/v1${path}`, {
-      method: body ? 'POST' : 'GET',
+      method: remove ? 'DELETE' : body ? 'POST' : 'GET',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify(body),
       redirect: 'error',
@@ -52,7 +75,7 @@ export function localHub() {
     if (!response.ok)
       throw new Fault(
         'hub',
-        `AgentBox ${path} returned HTTP ${response.status}. Check the local hub.`
+        `AgentBox ${path.split('?')[0]} returned HTTP ${response.status}. Check the local hub.`
       )
     const result = await response.json()
     if (!result || typeof result !== 'object' || Array.isArray(result))
@@ -70,6 +93,46 @@ export function localHub() {
         )
       ) {
         throw new Fault('hub', 'Configure the Luxor provider on the local AgentBox hub first')
+      }
+    },
+    async preparation() {
+      const { providers } = await api('/providers', undefined, AbortSignal.timeout(5000))
+      const tenki = Array.isArray(providers) && providers.find((p) => p.id === 'tenki')
+      if (!tenki?.configured) throw new Fault('hub')
+      return tenki.jobId ? id(tenki.jobId) : undefined
+    },
+    async prepareImage(existing: string | undefined, progress: (s: string) => void) {
+      const signal = AbortSignal.timeout(1800000)
+      let last = ''
+      try {
+        const jobId = existing ?? id((await api('/providers/tenki/prepare', {}, signal)).jobId)
+        let missed = 0
+        for (;;) {
+          const job = await api('/jobs/' + id(jobId), undefined, signal).catch(() => undefined)
+          if (!job) {
+            if (++missed > 4) throw new Fault('baking')
+            await delay(2000, undefined, { signal })
+            continue
+          }
+          missed = 0
+          if (job.id !== jobId || job.provider !== 'tenki') throw new Fault('baking')
+          if (job.status === 'done') return
+          if (job.status === 'failed' || job.status === 'cancelled') {
+            throw new Fault(
+              typeof job.error === 'string' && /apt-packages|coding-agents/.test(job.error)
+                ? 'packages'
+                : 'image'
+            )
+          }
+          if (job.status !== 'queued' && job.status !== 'running') throw new Fault('baking')
+          const stage = job.status === 'queued' ? 'Image build queued' : bakeStage(jobId)
+          if (stage !== last) progress(stage)
+          last = stage
+          await delay(2000, undefined, { signal })
+        }
+      } catch (error) {
+        if (error instanceof Fault && error.code !== 'hub') throw error
+        throw new Fault('baking')
       }
     },
     async inventory(signal?: AbortSignal) {
@@ -94,16 +157,88 @@ export function localHub() {
         }))
       }
     },
-    async project(signal: AbortSignal) {
-      const project = await api('/projects', { path: process.cwd() }, signal)
-      if (
-        typeof project.path !== 'string' ||
-        realpathSync(project.path) !== realpathSync(process.cwd())
-      )
+    async project(signal: AbortSignal, path = process.cwd()) {
+      const project = await api('/projects', { path }, signal)
+      if (typeof project.path !== 'string' || realpathSync(project.path) !== realpathSync(path))
         throw new Error('AgentBox resolved another project directory')
       return id(project.id)
     },
-    async submit(projectId: string, name: string, signal: AbortSignal, size: string) {
+    async gitAccess() {
+      const data = await api('/settings/git-access', undefined, AbortSignal.timeout(10000))
+      if (data.tokenRejected === true) return 'rejected' as const
+      if (data.error) return 'unknown' as const
+      if (data.mode === 'local')
+        return typeof data.login === 'string' && data.login.trim()
+          ? ('brokered' as const)
+          : ('local' as const)
+      if (data.mode === 'gh' && data.tokenPresent !== true) return 'rejected' as const
+      if (data.mode === 'app' || data.mode === 'gh') return 'brokered' as const
+      return 'unknown' as const
+    },
+    async renew(box: string, sandbox: string, agent: 'claude' | 'codex') {
+      const health = await api('/health')
+      if (health.version !== '0.38.0' || health.apiVersion !== 'v1') throw new Fault('login')
+      const { accounts, storeError } = await api('/accounts')
+      if (
+        storeError ||
+        !Array.isArray(accounts) ||
+        !accounts.some(
+          (a) =>
+            a?.agent === agent &&
+            a.id === 'default' &&
+            a.kind === 'login' &&
+            a.hasSecret === true &&
+            a.auth?.state === 'ok'
+        )
+      )
+        throw new Fault('login')
+      const record = await this.details(box)
+      if (
+        record.sandboxId !== sandbox ||
+        record.state !== 'running' ||
+        !Array.isArray(record.borrowedCredentials) ||
+        !record.borrowedCredentials.includes(agent)
+      )
+        throw new Fault('login')
+      const result = await api('/accounts/' + agent + '/default/renew', { boxIds: [id(box)] })
+      if (result.pushed !== 1 || result.failed !== 0) throw new Fault('login')
+    },
+    async checkpoint(box: string, name: string, signal: AbortSignal) {
+      const r = await api(
+        '/boxes/' + id(box) + '/checkpoint',
+        { name: id(name), replace: false, setDefault: false },
+        signal
+      )
+      if (r.ok !== true || r.ref !== name || r.kind !== 'snapshot' || r.provider !== 'tenki')
+        throw new Fault('checkpoint')
+    },
+    async checkpoints(project: string, signal: AbortSignal) {
+      const { projects } = await api(
+        '/checkpoints?' + new URLSearchParams({ project }),
+        undefined,
+        signal
+      )
+      if (!Array.isArray(projects)) throw new Fault('checkpoint')
+      const items = projects.filter((p) => p?.projectRoot === project).flatMap((p) => p.items)
+      return items.filter((i) => i?.provider === 'tenki' && i.kind === 'snapshot')
+    },
+    async removeCheckpoint(project: string, ref: string) {
+      const result = await api(
+        '/checkpoints?' + new URLSearchParams({ project, provider: 'tenki', ref: id(ref) }),
+        undefined,
+        undefined,
+        true
+      )
+      if (result.ok !== true || !Array.isArray(result.removed) || !result.removed.includes('tenki'))
+        throw new Fault('checkpoint')
+    },
+    async submit(
+      projectId: string,
+      name: string,
+      signal: AbortSignal,
+      size: string,
+      options?: { snapshot?: string; borrowCredentials?: string[] }
+    ) {
       const job = await api(
         '/boxes',
         {
@@ -112,7 +247,21 @@ export function localHub() {
           provider: 'tenki',
           agent: 'none',
           foreground: true,
-          opts: { persistent: false, carrySkip: true, vnc: false, size }
+          opts: {
+            persistent: false,
+            carrySkip: true,
+            vnc: false,
+            size,
+            ...(options?.snapshot
+              ? { snapshot: id(options.snapshot), snapshotSource: 'flag' }
+              : {}),
+            borrowCredentials: options?.borrowCredentials ?? [],
+            ...(options?.borrowCredentials?.length
+              ? {
+                  accounts: Object.fromEntries(options.borrowCredentials.map((a) => [a, 'default']))
+                }
+              : {})
+          }
         },
         signal
       )
@@ -149,11 +298,20 @@ export function localHub() {
         throw error
       }
     },
-    async box(boxId: string) {
+    async details(boxId: string) {
       const box = await api('/boxes/' + id(boxId))
       if (box.id !== boxId || (box.provider !== 'tenki' && box.provider !== 'luxor'))
         throw new Error('Unexpected AgentBox identity')
-      return id(box.sandboxId)
+      return {
+        sandboxId: id(box.sandboxId),
+        name: box.name,
+        projectRoot: box.projectRoot,
+        state: box.state,
+        borrowedCredentials: box.borrowedCredentials
+      }
+    },
+    async box(boxId: string) {
+      return (await this.details(boxId)).sandboxId
     },
     async action(boxId: string, action: 'pause' | 'resume' | 'destroy') {
       const result = await api('/boxes/' + id(boxId) + '/' + action, {})
