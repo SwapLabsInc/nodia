@@ -20,9 +20,10 @@ import { arm, exclusive, readLease, resources, saveState } from './policy'
 import { fleet } from './fleet'
 import { prepare, proxy, withSession } from './ssh'
 import { report } from './launch'
-import { cache } from './seeds'
+import { cache, maintain, schedule } from './seeds'
+import { candidate, readChoice, type Launch } from './acceleration'
 import { checkRemote, hasSeedProfile } from './seed-plan'
-import { hubState, ensureRuntime } from './runtime'
+import { hubState, ensureRuntime, snapshotId } from './runtime'
 import { credentials } from './auth'
 import { onboard } from './setup'
 import { machineName, workspaceId, quote } from './identity'
@@ -41,6 +42,7 @@ nodia fleet [--stdin] | attach MACHINE --expect ID`
 
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
+  if (mode === 'maintain-cache') return maintain(arg, options[0])
   if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)
   if (mode === 'fleet') {
@@ -151,7 +153,16 @@ async function workspace(input: WorkspaceCommand) {
 }
 
 async function instance(
-  { mode, name, expected, size, operationId, borrowCredentials, agent }: WorkspaceCommand,
+  {
+    mode,
+    name,
+    expected,
+    size,
+    operationId,
+    borrowCredentials,
+    agent,
+    trustedRepository
+  }: WorkspaceCommand,
   logical: string,
   restore?: Point
 ) {
@@ -198,12 +209,27 @@ async function instance(
       process.once('SIGTERM', cancel)
       process.once('SIGINT', cancel)
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(10 * 60 * 1000)])
-      const fast = !restore && hasSeedProfile(process.cwd()) && (await hubState()) === 'managed'
-      if (fast) ensureRuntime()
+      let fast: Launch | 1 | undefined
+      if (!restore) {
+        try {
+          const choice = readChoice()
+          const launch = choice
+            ? candidate(process.cwd(), snapshotId(), trustedRepository === true)
+            : hasSeedProfile(process.cwd())
+              ? 1
+              : undefined
+          if (launch && (await hubState()) === 'managed') {
+            ensureRuntime()
+            fast = launch
+          }
+        } catch {
+          report('Using standard repository transfer')
+        }
+      }
       const projectId = await hub.project(signal, restore?.project)
       signal.throwIfAborted()
       mkdirSync(dir, { mode: 0o700 })
-      if (fast) writeFileSync(join(dir, 'seed-enabled'), '1', { mode: 0o600 })
+      if (fast) writeFileSync(join(dir, 'seed-enabled'), JSON.stringify(fast), { mode: 0o600 })
       if (logical !== name)
         writeFileSync(join(dir, 'logical'), logical, { mode: 0o600, flag: 'wx' })
       const pendingAt = Date.now()
@@ -234,6 +260,12 @@ async function instance(
         if (restore) await restoreGuest(sandboxId, restore)
         if (!restore && operationId) report('Connecting to the workspace over SSH')
         const lease = await withSession(sandboxId, async (session) => {
+          if (
+            fast &&
+            fast !== 1 &&
+            (session.workspaceId !== fast.workspace || session.networkMode === 'RESTRICTED')
+          )
+            fast = undefined
           const [ssh, armed] = await Promise.allSettled([
             prepare(session, key, target(sandboxId).host, signal),
             arm(session, id(boxId))
@@ -244,6 +276,7 @@ async function instance(
         })
         signal.throwIfAborted()
         saveState(dir, lease)
+        if (fast && fast !== 1) schedule(name, fast, sandboxId)
         return ready(boxId, sandboxId)
       } catch (error) {
         if (!jobId)

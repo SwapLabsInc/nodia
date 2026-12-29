@@ -141,9 +141,34 @@ There is no automatic backup, migration or multi-device handoff.
 
 ## Faster launches for private repositories
 
-Run these from the Git root after setup with the managed hub. Set `NODIA` to
-the absolute path of your built or bundled `nodia.cjs`. Both features are
-optional and tied to the checkout path and origin.
+Clients can ask once during setup. Read `launch.acceleration` from
+`setup.status`. An absent field means unavailable. An `enabled` value of
+`null` means the user has not decided. Explain the proxy, private snapshot
+access and builder/storage charges below, then send `setup.acceleration`
+with the returned `revision` and an explicit boolean `acceptProxyAndCharges`.
+Refresh status after a stale revision. Decisions are local to this computer
+and the selected Luxor workspace. A new workspace requires a new decision.
+Choosing standard launches stops automatic cloning, cache use and renewals.
+Existing snapshots expire on their own or can be removed immediately.
+
+For clean, eligible projects with acceleration enabled, the first launch
+tries a cloud clone. After the second successful creation, Nodia can start
+a separate builder in the background. A local lock and attempt record
+prevent duplicate charges across checkouts of the same GitHub repository
+in this Luxor workspace. A failed or uncertain build blocks further
+automatic attempts. Check Luxor before explicitly preparing a replacement.
+The builder has a 45-minute provider limit. Each successful cache hit
+renews its expiry to seven days after use. A changed base or dependency
+inputs can trigger a replacement. Restores and resumes do not count.
+
+Only send `trustedRepository: true` with `workspace.create` when the user
+has granted repository-wide trust. Nodia only installs dependencies
+automatically for those projects with a supported lockfile. Other projects
+can still use a source-only cache.
+
+For manual controls run these from the Git root. Set `NODIA` to the absolute
+path of your built or bundled `nodia.cjs`. Disabling cloud clones for this
+checkout overrides workspace acceleration for Git credential injection.
 
 ```sh
 node "$NODIA" cache status

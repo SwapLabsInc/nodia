@@ -60,7 +60,13 @@ export function project(root: string) {
   const key = createHash('sha256')
     .update(JSON.stringify([path, origin]))
     .digest('hex')
-  return { path, github, key, file: join(seedRoot, key) }
+  return {
+    path,
+    github,
+    key,
+    file: join(seedRoot, key),
+    denyCloud: join(seedRoot, key + '.no-cloud')
+  }
 }
 
 export type Seed = {
@@ -129,12 +135,22 @@ export function trackedBranch(path: string, commit: string) {
   )
     return ref.slice('refs/remotes/origin/'.length)
 }
-export function planSeed(path: string, base: string) {
+export function planSeed(
+  path: string,
+  base: string,
+  automatic?: {
+    repo: ReturnType<typeof project>
+    workspace: string
+    trusted: boolean
+    commit: string
+  }
+) {
   if (!existsSync(seedRoot)) return
-  const repo = project(path)
-  if (!existsSync(repo.file) && !existsSync(repo.file + '.cloud')) return
+  const repo = automatic?.repo ?? project(path)
+  if (!automatic && !existsSync(repo.file) && !existsSync(repo.file + '.cloud')) return
   const commit = git(path, 'rev-parse', 'HEAD')
   if (
+    (automatic && automatic.commit !== commit) ||
     !/^[a-f0-9]{40}$/.test(commit) ||
     git(path, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none')
   )
@@ -145,6 +161,8 @@ export function planSeed(path: string, base: string) {
   if (existsSync(repo.file)) {
     const seed: Seed = JSON.parse(readFileSync(repo.file, 'utf8'))
     if (
+      (!automatic ||
+        (seed.workspace === automatic.workspace && (!seed.dependencies || automatic.trusted))) &&
       seed.base === base &&
       seed.expires > Date.now() + 120000 &&
       /^[a-f0-9]{40}$/.test(seed.commit) &&
@@ -158,8 +176,21 @@ export function planSeed(path: string, base: string) {
       }
     }
   }
-  if (repo.github && !repo.github.includes('..') && existsSync(repo.file + '.cloud')) {
-    const workspace = readFileSync(repo.file + '.cloud', 'utf8').trim()
-    if (workspace) return { kind: 'cloud' as const, github: repo.github, commit, branch, workspace }
+  if (
+    repo.github &&
+    !repo.github.includes('..') &&
+    !existsSync(repo.denyCloud) &&
+    (automatic || existsSync(repo.file + '.cloud'))
+  ) {
+    const workspace = automatic?.workspace ?? readFileSync(repo.file + '.cloud', 'utf8').trim()
+    if (workspace)
+      return {
+        kind: 'cloud' as const,
+        github: repo.github,
+        commit,
+        branch,
+        workspace,
+        denyCloud: repo.denyCloud
+      }
   }
 }

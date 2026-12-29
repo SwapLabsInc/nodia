@@ -1,17 +1,16 @@
 import { LuxorSandbox, SnapshotNotFoundError, type Session } from '@tenkicloud/sandbox'
-import { execFileSync } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import {
   createReadStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { recipe } from '../image-recipe.mjs'
@@ -19,8 +18,19 @@ import { credentials } from './auth'
 import { runGuest } from './guest'
 import { exclusive } from './policy'
 import { ensureRuntime, hubState, snapshotId } from './runtime'
-import { release, report } from './launch'
-import { git, gitEnv, plainRepo, project, seedRoot, trackedBranch, type Seed } from './seed-plan'
+import { capacity, release, report } from './launch'
+import { isNodiaName } from './hub'
+import { atomic, authorized, readChoice, repository, type Launch } from './acceleration'
+import {
+  depsChanged,
+  git,
+  gitEnv,
+  plainRepo,
+  project,
+  seedRoot,
+  trackedBranch,
+  type Seed
+} from './seed-plan'
 
 declare const NODIA_IMAGE_STEPS: { name: string; command: string }[]
 type Repo = ReturnType<typeof project>
@@ -121,7 +131,8 @@ async function build(
   deps: boolean,
   stage: string,
   signal: AbortSignal,
-  created: (id: string) => void
+  created: (id: string) => void,
+  job?: Automatic
 ) {
   const commit = git(repo.path, 'rev-parse', 'HEAD')
   const tracking = trackedBranch(repo.path, commit)
@@ -136,19 +147,32 @@ async function build(
   const name = 'nodia-seed-' + repo.key.slice(0, 16)
   report('Starting a temporary private repository builder')
   signal.throwIfAborted()
-  const s = await client.create({
-    name,
-    ...(image ? { image } : { fromBaseImage: 'v1' }),
-    cpuCores: 2,
-    memoryMb: 4096,
-    diskSizeGb: 20,
-    maxDurationMs: 2700000,
-    allowInbound: false,
-    allowOutbound: true,
-    disableTailnet: true,
-    disableStorageDefaults: true,
-    waitReady: false
-  })
+  if (job) {
+    validate(job, repo)
+    if (workspaceId !== job.launch.workspace || job.launch.commit !== commit)
+      throw new Error('Builder workspace changed')
+    // Creation is billable and has no idempotency key. A crash must not cause an automatic retry.
+    writeFileSync(repo.file + '.attempt', String(Date.now()), { flag: 'wx', mode: 0o600 })
+  }
+  const s = await client
+    .create({
+      workspaceId,
+      name,
+      ...(image ? { image } : { fromBaseImage: 'v1' }),
+      cpuCores: 2,
+      memoryMb: 4096,
+      diskSizeGb: 20,
+      maxDurationMs: 2700000,
+      allowInbound: false,
+      allowOutbound: true,
+      disableTailnet: true,
+      disableStorageDefaults: true,
+      waitReady: false
+    })
+    .catch(async (error) => {
+      if (error?.session) await error.session.close()
+      throw error
+    })
   let id: string
   const cancel = () => {
     void s.close().catch(() => {})
@@ -160,6 +184,7 @@ async function build(
     if (s.workspaceId !== workspaceId) throw new Error('Wrong builder workspace')
     await s.waitReady(240000, signal)
     if (!image) await installAgentBox(s)
+    if (job) validate(job, repo)
     await upload(s, file, '/tmp/nodia-seed.tar')
     await runGuest(
       s,
@@ -172,6 +197,7 @@ async function build(
       await runGuest(s, dependencies, [], 600000)
     }
     signal.throwIfAborted()
+    if (job) validate(job, repo)
     const snap = await client.createSnapshotAsync(s.id, { name, expiresAt: new Date(expires) })
     id = snap.id
     created(id)
@@ -188,14 +214,200 @@ async function build(
     verified.state !== 'READY' ||
     verified.hasRuntimeSecrets ||
     !verified.expiresAt ||
+    verified.expiresAt.getTime() <= Date.now() ||
     verified.expiresAt.getTime() > expires + 60000
   )
     throw new Error('Could not verify private snapshot or expiry. Check Luxor.')
-  return { id, workspace: workspaceId, builder: s.id, commit, base, dependencies: deps, expires }
+  return {
+    id,
+    workspace: workspaceId,
+    builder: s.id,
+    commit,
+    base,
+    dependencies: deps,
+    expires: verified.expiresAt.getTime()
+  }
 }
 
-export async function cache(args: string[]) {
-  const repo = project(process.cwd())
+type Automatic = {
+  launch: Launch
+  marker: string
+  sandboxId: string
+  currentAccount: () => boolean
+}
+function validate(job: Automatic, repo: Repo) {
+  const { launch, marker, sandboxId } = job
+  const state = JSON.parse(readFileSync(join(dirname(marker), 'state.json'), 'utf8'))
+  if (
+    !authorized(launch) ||
+    !job.currentAccount() ||
+    !repeatLaunch(launch, sandboxId) ||
+    state.sandboxId !== sandboxId ||
+    snapshotId() !== launch.base ||
+    repository(process.cwd(), launch.workspace).key !== repo.key ||
+    repo.key !== launch.key ||
+    git(repo.path, 'rev-parse', 'HEAD') !== launch.commit
+  )
+    throw new Error('Acceleration request changed')
+}
+
+function repeatLaunch(launch: Launch, sandboxId: string) {
+  const first = join(seedRoot, launch.key + '.first')
+  if (!existsSync(first)) return false
+  const prior = JSON.parse(readFileSync(first, 'utf8'))
+  return typeof prior === 'string' && prior.length > 0 && prior !== sandboxId
+}
+
+export function schedule(name: string, launch: Launch, sandboxId: string) {
+  try {
+    const first = join(seedRoot, launch.key + '.first')
+    if (!existsSync(first)) {
+      try {
+        writeFileSync(first, JSON.stringify(sandboxId), { flag: 'wx', mode: 0o600 })
+        return
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      }
+    }
+    if (!repeatLaunch(launch, sandboxId)) return
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) =>
+          !/^(ORCA_|GIT_|NODE_OPTIONS|NODE_PATH|LUXOR_SANDBOX_GATEWAY_URL|TENKI_SANDBOX_GATEWAY_URL)/.test(
+            key
+          )
+      )
+    )
+    const worker = spawn(process.execPath, [process.argv[1], 'maintain-cache', name, sandboxId], {
+      env,
+      stdio: 'ignore',
+      detached: true,
+      windowsHide: true
+    })
+    worker.on('error', () => {}).unref()
+  } catch {
+    /* Maintenance cannot roll back a successful launch. */
+  }
+}
+
+export async function maintain(name: string, expected: string) {
+  if (!isNodiaName(name)) throw new Error('Invalid workspace')
+  const dir = join(homedir(), '.nodia', name)
+  const marker = join(dir, 'seed-enabled')
+  const launch: Launch = JSON.parse(readFileSync(marker, 'utf8'))
+  const { sandboxId } = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+  if (
+    !sandboxId ||
+    sandboxId !== expected ||
+    !authorized(launch) ||
+    !repeatLaunch(launch, sandboxId)
+  )
+    return
+  const key = credentials()
+  await cache(['prepare', '--accept-charges'], {
+    launch,
+    marker,
+    sandboxId,
+    currentAccount: () => credentials() === key
+  })
+}
+
+async function remoteSeed(client: LuxorSandbox, repo: Repo, seed: Seed) {
+  try {
+    const snapshot = await client.getSnapshot(seed.id)
+    if (
+      snapshot.id !== seed.id ||
+      snapshot.workspaceId !== seed.workspace ||
+      snapshot.sessionId !== seed.builder ||
+      snapshot.name !== 'nodia-seed-' + repo.key.slice(0, 16)
+    )
+      throw new Error('Unexpected snapshot owner')
+    return snapshot
+  } catch (error) {
+    if (!(error instanceof SnapshotNotFoundError)) throw error
+  }
+}
+
+async function discard(client: LuxorSandbox, repo: Repo, seed: Seed) {
+  const snapshot = await remoteSeed(client, repo, seed)
+  if (snapshot && snapshot.state !== 'DELETED') await client.deleteSnapshot(seed.id)
+  rmSync(repo.file)
+}
+
+async function updateCache(
+  client: LuxorSandbox,
+  repo: Repo,
+  job: Automatic,
+  seed: Seed | undefined
+) {
+  validate(job, repo)
+  const { launch, marker } = job
+  const defaults = await client.getBaseImageDefaults()
+  if (defaults.workspaceId !== launch.workspace) return false
+  if (seed) {
+    if (seed.workspace !== launch.workspace) return false
+    if (existsSync(marker + '.used') && readFileSync(marker + '.used', 'utf8') === seed.id) {
+      const previous = await remoteSeed(client, repo, seed)
+      if (!previous || previous.state !== 'READY' || previous.hasRuntimeSecrets) return false
+      validate(job, repo)
+      const expires = Date.now() + ttl
+      const next = await client.updateSnapshot(seed.id, { expiresAt: new Date(expires) })
+      if (
+        next.id === seed.id &&
+        next.workspaceId === seed.workspace &&
+        next.sessionId === seed.builder &&
+        next.expiresAt &&
+        next.expiresAt.getTime() <= expires + 60000 &&
+        next.expiresAt.getTime() > Date.now()
+      ) {
+        validate(job, repo)
+        atomic(repo.file, { ...seed, expires: next.expiresAt.getTime() })
+      }
+      return false
+    }
+    // Missing a hit (e.g. transient lookup failure) is not authorization to replace a healthy cache.
+    if (
+      seed.base === launch.base &&
+      seed.expires > Date.now() + 120000 &&
+      (!seed.dependencies || !launch.trusted || !depsChanged(repo.path, seed.commit, launch.commit))
+    )
+      return false
+    validate(job, repo)
+    await discard(client, repo, seed)
+    if (seed.expires <= Date.now()) {
+      atomic(repo.file + '.first', job.sandboxId)
+      return false
+    }
+  }
+  if (existsSync(repo.file + '.attempt') || existsSync(project(repo.path).file)) return false
+  return capacity(await client.getUsage(), true).includes('small')
+}
+
+function dependencyLock(repo: Repo, commit: string) {
+  const files = git(
+    repo.path,
+    'ls-tree',
+    '--name-only',
+    commit,
+    '--',
+    'package.json',
+    'pnpm-lock.yaml',
+    'package-lock.json'
+  ).split('\n')
+  return (
+    files.includes('package.json') &&
+    (files.includes('pnpm-lock.yaml') || files.includes('package-lock.json'))
+  )
+}
+
+export async function cache(args: string[], job?: Automatic) {
+  const choice = readChoice()
+  const local = project(process.cwd())
+  const repo = job
+    ? repository(process.cwd(), job.launch.workspace)
+    : choice && local.github && !existsSync(local.file)
+      ? repository(process.cwd(), choice.workspace)
+      : local
   const action = args.join(' ')
   if (
     ![
@@ -212,27 +424,44 @@ export async function cache(args: string[]) {
     )
   mkdirSync(seedRoot, { recursive: true, mode: 0o700 })
   await exclusive(repo.file, async () => {
-    const cloud = repo.file + '.cloud'
+    const cloud = local.file + '.cloud'
     const seed: Seed | undefined = existsSync(repo.file)
       ? JSON.parse(readFileSync(repo.file, 'utf8'))
       : undefined
     if (action === 'status') {
-      console.log(JSON.stringify({ cloud: existsSync(cloud), cache: seed ?? null }))
+      console.log(
+        JSON.stringify({
+          cloud: !existsSync(local.denyCloud) && (choice?.enabled ?? existsSync(cloud)),
+          cache: seed ?? null,
+          attempted: existsSync(repo.file + '.attempt')
+        })
+      )
       return
     }
-    if (action === 'disable-cloud') return rmSync(cloud, { force: true })
-    if (action === 'remove' && !seed) return
+    if (action === 'disable-cloud') {
+      atomic(local.denyCloud, true)
+      return rmSync(cloud, { force: true })
+    }
+    if (action === 'remove') {
+      rmSync(repo.file + '.first', { force: true })
+      if (!seed) return
+    }
     if (action !== 'remove') {
       if ((await hubState()) !== 'managed') throw new Error('Start the managed Nodia hub first.')
-      ensureRuntime()
+      if (!job) ensureRuntime()
     }
     if (action.startsWith('enable-cloud')) {
+      if (choice && !choice.enabled)
+        throw new Error('Enable acceleration for the Luxor workspace first.')
       if (!repo.github || repo.github.includes('..')) throw new Error('Use a GitHub origin.')
       const c = new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
       try {
         const { workspaceId } = await c.getBaseImageDefaults()
         if (!workspaceId) throw new Error('Workspace unavailable')
+        if (choice && choice.workspace !== workspaceId)
+          throw new Error('Review the new Luxor workspace first.')
         writeFileSync(cloud, workspaceId, { mode: 0o600 })
+        rmSync(local.denyCloud, { force: true })
       } finally {
         c.close()
       }
@@ -242,27 +471,16 @@ export async function cache(args: string[]) {
     let pending: string | undefined
     const abort = new AbortController()
     const cancel = () => abort.abort()
+    const deadline = setTimeout(cancel, 45 * 60_000)
+    deadline.unref()
     process.once('SIGINT', cancel)
     process.once('SIGTERM', cancel)
     const stage = mkdtempSync(join(seedRoot, 'build-'))
     try {
-      if (action === 'remove' && seed) {
-        try {
-          const snapshot = await client.getSnapshot(seed.id)
-          if (
-            snapshot.workspaceId !== seed.workspace ||
-            snapshot.sessionId !== seed.builder ||
-            snapshot.name !== 'nodia-seed-' + repo.key.slice(0, 16)
-          )
-            throw new Error('Unexpected snapshot owner')
-          if (snapshot.state !== 'DELETED') await client.deleteSnapshot(seed.id)
-        } catch (error) {
-          if (!(error instanceof SnapshotNotFoundError)) throw error
-        }
-        rmSync(repo.file)
-        return
-      }
-      if (seed && seed.expires > Date.now())
+      if (action === 'remove' && seed) return await discard(client, repo, seed)
+      if (job) {
+        if (!(await updateCache(client, repo, job, seed))) return
+      } else if (seed && seed.expires > Date.now())
         throw new Error('Remove the current cache before building a replacement.')
       const base = snapshotId()
       if (!base) throw new Error('Prepare the workspace base first.')
@@ -270,20 +488,24 @@ export async function cache(args: string[]) {
         client,
         repo,
         base,
-        args.includes('--dependencies'),
+        job
+          ? job.launch.trusted && dependencyLock(repo, job.launch.commit)
+          : args.includes('--dependencies'),
         stage,
         abort.signal,
         (id) => {
           pending = id
-        }
+        },
+        job
       )
       abort.signal.throwIfAborted()
-      const tmp = join(stage, 'record')
-      writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 })
-      renameSync(tmp, repo.file)
+      if (job) validate(job, repo)
+      atomic(repo.file, value)
       pending = undefined
-      console.log(JSON.stringify(value))
+      rmSync(repo.file + '.attempt', { force: true })
+      if (!job) console.log(JSON.stringify(value))
     } finally {
+      clearTimeout(deadline)
       process.off('SIGINT', cancel)
       process.off('SIGTERM', cancel)
       if (pending)

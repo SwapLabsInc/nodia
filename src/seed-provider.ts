@@ -9,12 +9,13 @@ import {
 } from '@tenkicloud/sandbox'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
-import { existsSync } from 'node:fs'
+import { authorized, repository, type Launch } from './acceleration'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gitEnv, planSeed } from './seed-plan'
 
 type Plan = NonNullable<ReturnType<typeof planSeed>>
-const chosen = new WeakMap<Session, Plan>()
+const chosen = new WeakMap<Session, Plan & { automatic?: Launch; marker?: string }>()
 
 // Loaded only in the private AgentBox worker. Never serialize the credential into a job.
 function githubCredential(repo: string) {
@@ -62,14 +63,25 @@ export async function createSeeded(
   options: CreateOptions
 ) {
   let plan
+  let automatic: Launch | undefined
+  const marker = join(homedir(), '.nodia', req.name, 'seed-enabled')
   if (
     !req.snapshot &&
     req.nodiaRepo &&
     /^nodia-[0-9a-f]{24}$/.test(req.name) &&
-    existsSync(join(homedir(), '.nodia', req.name, 'seed-enabled'))
+    existsSync(marker)
   ) {
     try {
-      plan = planSeed(req.nodiaRepo, base)
+      const data = readFileSync(marker, 'utf8')
+      if (data === '1') plan = planSeed(req.nodiaRepo, base)
+      else {
+        const launch: Launch = JSON.parse(data)
+        const repo = repository(req.nodiaRepo, launch.workspace)
+        if (launch.base === base && launch.key === repo.key && authorized(launch)) {
+          automatic = launch
+          plan = planSeed(req.nodiaRepo, base, { repo, ...launch })
+        }
+      }
     } catch {
       /* No eligible checkout. */
     }
@@ -88,15 +100,21 @@ export async function createSeeded(
       snapshot.expiresAt.getTime() > Date.now() + 120000 &&
       snapshot.workspaceId === seed.workspace &&
       snapshot.sessionId === seed.builder &&
-      !snapshot.hasRuntimeSecrets
+      !snapshot.hasRuntimeSecrets &&
+      (!automatic || authorized(automatic))
     ) {
       try {
-        const session = await client.create({ ...options, image: undefined, snapshotId: seed.id })
+        const session = await client.create({
+          ...options,
+          workspaceId: seed.workspace,
+          image: undefined,
+          snapshotId: seed.id
+        })
         if (session.workspaceId !== seed.workspace) {
           await session.close()
           throw new Error('Unexpected snapshot workspace')
         }
-        chosen.set(session, plan)
+        chosen.set(session, { ...plan, automatic, marker })
         return session
       } catch (error) {
         if (!(error instanceof SnapshotNotFoundError)) throw error
@@ -111,7 +129,7 @@ export async function createSeeded(
   ) {
     try {
       const { session } = await client.createWithInjectionCredentials([], options)
-      chosen.set(session, plan)
+      chosen.set(session, { ...plan, automatic })
       return session
     } catch (error) {
       // Never retry an ambiguous create. These are explicit rejections before admission.
@@ -163,8 +181,14 @@ export async function finishSeed(session: Session) {
   if (!plan) return
   if (plan.kind === 'cloud') {
     if (session.workspaceId !== plan.workspace || session.networkMode === 'RESTRICTED') return
+    if (existsSync(plan.denyCloud) || (plan.automatic && !authorized(plan.automatic))) return
     const credential = githubCredential(plan.github)
-    if (!credential) return
+    if (
+      !credential ||
+      existsSync(plan.denyCloud) ||
+      (plan.automatic && !authorized(plan.automatic))
+    )
+      return
     let revision: number | undefined
     try {
       const grant = await session.setInjectionCredential(credential, 0)
@@ -178,6 +202,13 @@ export async function finishSeed(session: Session) {
       if (revision === undefined) throw new Error('Could not confirm Git credential installation')
       const removed = await session.revokeInjectionCredential('NODIA_GIT', revision)
       if (!removed.revoked) throw new Error('Could not confirm Git credential removal')
+    }
+  }
+  if (plan.kind === 'cache' && plan.automatic && plan.marker) {
+    try {
+      writeFileSync(plan.marker + '.used', plan.seed.id, { mode: 0o600, flag: 'wx' })
+    } catch {
+      /* Keep the original expiry. */
     }
   }
   return { commit: plan.commit, branch: plan.branch }
