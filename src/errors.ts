@@ -17,6 +17,8 @@ const remedies = {
   provider: 'Check AgentBox for a conflicting Luxor or Tenki plugin.',
   install: 'Check npm access and the provider installation.',
   image: 'Check the provider for an existing build before retrying.',
+  login_unverified:
+    'Could not verify the selected login. Sign in on the host and reconnect the account.',
   login: 'Sign in inside the VM or renew a login previously shared with this VM.',
   unsaved_work:
     'Uncommitted changes, stashes or unpushed commits detected. Save and push your work or take a checkpoint before discarding it.',

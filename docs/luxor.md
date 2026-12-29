@@ -265,6 +265,44 @@ login after host sign-in, use `credentials.renew` with `target`, `expected`,
 `agent` and `acceptCredentialAccess: true`. The request targets one running box
 on the pinned hub version. Guest sign-in remains available if seeding fails.
 
+**Selected accounts.** An IDE can install its selected Claude Code or Codex
+subscription after creation and reconnect the same running VM later. Ask for
+explicit approval per agent. For remembered choices, bind the project, its
+origin, and the selected identities to the provider workspace. Compare
+`setup.status.launch.accessScope` with the `workspace.create` result before
+sharing. This value identifies the Luxor workspace without exposing its ID.
+
+Send `credentials.install` using the SDK or RPC stdin with `target`, the exact
+`expected` instance ID, `acceptCredentialAccess: true` and one `login` object.
+
+- Claude requires `agent: 'claude'`, `email`, `accessToken` and `expiresAt` in
+  milliseconds. Include `scopes`, `accountUuid`, `organizationUuid` and `subscriptionType`
+  when available.
+- Codex requires `agent: 'codex'`, `email`, `accountId`, `idToken` and
+  `accessToken`.
+
+The request does not accept refresh tokens, API keys or whole credential files.
+The guest writes private login files in the VM user's home and checks local CLI
+status before returning `{ verified: true }`. This does not prove that a
+provider will accept an inference request. Code in the VM can use the shared
+account until expiry. Private checkpoints can retain it. Images and repository
+cache builders never receive these requests. Reconnect after expiry and reopen
+any sessions still using an earlier login.
+
+**Git relay.** Nodia installs its Git wrapper on creation, resume and fleet
+reconnect. The managed AgentBox hub resolves the registered origin on the
+host, including branch queries and same-name pushes from linked worktrees.
+Other destinations and unsupported push options are rejected. A workspace
+check runs `nodia-git-check` inside the checkout. It probes fetch and, when
+available, GitHub repository write permission without publishing a branch.
+Branch protection and hub approvals still apply.
+
+When `setup.status.launch.relayUpdate` is true, ask before disconnecting hub
+users. Send `setup.updateRelay` with the current launch `approval` and
+`acceptDisconnect: true`. Resume or reconnect existing VMs to update their
+guest wrapper. Nodia only restarts its own managed hub. External AgentBox
+installations lack the managed worktree and reference extensions.
+
 **Paid recovery.** A checkpoint can contain credentials, ignored files,
 agent history and SSH keys. Keep it private. Allow space for a second checkout.
 After approval, create a checkpoint on a running VM and inspect

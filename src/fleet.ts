@@ -12,6 +12,7 @@ import { credentials } from './auth'
 import { id, localHub } from './hub'
 import { arm, exclusive, hourly, readLease, saveState, policy } from './policy'
 import { reconcile, localRecords, type Candidate } from './recovery'
+import { ensureGitRelay } from './git-relay'
 import { prepare } from './ssh'
 
 const root = join(homedir(), '.nodia')
@@ -112,6 +113,8 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
         const host =
           'nodia-' + createHash('sha256').update(sandbox).digest('hex').slice(0, 24) + '.invalid'
         await prepare(session, identity, host, AbortSignal.timeout(45000))
+      } else {
+        await ensureGitRelay(session)
       }
       const old = vm.kind === 'managed' && !paused ? readLease(dir, box, sandbox) : undefined
       saveState(dir, await arm(session, box, old))

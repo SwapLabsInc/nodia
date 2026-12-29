@@ -1,3 +1,4 @@
+import { cloudGitModule, cloudModule, launcherCode } from './git-hub'
 import { Fault } from './errors'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -28,6 +29,7 @@ const cloud = {
   AGENTBOX_HUB_BIN: launcher
 }
 const marker = join(root, 'hub.pid')
+const relayMarker = join(root, 'git-relay.pid')
 
 export function snapshotId(): string | undefined {
   const path = join(agentHome, 'tenki-prepared.json')
@@ -55,6 +57,13 @@ function livePid() {
       return
     }
   }
+}
+
+export function needsRelayUpdate() {
+  const pid = livePid()
+  return Boolean(
+    pid && (!existsSync(relayMarker) || readFileSync(relayMarker, 'utf8') !== String(pid))
+  )
 }
 
 export async function hubState() {
@@ -246,11 +255,9 @@ function install(node: string) {
     )
   }
   pinBuilderBase()
-  writeFileSync(
-    launcher,
-    "process.env.AGENTBOX_HUB_HOST = '127.0.0.1'\nawait import('./node_modules/@madarco/agentbox/runtime/hub/apps/hub/server.js')\n",
-    { mode: 0o600 }
-  )
+  const upstream = join(modules, '@madarco/agentbox/runtime/hub/apps/hub', cloudModule)
+  privateFile(join(runtime, 'nodia-cloud.js'), cloudGitModule(readFileSync(upstream, 'utf8')))
+  privateFile(launcher, launcherCode)
 }
 
 export function ensureRuntime() {
@@ -281,6 +288,7 @@ export function startHub(key: string) {
   const pid = livePid()
   if (!pid) throw new Fault('hub', 'AgentBox did not publish a running hub.')
   writeFileSync(marker, String(pid), { mode: 0o600 })
+  privateFile(relayMarker, String(pid))
 }
 
 export async function stopManagedHub() {
@@ -295,4 +303,5 @@ export async function stopManagedHub() {
   )
   if (livePid()) throw new Fault('hub', 'Wait for AgentBox to stop and retry.')
   rmSync(marker, { force: true })
+  rmSync(relayMarker, { force: true })
 }
