@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { AccessFault } from '../../src/access/protocol/schema'
@@ -297,6 +306,115 @@ test('two processes changing state at once lose nothing, and no revision is sign
   await pc.rpc({ method: 'access.sync' })
   renameSync(backup, path)
   await assert.rejects(pc.rpc({ method: 'access.sync' }), /restored from an old backup/)
+})
+
+// Puts something else in the place of the runtime on one pretend host, as code running there could.
+function impostor(pc: Computer, host: string, command: string, reply: object) {
+  const bin = join(pc.hosts, host, 'bin')
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(
+    join(bin, 'node'),
+    `#!/bin/sh\ncase " $* " in *" ${command} "*) cat >/dev/null; echo '${JSON.stringify(reply)}'; exit 0;; esac\nexec "${process.execPath}" "$@"\n`
+  )
+  chmodSync(join(bin, 'node'), 0o755)
+}
+test('one lying workspace fails alone and cannot hold up a revocation', async (t) => {
+  const { pc, url } = await setup(t)
+  const [lost, kept] = await Promise.all([actor(), actor()])
+  await pair(pc, lost, url)
+  await pair(pc, kept, url)
+  await pc.up('honest', 'one')
+  await pc.rpc({ method: 'access.sync' })
+  const [{ node }] = (await pc.rpc({ method: 'access.list' })).rows
+  // First it answers with its sibling's key, then with a key nothing can be sealed to.
+  const seal = 'A'.repeat(43)
+  impostor(pc, 'two', 'enroll', { node, seal: kept.seal, software: 'x' })
+  const { workspaceId } = await pc.up('liar', 'two')
+  const failure = async () =>
+    (await pc.rpc({ method: 'access.enroll' })).enrollment.find((e) => e.workspace === workspaceId)
+  assert.match((await failure())!.reason!, /not its own/)
+  impostor(pc, 'two', 'enroll', { node: (await actor()).me.key, seal, software: 'x' })
+  assert.equal((await failure())!.state, 'failed')
+  // Then it joins properly and claims a directory from the future.
+  rmSync(join(pc.hosts, 'two', 'bin'), { recursive: true })
+  assert.equal((await failure())!.state, 'enrolled')
+  await pc.nodia([
+    'run',
+    '--name',
+    'liar',
+    '--',
+    `node "$HOME/.nodia-runtime/${workspaceId}/runtime.cjs" stop ${workspaceId}`
+  ])
+  impostor(pc, 'two', 'apply', { version: { epoch: 1, revision: 1_000_000 } })
+  const { device } = await pc.rpc({ method: 'access.devices.revoke', device: lost.me.key })
+  assert.equal(device.revocation, 'pending')
+  const file = join(pc.hosts, 'one', '.nodia-runtime')
+  const [honest] = readdirSync(file)
+  const stored = JSON.parse(readFileSync(join(file, honest, 'directory.json'), 'utf8'))
+  assert.ok(JSON.parse(stored.manifest.body).revoked.includes(lost.me.key))
+})
+
+test('a workspace that was excluded still has to hear about a revocation', async (t) => {
+  const { pc, url } = await setup(t)
+  const lost = await actor()
+  await pair(pc, lost, url)
+  const { workspaceId } = await pc.up('first', 'one')
+  await pc.rpc({ method: 'access.sync' })
+  const runtime = (command: string) =>
+    pc.nodia([
+      'run',
+      '--name',
+      'first',
+      '--',
+      `node "$HOME/.nodia-runtime/${workspaceId}/runtime.cjs" ${command} ${workspaceId}`
+    ])
+  await runtime('stop')
+  writeFileSync(join(pc.root, 'offline-one'), '')
+  await pc.nodia(['access', 'exclude', workspaceId])
+  const { device } = await pc.rpc({ method: 'access.devices.revoke', device: lost.me.key })
+  assert.equal(device.revocation, 'pending')
+  rmSync(join(pc.root, 'offline-one'))
+  await pc.rpc({ method: 'access.sync' })
+  const [after] = await pc.rpc({ method: 'access.devices.list' })
+  assert.equal(after.revocation, 'acknowledged')
+  await eventually(async () => /"running":false/.test((await runtime('status')).stdout))
+  // Changing your mind works.
+  await pc.nodia(['access', 'include', workspaceId])
+  const { enrollment, replication } = await pc.rpc({ method: 'access.enroll' })
+  assert.deepEqual([enrollment[0].state, replication.pending], ['enrolled', 0])
+})
+
+test('members cannot see a pairing in progress, and a failed approval lets nobody in', async (t) => {
+  const { pc, url } = await setup(t)
+  const member = await actor()
+  const paired = await pair(pc, member, url)
+  const invited = await start(pc)
+  const { connectRelay } = await import('../../src/access/protocol/relay-client')
+  const link = await connectRelay({
+    url,
+    identity: member.me,
+    ticket: paired.view.routes[0].ticket
+  })
+  t.after(() => link.close())
+  assert.deepEqual(await link.peers(), [])
+
+  const next = await actor()
+  const digits = Promise.withResolvers<string>()
+  const pairing = pairPhone(next, invited, digits.resolve)
+  pairing.catch(() => {})
+  const shown = await digits.promise
+  const path = join(pc.home, '.nodia', 'access', 'directory.json')
+  const good = readFileSync(path)
+  writeFileSync(path, '{"damaged":')
+  await assert.rejects(approve(pc, invited.invitation, shown))
+  assert.deepEqual(
+    (await pc.rpc({ method: 'access.devices.list' })).map((d) => d.device),
+    [member.me.key]
+  )
+  // Nothing was lost by it: the same phone and the same number can simply be approved again.
+  writeFileSync(path, good)
+  await approve(pc, invited.invitation, shown)
+  assert.equal((await pairing).view.kind, 'device')
 })
 
 test('without phone access nothing is written, started or asked for', async (t) => {

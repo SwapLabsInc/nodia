@@ -89,7 +89,12 @@ export async function runDaemon(workspace: string, program: string) {
   }
 
   function changed() {
-    if (replica.retired) return ending.resolve(exits.retired)
+    if (replica.retired) {
+      for (const session of [...sessions]) session.recheck()
+      // Whoever brought this news still has to hear that it was stored.
+      setTimeout(() => replica.retired && ending.resolve(exits.retired), 1000)
+      return
+    }
     for (const session of [...sessions]) {
       session.recheck()
       session.channel?.emit({ event: 'directory.version', version: replica.version })
@@ -191,17 +196,21 @@ export async function runDaemon(workspace: string, program: string) {
   chmodSync('control.sock', 0o600)
 
   if (saved.direct) {
-    const { listen, origins } = saved.direct
+    const { listen, origins, url } = saved.direct
     direct = await startRelay({
       ...listen,
       origins: origins.map((o) => new URL(o).origin),
+      // Its public address, and the loopback one that this runtime itself uses.
+      names: [new URL(url).host, `127.0.0.1:${listen.port}`],
       only: {
         host: replica.me.key,
         route: () => replica.mine?.routes[0] && routeOf(replica.mine.routes[0])
       }
     })
   }
-  if (replica.retired && replica.current) ending.resolve(exits.retired)
+  // It may have been started to be given a directory that includes it again.
+  if (replica.retired && replica.current)
+    setTimeout(() => replica.retired && ending.resolve(exits.retired), 30_000)
   else dial()
   const timers = [
     setInterval(

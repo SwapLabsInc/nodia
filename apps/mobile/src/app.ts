@@ -217,6 +217,16 @@ async function typing(note?: string) {
     code.focus()
   })
 }
+function asked(invitation: Invitation, already: boolean) {
+  message(
+    already ? 'Connect to another computer?' : 'Connect this phone?',
+    already
+      ? 'This phone is already connected. Going on replaces that connection. Only do this if you just started pairing on your own computer.'
+      : 'Only go on if you just started pairing on your own computer.',
+    button('Connect', () => void pairing({ invitation }), 'primary'),
+    button('Not now', () => location.reload(), 'quiet')
+  )
+}
 const phoneName = () => {
   const named = labelSchema.safeParse(platform() === 'Browser' ? 'Web browser' : `My ${platform()}`)
   return named.success ? named.data : 'Phone'
@@ -959,7 +969,8 @@ export async function start(invited: Invitation | AccessFault | undefined) {
   addEventListener('online', returning)
   addEventListener('pageshow', (event) => event.persisted && returning())
   if (invited instanceof AccessFault) return welcome(invited.message)
-  if (invited) return pairing({ invitation: invited })
+  // Opening a link is not a decision. Somebody else may have sent it.
+  if (invited) return asked(invited, known !== undefined)
   if (!known || !stored) return welcome()
   try {
     enter(known, await openDirectory(stored.value, known.owner, device, stored.checkedAt))

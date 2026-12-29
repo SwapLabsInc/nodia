@@ -92,7 +92,7 @@ createServer({ key: readFileSync('/relay/key.pem'), cert: readFileSync('/relay/c
       image,
       'sh',
       '-c',
-      'node /relay/front.cjs & exec node /relay/relay.cjs --origin https://app.example'
+      'node /relay/front.cjs & exec node /relay/relay.cjs --url https://$(hostname -i):8443/ --origin https://app.example'
     )
     undo.push(() => spawnSync(engine![0], [...engine!.slice(1), 'rm', '-f', relay]))
     const url = `https://${docker('inspect', relay, '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')}:8443/`

@@ -123,6 +123,13 @@ async function secure(pipe: Pipe, me: Identity, outbound: boolean, expected?: st
 }
 
 type Json = { [key: string]: unknown }
+// Valid JSON is not enough. `null` from a peer must end its channel, not this process.
+function object(body: Uint8Array): Json {
+  const value: unknown = JSON.parse(text(body))
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    throw new AccessFault('invalid')
+  return value as Json
+}
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; method: string }
 export type Handlers<S extends Surface> = {
   [M in Method<S>]?: (params: Params<S, M>) => Reply<S, M> | Promise<Reply<S, M>>
@@ -256,7 +263,7 @@ export class Channel<S extends Surface = Surface> {
     if (!this.welcome) {
       if (kind !== 0) throw new AccessFault('invalid')
       this.greeted = true
-      return this.greeting.resolve(JSON.parse(text(body)))
+      return this.greeting.resolve(object(body))
     }
     if (kind === 1) {
       if (this.accepted || body.length < 12) throw new AccessFault('invalid')
@@ -264,9 +271,10 @@ export class Channel<S extends Surface = Surface> {
       return this.ondata?.(view.getUint32(0), view.getFloat64(4), body.slice(12) as Bytes)
     }
     if (kind !== 0) throw new AccessFault('invalid')
-    const value = JSON.parse(text(body)) as Json
+    const value = object(body)
     // Requests travel one way only. The side that opened the channel never serves any.
-    if (this.accepted) return void this.serve(this.accepted, value)
+    if (this.accepted)
+      return void this.serve(this.accepted, value).catch(() => this.close('protocol'))
     if ('event' in value) {
       const event = events.safeParse(value)
       return event.success ? this.onevent?.(event.data) : undefined

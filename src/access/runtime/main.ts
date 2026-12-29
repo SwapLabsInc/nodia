@@ -14,11 +14,11 @@ const [mode, argument, ...rest] = process.argv.slice(2)
 const workspace = () => target.shape.workspace.parse(argument)
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms))
 
-async function ask(message: object, id = workspace()) {
+async function ask(message: object, id = workspace(), timeoutMs = 20_000) {
   process.chdir(directory(id))
   const peer = await dial('control.sock')
   try {
-    const reply = await peer.ask<Record<string, unknown>>({ ...message }, 20_000)
+    const reply = await peer.ask<Record<string, unknown>>({ ...message }, timeoutMs)
     if (reply.error) throw new AccessFault('unavailable', String(reply.reason))
     delete reply.re
     return reply
@@ -49,8 +49,9 @@ async function start() {
       stdio: 'ignore'
     }).unref()
   }
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const status = await ask({ do: 'status' }).catch(() => undefined)
+  const until = Date.now() + 15_000
+  while (Date.now() < until) {
+    const status = await ask({ do: 'status' }, workspace(), 3000).catch(() => undefined)
     if (status) return status
     await pause(100)
   }

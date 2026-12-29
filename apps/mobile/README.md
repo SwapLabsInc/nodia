@@ -17,7 +17,8 @@ pnpm build                       # writes dist/mobile
    It is only a default for typed codes. A scanned code names its own relay.
 3. Send the headers in `_headers`. Cloudflare Pages and Netlify read that file themselves. The policy is
    also in the page, except for `frame-ancestors`, which only works as a header.
-4. Start the relay with this exact origin: `node dist/nodia-relay.cjs --origin https://nodia.example.com`.
+4. Start the relay with this exact origin: `node dist/nodia-relay.cjs
+   --url https://relay.example.com/ --origin https://nodia.example.com`.
 
 `connect-src` allows any `https:` and `wss:` address because each owner picks a relay. If you host the app
 for one relay, replace both with its origin. xterm writes one `<style>` element, so inline style elements

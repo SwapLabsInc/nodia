@@ -27,8 +27,9 @@ recorded sessions depend on it staying secret. Its wire format names Orca roles,
 2,450 lines with it. libp2p's binding also needs only a signature from the identity key, which lets a
 browser use a non-exportable WebCrypto key.
 
-The opener pins the key it expects. Its first message, `hello`, names the network, surface, audience
-and target. The responder checks all four against its own state before it answers `welcome`. Requests
+The opener pins the key it expects. Its first message, `hello`, names the surface and the audience, and
+the network and target where the opener knows them: always the target when it opens a workspace, never
+when it only compares directories. The responder checks whatever is named before it answers `welcome`. Requests
 travel one way, from the opener. The responder checks the caller's permission again on every request.
 Methods, callers, parameters and results are the tables in `schema.ts`. There is no generic exec, file,
 proxy or RPC method.
@@ -63,16 +64,18 @@ always needs the authority to verify current membership at that moment.
 
 Revocation removes the device, lists its key as revoked, and gives hosts a signed denial list for the
 relay. A runtime ends live access on receipt. Until every runtime has acknowledged the revision, the
-owner shows the revocation as pending. A sleeping runtime learns of it from the first peer it reaches
-after waking, and the window above bounds the rest.
+owner shows the revocation as pending. That includes a workspace you excluded and that has not heard so
+yet. A sleeping runtime learns of it from the owner or a sibling after waking, usually at once and within
+about 20 minutes, and the window above bounds the rest. A machine that a restore replaced is no longer
+counted. Destroy it once you do not need it.
 
 ## Relay
 
 `nodia-relay` forwards ciphertext between peers of one route. It has no storage and no accounts.
 
 - A **route** is the hash of a routing key that only the owner holds. A **ticket** signed by that key
-  names one peer, one role and an expiry. The peer proves it holds the matching key against a nonce that
-  names this relay.
+  names one peer, one role and an expiry. The peer signs a nonce from the relay together with the address it
+  dialled. The relay knows its own addresses (`--url`) and refuses a proof made for any other.
 - Hosts register by connecting. A device asks for live hosts, then opens a circuit to one of them. After
   a restart the relay knows nothing until hosts reconnect, which they do with full jitter.
 - Transport is WSS on `/v1/connect`. Where upgrades fail, the same frames go through ordered POSTs and a
@@ -88,7 +91,7 @@ anything. Replicas see device and node keys, scopes and how many there are.
 ## Pairing
 
 1. `nodia pair` starts a local broker that outlives the command and exits when the invitation ends. It
-   registers a random mailbox with the relay.
+   registers a mailbox with the relay on a route of its own, which no phone or workspace can see.
 2. The QR code links to the app with the invitation in the URL fragment: relay, mailbox, owner key and a
    one-time secret. The app scrubs the fragment immediately. The typed code derives the mailbox alone, so
    that path relies on the comparison in step 4.

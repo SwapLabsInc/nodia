@@ -150,6 +150,8 @@ async function world(t: TestContext, options: { websocket?: boolean; hosts?: str
       expiresAt: Date.now() + 60_000
     }
     await page.goto(invitationLink(site.origin, invitation))
+    // Opening a link only asks. Nothing has been sent to anybody yet.
+    await page.getByRole('button', { name: 'Connect' }).click()
     await page.waitForFunction(() =>
       /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
     )
@@ -348,6 +350,21 @@ test(
         )
     )
     await first.page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+    // A stranger's invitation for this same app, opened by mistake, changes nothing by itself.
+    const stranger = await actor()
+    await first.page.goto(
+      invitationLink(w.site.origin, {
+        v: 1,
+        relay: w.url,
+        mailbox: await mailboxForSecret(secret),
+        owner: stranger.me.key,
+        secret,
+        expiresAt: Date.now() + 60_000
+      })
+    )
+    await first.page.reload()
+    await first.page.goto(w.site.origin)
+    await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
     await first.context.close()
 
     // No network at all: the app itself and the dated list still open.

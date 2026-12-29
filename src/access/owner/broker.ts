@@ -19,7 +19,7 @@ import { Fault } from '../../errors'
 import { durable } from '../local/files'
 import { dial, LocalPeer } from '../local/peer'
 import { accept } from '../protocol/channel'
-import { generateKeys, identity } from '../protocol/keys'
+import { generateKeys, identity, routeId } from '../protocol/keys'
 import { limits } from '../protocol/limits'
 import {
   commitmentTo,
@@ -38,10 +38,10 @@ import {
   type Snapshot
 } from '../protocol/schema'
 import { sign } from '../protocol/signed'
-import { forReader } from '../protocol/snapshot'
+import { checkSealKey, forReader } from '../protocol/snapshot'
 import { accessResults, type AccessResult } from '../contract'
-import { discover, type Found } from './inventory'
-import { publish, reconcile, replication, windowMs } from './publish'
+import { discover } from './inventory'
+import { isTaken, publish, reconcile, replication, windowMs } from './publish'
 import { scheduleSync } from './schedule'
 import { change, newToken, ownerKeys, read, root } from './state'
 
@@ -75,12 +75,14 @@ type Candidate = {
 export async function runBroker() {
   const input = parameters.parse(JSON.parse(await readAll(process.stdin)))
   const ending = Promise.withResolvers<void>()
-  const { owner, routing } = await ownerKeys()
+  const { owner } = await ownerKeys()
   let state: Status['state'] = 'waiting'
   let reason: string | undefined
   let attempts = 0
   let candidate: Candidate | undefined
   let winner: { key: string; seal: string; snapshot: Snapshot } | undefined
+  // The phone being let in right now. It may come back before that has finished.
+  let entering: { key: string; seal: string; done: Promise<Snapshot> } | undefined
   const links: RelayLink[] = []
 
   const status = (): Status => ({
@@ -118,7 +120,8 @@ export async function runBroker() {
         callers: () => ['candidate'],
         handlers: {
           'pair.begin': async ({ commitment, seal, label, platform, secret }) => {
-            const known = winner?.key === remote && winner.seal === seal
+            const known = [winner, entering].some((w) => w?.key === remote && w.seal === seal)
+            await checkSealKey(seal)
             if (!known && ended()) throw new AccessFault('unavailable', 'This invitation has ended')
             if (!known && state !== 'waiting' && candidate?.key !== remote)
               throw new AccessFault('conflict', 'This invitation is already being used')
@@ -142,7 +145,9 @@ export async function runBroker() {
             // The reply to the approved phone got lost. The same keys may ask for it again.
             if (winner?.key === remote && winner.seal === seal)
               return { owner: owner.key, snapshot: winner.snapshot }
-            if ((state !== 'waiting' && candidate?.key !== remote) || winner)
+            if (entering?.key === remote && entering.seal === seal)
+              return { owner: owner.key, snapshot: await entering.done }
+            if ((state !== 'waiting' && candidate?.key !== remote) || winner || entering)
               throw new AccessFault('conflict', 'This invitation is already being used')
             const digits = await verificationDigits({
               owner: owner.key,
@@ -172,42 +177,53 @@ export async function runBroker() {
     if (verification !== chosen.digits) throw new Fault('verification')
     // From here on no other phone can take the place of the one whose number was confirmed.
     state = 'approving' as Status['state']
-    const now = Date.now()
     const device = chosen.key
-    const current = await change((s) => {
-      if (s.revoked.some((r) => r.key === device)) throw new Fault('invitation')
-      s.enabled = true
-      if (input.include === 'all') s.include = 'all'
-      s.selected = [...new Set([...s.selected, ...input.selected])]
-      s.relay = input.relay
-      s.devices = [
-        ...s.devices.filter((d) => d.key !== device),
-        {
-          key: device,
-          seal: chosen.seal,
-          label: chosen.label,
-          platform: chosen.platform,
-          scopes,
-          pairedAt: now,
-          until: now + windowMs,
-          coldToken: newToken()
-        }
-      ]
-      return structuredClone(s)
-    })
-    // The phone should see what already exists right away. Setting it up follows in the background.
-    const none = { candidates: [], excluded: [], partial: true }
-    const slow = new Promise<Found>((resolve) => setTimeout(resolve, 4000, none))
-    const found = await Promise.race([discover(current).catch(() => none), slow])
-    await change((s) => reconcile(s, found))
-    const snapshot = await publish(true)
-    if (!snapshot) throw new Fault('access')
-    winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }
+    entering = { key: device, seal: chosen.seal, done: chosen.approved.promise }
+    try {
+      const now = Date.now()
+      const current = await change((s) => {
+        if (
+          isTaken({ ...s, devices: s.devices.filter((d) => d.key !== device) }, device, owner.key)
+        )
+          throw new Fault('invitation')
+        s.enabled = true
+        if (input.include === 'all') s.include = 'all'
+        s.selected = [...new Set([...s.selected, ...input.selected])]
+        s.relay = input.relay
+        s.devices = [
+          ...s.devices.filter((d) => d.key !== device),
+          {
+            key: device,
+            seal: chosen.seal,
+            label: chosen.label,
+            platform: chosen.platform,
+            scopes,
+            pairedAt: now,
+            until: now + windowMs,
+            coldToken: newToken()
+          }
+        ]
+        return structuredClone(s)
+      })
+      // The phone should see what already exists right away. Setting it up follows in the background.
+      const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4000))
+      const found = await Promise.race([discover(current).catch(() => undefined), slow])
+      // Nothing found in time is not the same as nothing there.
+      if (found) await change((s) => reconcile(s, found))
+      const snapshot = await publish(true)
+      if (!snapshot) throw new Fault('access')
+      winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }
+    } catch (error) {
+      // Half let in would be the worst outcome: a member that nobody believes exists.
+      entering = undefined
+      await change((s) => void (s.devices = s.devices.filter((d) => d.key !== device)))
+      throw error
+    }
     chosen.approved.resolve(winner.snapshot)
     candidate = undefined
     end('paired')
     scheduleSync()
-    return { device, replication: replication({ ...current, ...read() }) }
+    return { device, replication: replication(read()) }
   }
 
   mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -222,7 +238,9 @@ export async function runBroker() {
     ] as const) {
       // Two mailboxes need two registrations. Neither uses the owner's own key at the relay.
       const me = await identity((await generateKeys(false)).sign)
-      const [{ me: signer, route }] = routing
+      // Nor the network's own route, whose members could list this and open it without an invitation.
+      const signer = await identity((await generateKeys(false)).sign)
+      const route = await routeId(signer.key)
       const ticket = await sign(
         'route-ticket',
         {

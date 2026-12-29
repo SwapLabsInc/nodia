@@ -16,7 +16,7 @@ import {
   type Row,
   type Snapshot
 } from '../protocol/schema'
-import { createSnapshot, forReader } from '../protocol/snapshot'
+import { checkSealKey, createSnapshot, forReader, verifySnapshot } from '../protocol/snapshot'
 import type { AccessResult } from '../contract'
 import { changeDelegations, delegations } from '../fence'
 import { refreshLocal, wantedDelegations } from './authority'
@@ -46,12 +46,13 @@ const included = (state: State, workspace: string) =>
   (state.include === 'all' || state.selected.includes(workspace))
 const nodeFor = (state: State, row: { workspace: string; incarnation: string }) =>
   state.nodes.find((n) => n.workspace === row.workspace && n.incarnation === row.incarnation)
+// Runtimes the directory names. `state.nodes` also holds those that were left out and do not know yet.
 export const active = (state: State): Node[] =>
   state.nodes.filter((n) => state.rows.some((r) => r.node === n.key))
 
 export function replication(state: State): Replication {
-  const nodes = active(state)
-  const done = nodes.filter((n) => n.acknowledged >= state.published)
+  const { nodes } = state
+  const done = active(state).filter((n) => n.acknowledged >= state.published)
   const elsewhere = (n: Node) => state.rows.find((r) => r.node === n.key)?.provider !== 'docker'
   return {
     revision: state.published,
@@ -143,12 +144,17 @@ export function reconcile(state: State, found: Found) {
       at: now,
       reason: gone || !included(state, workspace) ? 'excluded' : 'deleted'
     })
-    state.nodes = state.nodes.filter((n) => n.workspace !== workspace)
+    // One that is only out of sight may still be running, and has to hear that it was left out.
+    if (!gone) state.nodes = state.nodes.filter((n) => n.workspace !== workspace)
     state.bindings = state.bindings.filter((b) => b.workspace !== workspace)
     delete state.failures[workspace]
     delete state.direct[workspace]
   }
   state.rows = rows.slice(0, limits.rows)
+  const named = new Set(active(state).map((n) => n.key))
+  for (const node of state.nodes)
+    if (named.has(node.key)) delete node.droppedAt
+    else node.droppedAt ??= now
   state.tombstones = state.tombstones.slice(-limits.tombstones)
 }
 
@@ -285,20 +291,26 @@ export function latest(): Snapshot | undefined {
     : undefined
 }
 
+const restored =
+  'A workspace holds a newer directory than this computer. Its records were restored from an old backup. Run nodia access reset --confirm and pair again.'
 // Only a version that the runtime itself returned after writing it counts as delivered.
 async function acknowledge(node: string, revision: number) {
+  if (revision > read().revision)
+    // Anybody can say a number. Without the owner's signature on it, that is this workspace's problem.
+    throw new AccessFault(
+      'conflict',
+      'This workspace claims a directory that was never written here.'
+    )
   await change((s) => {
-    if (revision > s.revision)
-      throw new AccessFault(
-        'rollback',
-        'A workspace holds a newer directory than this computer. Its records were restored from an old backup. Run nodia access reset --confirm and pair again.'
-      )
     if (s.authority?.key === node)
       s.authority.acknowledged = Math.max(s.authority.acknowledged, revision)
     // It has read a directory that no longer names it, and has stopped by the time it says so.
     if (revision >= s.published) s.retiring = s.retiring.filter((key) => key !== node)
     const found = s.nodes.find((n) => n.key === node)
     if (found) found.acknowledged = Math.max(found.acknowledged, revision)
+    // One that was left out has now read so itself, and has stopped serving.
+    const named = new Set(active(s).map((n) => n.key))
+    s.nodes = s.nodes.filter((n) => named.has(n.key) || n.acknowledged < s.published)
   })
 }
 
@@ -325,7 +337,8 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
       const all = await link.peers()
       for (const { peer } of all) online.add(peer)
       const peers = all.filter((p) => waiting.has(p.peer))
-      for (const { peer, role } of peers) {
+      // Side by side, so that one that hangs does not keep a revocation from the others.
+      const tell = async ({ peer, role }: (typeof peers)[number]) => {
         const hello = { audience: peer, network: state.network }
         try {
           const pipe = await link.open(peer)
@@ -338,6 +351,11 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
               channel.hello?.surface === 'authority'
                 ? await (channel as Channel<'authority'>).call('publish', { snapshot })
                 : await (channel as Channel<'runtime'>).call('directory.publish', { snapshot })
+            if (channel.hello?.surface === 'runtime' && revision > read().revision) {
+              const newer = await (channel as Channel<'runtime'>).call('directory.fetch', {})
+              const { manifest } = await verifySnapshot(newer.snapshot, owner.key)
+              if (manifest.revision > read().revision) throw new AccessFault('rollback', restored)
+            }
             await acknowledge(peer, revision)
             waiting.delete(peer)
           } finally {
@@ -348,12 +366,22 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
           if (error instanceof AccessFault && error.code === 'rollback') throw error
         }
       }
+      const told = await Promise.allSettled(peers.map(tell))
+      for (const result of told) if (result.status === 'rejected') throw result.reason
     } finally {
       link.close()
     }
   }
   return online
 }
+
+// Every reader of the directory needs a key of its own.
+export const isTaken = (state: State, key: string, owner: string) =>
+  key === owner ||
+  key === state.authority?.key ||
+  state.nodes.some((n) => n.key === key) ||
+  state.devices.some((d) => d.key === key) ||
+  state.revoked.some((r) => r.key === key)
 
 const problem = (error: unknown) =>
   (error instanceof AccessFault ? error.message : 'The workspace could not be reached.').slice(
@@ -388,9 +416,16 @@ export async function sync(options: SyncOptions = {}) {
               target,
               direct: direct && { ...direct, origins: state.app ? [state.app] : [] }
             })
+            await checkSealKey(installed.seal)
             await change((s) => {
+              const others = s.nodes.filter((n) => n.workspace !== candidate.workspace)
+              if (isTaken({ ...s, nodes: others }, installed.node, owner.key))
+                throw new AccessFault(
+                  'conflict',
+                  'This workspace answered with a key that is not its own.'
+                )
               s.nodes = [
-                ...s.nodes.filter((n) => n.workspace !== candidate.workspace),
+                ...others,
                 {
                   ...target,
                   key: installed.node,
@@ -437,17 +472,17 @@ async function delegate(found: Found, guests: Map<string, Candidate>) {
 async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
   const { published, authority, retiring, cold, devices, network } = read()
   const waiting = new Set(
-    active(read())
-      .filter((n) => n.acknowledged < published)
+    read()
+      .nodes.filter((n) => n.acknowledged < published)
       .map((n) => n.key)
   )
   if (authority && authority.acknowledged < published) waiting.add(authority.key)
   for (const key of retiring) waiting.add(key)
   const online = await overRelay(snapshot, waiting)
-  for (const node of active(read())) {
+  const hand = async (node: Node) => {
     const candidate = guests.get(node.workspace)
     // A restarted container or machine has lost its runtime process. Delivering starts it again.
-    if (!candidate?.running || (online.has(node.key) && !waiting.has(node.key))) continue
+    if (!candidate?.running || (online.has(node.key) && !waiting.has(node.key))) return
     const { workspace, incarnation, generation } = node
     try {
       const { revision } = await deliver(
@@ -457,9 +492,11 @@ async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
       )
       await acknowledge(node.key, revision)
     } catch (error) {
-      if (error instanceof AccessFault && error.code === 'rollback') throw error
+      if (error instanceof AccessFault && error.code === 'conflict')
+        await change((s) => void (s.failures[workspace] = problem(error)))
     }
   }
+  await Promise.all(read().nodes.map(hand))
   const { coldWriteToken } = (await ownerKeys()).secrets
   if (cold && coldWriteToken)
     await Promise.allSettled(
@@ -473,10 +510,12 @@ async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
     )
 }
 export const revocationPending = (state: State, revision: number) =>
-  active(state).some((n) => n.acknowledged < revision)
+  state.nodes.some((n) => n.acknowledged < revision)
 // A key stays on the list until no unexpired revision could still name it as a member.
 function settleRevocations(state: State) {
   const now = Date.now()
+  // What such a runtime last stored has run out by now, so it lets nobody in any more.
+  state.nodes = state.nodes.filter((n) => !n.droppedAt || now - n.droppedAt < windowMs)
   state.revoked = state.revoked.filter(
     (r) => now - r.at < 2 * windowMs || revocationPending(state, r.revision)
   )

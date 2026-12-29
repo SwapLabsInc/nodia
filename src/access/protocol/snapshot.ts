@@ -34,6 +34,16 @@ async function seal(payload: Payloads[keyof Payloads], to: string, sealKey: stri
   return concat(new Uint8Array(enc), new Uint8Array(ct))
 }
 
+// A key that nothing can be sealed to would stop every later directory from being signed.
+export async function checkSealKey(sealKey: string) {
+  try {
+    const recipientPublicKey = await suite.kem.deserializePublicKey(fromBase64(sealKey))
+    await suite.seal({ recipientPublicKey }, new Uint8Array(1))
+  } catch {
+    throw new AccessFault('invalid', 'Unusable encryption key')
+  }
+}
+
 export async function createSnapshot(
   owner: Identity,
   manifest: Omit<Bodies['manifest'], 'envelopes'>,

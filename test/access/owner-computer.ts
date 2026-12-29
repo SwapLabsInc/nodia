@@ -34,7 +34,7 @@ while [ "$1" != -- ]; do shift; done
 [ -e "${root}/offline-$2" ] && exit 255
 mkdir -p "${hosts}/$2"
 cd "${hosts}/$2"
-HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 exec /bin/sh -c "$3"
+HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bin:$PATH" exec /bin/sh -c "$3"
 `
   )
   chmodSync(join(bin, 'ssh'), 0o755)

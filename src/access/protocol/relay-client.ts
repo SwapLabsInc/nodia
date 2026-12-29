@@ -101,10 +101,13 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
     sink.end(reason)
   }
   const opening = post('session', {})
-  signal.addEventListener('abort', () => ended.abort(), { once: true })
+  const giveUp = () => ended.abort()
+  signal.addEventListener('abort', giveUp, { once: true })
   const { session } = await opening.catch(() => {
     throw new AccessFault('unavailable', 'Relay unreachable over HTTPS')
   })
+  // That deadline was for connecting. The session itself may last.
+  signal.removeEventListener('abort', giveUp)
   if (!session) throw new AccessFault('invalid', 'Unsupported relay')
 
   let queue: { frame: Encoded; bytes: number }[] = []
@@ -334,6 +337,20 @@ function refusal({ reason }: { reason?: string } & object) {
   return new AccessFault(code, 'Relay refused: ' + (reason ?? 'unknown'))
 }
 
+// A connection can open and then say nothing. That counts as not connecting.
+async function withDeadline<T>(task: Promise<T>, signal: AbortSignal) {
+  const late = Promise.withResolvers<never>()
+  const stop = () => late.reject(new AccessFault('unavailable', 'The relay did not answer'))
+  if (signal.aborted) stop()
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    return await Promise.race([task, late.promise])
+  } finally {
+    signal.removeEventListener('abort', stop)
+    task.catch(() => {})
+  }
+}
+
 export async function connectRelay(options: RelayOptions): Promise<RelayLink> {
   const url = new URL(relayUrl.parse(options.url)).href
   const kinds =
@@ -349,7 +366,7 @@ export async function connectRelay(options: RelayOptions): Promise<RelayLink> {
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     try {
       link.transport = await (kind === 'websocket' ? websocket : longPoll)(url, link.sink, signal)
-      await link.start()
+      await withDeadline(link.start(), signal)
       return link
     } catch (error) {
       link.close('failed')

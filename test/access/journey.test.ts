@@ -335,6 +335,12 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
   // Back on. The computer reads what happened and changes nothing on the machines.
   const before = (await inspect('billing')).calls
   renameSync(off, pc.home)
+  // What `nodia ls` knows about the machine that nobody started again.
+  const record = join(pc.home, '.nodia', 'workspaces', 'checkout.json')
+  writeFileSync(
+    record,
+    JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')), state: 'paused' })
+  )
   hubWrites.length = 0
   await pc.rpc({ method: 'access.sync' })
   const home = await pc.rpc({ method: 'access.list' })
@@ -345,6 +351,23 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
   assert.equal(after.resume, 2)
   assert.equal(before.resume, 2)
   assert.deepEqual(hubWrites, [])
+
+  // Taking the leases back counts only once the service has said that it let go. Then it really has:
+  // it does not pause the machine that it was about to, and the local record is not hours old.
+  const removed = await pc.nodia(['access', 'authority', 'remove'])
+  assert.match(removed.stdout, /keeps every lease again/, removed.stderr)
+  const local = (n: (typeof names)[number]) =>
+    JSON.parse(
+      readFileSync(
+        join(pc.home, '.nodia', 'nodia-' + machines[n][0].repeat(24), 'state.json'),
+        'utf8'
+      )
+    )
+  assert.ok(local('billing').idleAt > Date.now() + 10 * 60_000)
+  const { pause } = (await inspect('billing')).calls
+  await new Promise((resolve) => setTimeout(resolve, idleMs + 1000))
+  assert.equal((await inspect('billing')).calls.pause, pause)
+  assert.equal((await pc.rpc({ method: 'access.capabilities' })).wake, false)
   t.diagnostic(
     'billed ' +
       Math.round((await inspect('billing')).ranMs / 1000) +

@@ -281,3 +281,85 @@ test('a peer that stops reading is dropped without stalling another', async (t) 
   assert.equal(await closed, 'peer')
   assert.ok(relay.core.stats.closed.slow === 1)
 })
+
+test('a connection outlives its connecting deadline, and a silent one does not hang', async (t) => {
+  const { relay, net } = await setup(t, { websocket: false })
+  const phone = await actor()
+  const deadline = new AbortController()
+  const link = await connectRelay({
+    url: url(relay),
+    identity: phone.me,
+    ticket: await net.ticket(phone.me.key, 'device'),
+    transport: 'http',
+    signal: deadline.signal
+  })
+  t.after(() => link.close())
+  deadline.abort()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.deepEqual(await link.peers(), [])
+
+  // Accepts the socket and then says nothing, like a network that has just gone.
+  const { WebSocketServer } = await import('ws')
+  const silent = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise((resolve) => silent.once('listening', resolve))
+  t.after(() => {
+    for (const c of silent.clients) c.terminate()
+    silent.close()
+  })
+  const { port } = silent.address() as { port: number }
+  await assert.rejects(
+    connectRelay({
+      url: `http://127.0.0.1:${port}/`,
+      identity: phone.me,
+      ticket: await net.ticket(phone.me.key, 'device'),
+      transport: 'websocket',
+      signal: AbortSignal.timeout(300)
+    }),
+    code('unavailable')
+  )
+})
+
+test('one phone cannot crowd out a workspace, and a proof counts for one relay only', async (t) => {
+  const { net, join, relay } = await setup(t)
+  const [host, phone] = await Promise.all([actor(), actor()])
+  const pipes: Pipe[] = []
+  await join(host, 'node', { incoming: (pipe) => pipes.push(pipe) })
+  const links = await Promise.all([1, 2, 3, 4].map(() => join(phone, 'device')))
+  // A fifth connection of the same phone takes the place of its first.
+  const [oldest] = links
+  const gone = new Promise<string>((resolve) => (oldest.onclose = resolve))
+  links.push(await join(phone, 'device'))
+  assert.equal(await gone, 'replaced')
+  links.shift()
+  for (const link of links) for (let i = 0; i < 16; i++) await link.open(host.me.key)
+  await assert.rejects(links[0].open(host.me.key), code('unavailable'))
+  const others = await Promise.all([actor(), actor(), actor()])
+  for (const who of others) {
+    const link = await join(who, 'device')
+    for (let i = 0; i < 16; i++) await link.open(host.me.key)
+    links.push(link)
+  }
+  // Hanging up on all of them at once is not the host's fault.
+  assert.equal(pipes.length, 112)
+  for (const pipe of pipes) pipe.close('silent')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal((await links[0].peers()).length, 1)
+  assert.equal(relay.core.stats.circuits, 0)
+
+  const elsewhere = await startRelay({ origins: [app], names: ['relay.example'] })
+  t.after(() => elsewhere.close())
+  const ticket = await net.ticket(phone.me.key, 'device')
+  await assert.rejects(
+    connectRelay({ url: url(elsewhere), identity: phone.me, ticket }),
+    code('unauthorized')
+  )
+})
+
+test('a host that reconnects does not make the relay forget who was revoked', async (t) => {
+  const { net, join } = await setup(t)
+  const [host, phone] = await Promise.all([actor(), actor()])
+  const denials = await net.denials(3, [phone.me.key])
+  await join(host, 'node', { denials })
+  await join(host, 'node', { denials: await net.denials(2, []) })
+  await assert.rejects(join(phone, 'device'), code('revoked'))
+})

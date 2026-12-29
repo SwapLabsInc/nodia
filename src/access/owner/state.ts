@@ -43,7 +43,9 @@ const node = z.strictObject({
   seal: key,
   software: z.string().max(40),
   // The newest revision this runtime has said is on its disk.
-  acknowledged: z.number().int().nonnegative()
+  acknowledged: z.number().int().nonnegative(),
+  // Left out of the directory since then, and still to be told.
+  droppedAt: time.optional()
 })
 export type Node = z.infer<typeof node>
 const wakePolicy = z.strictObject({

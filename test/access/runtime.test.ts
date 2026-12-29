@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { utf8 } from '../../src/access/protocol/bytes'
 import { deliver, install, remove, status, type Guest } from '../../src/access/enroll'
 import { AccessFault, type Snapshot, type Target } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
@@ -212,6 +213,47 @@ test('access follows the newest revision on channels that are already open', asy
   assert.equal((await p.channel.call('directory.version', {})).revision, 2)
   await assert.rejects(p.channel.call('terminal.list', {}), code('unauthorized'))
   await assert.rejects(p.write(shell, 'id\n'), code('unauthorized'))
+})
+
+test('nonsense from an admitted phone ends its own channel and nothing else', async (t) => {
+  const w = await world(t)
+  const [node] = w.nodes
+  const [reader, other] = await Promise.all([actor(), actor()])
+  await deliver(
+    node.guest,
+    node.target,
+    await w.snapshot(1, { devices: [{ ...reader, scopes: ['inventory'] }, other] })
+  )
+  const steady = await w.phone(other)
+  const pid = daemonPid(node.home, node.target)
+  for (const text of ['null', '[]', '7', '{"i":1,"m":"__proto__","p":null}', '{']) {
+    const p = await w.phone(reader)
+    ;(p.channel as unknown as { frame: (kind: number, body: Uint8Array) => void }).frame(
+      0,
+      utf8(text)
+    )
+    await Promise.race([p.channel.closed, new Promise((resolve) => setTimeout(resolve, 200))])
+    p.close()
+  }
+  assert.deepEqual(await steady.channel.call('terminal.list', {}), [])
+  assert.equal(daemonPid(node.home, node.target), pid)
+})
+
+test('a workspace that was left out stops serving, and works again once it is back in', async (t) => {
+  const w = await world(t, 2)
+  const [node] = w.nodes
+  const phone = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [phone] }))
+  const p = await w.phone(phone)
+  const out = await w.snapshot(2, { devices: [phone], on: w.nodes.slice(1) })
+  assert.equal((await deliver(node.guest, node.target, out)).revision, 2)
+  await p.channel.closed
+  await eventually(async () => !(await status(node.guest, node.target)).running)
+  assert.equal(
+    (await deliver(node.guest, node.target, await w.snapshot(3, { devices: [phone] }))).revision,
+    3
+  )
+  assert.deepEqual(await (await w.phone(phone)).channel.call('terminal.list', {}), [])
 })
 
 test('an ended window stays ended when the clock is set back', async (t) => {

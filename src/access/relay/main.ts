@@ -1,12 +1,16 @@
 import { parseArgs } from 'node:util'
+import { relayUrl } from '../protocol/schema'
 import { startRelay } from './server'
 
-const usage = `nodia-relay --origin https://app.example [--origin …] [--host 127.0.0.1] [--port 8790] [--trust-proxy]
+const usage = `nodia-relay --url https://relay.example/ --origin https://app.example [--origin …]
+            [--host 127.0.0.1] [--port 8790] [--trust-proxy]
+--url is the address phones and workspaces use for it, --origin the address of the app.
 Forwards encrypted Nodia traffic. Keeps routes in memory only. Put it behind TLS.`
 
 async function main() {
   const { values } = parseArgs({
     options: {
+      url: { type: 'string', multiple: true },
       origin: { type: 'string', multiple: true },
       host: { type: 'string' },
       port: { type: 'string' },
@@ -14,7 +18,7 @@ async function main() {
       help: { type: 'boolean' }
     }
   })
-  if (values.help || !values.origin?.length) return console.log(usage)
+  if (values.help || !values.origin?.length || !values.url?.length) return console.log(usage)
   const origins = values.origin.map((value) => {
     const { origin } = new URL(value)
     if (origin !== value) throw new Error('Pass an exact origin, such as https://app.example')
@@ -24,6 +28,7 @@ async function main() {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid --port')
   const relay = await startRelay({
     origins,
+    names: values.url.map((value) => new URL(relayUrl.parse(value)).host),
     port,
     host: values.host,
     trustProxy: values['trust-proxy']

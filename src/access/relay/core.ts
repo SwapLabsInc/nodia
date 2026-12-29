@@ -21,7 +21,6 @@ export type Link = {
   address: string
   // A page sent this connection. Pages may only ever act as devices.
   browser: boolean
-  relayHost: string
 }
 type Role = Bodies['route-ticket']['role'] | 'candidate'
 type Circuit = { peer: Connection; circuit: number }
@@ -31,6 +30,9 @@ const budget = {
   connections: 4096,
   perAddress: 64,
   circuits: 128,
+  // One phone cannot use up what a workspace can carry.
+  deviceCircuits: 16,
+  devicePerKey: 4,
   mailboxes: 256,
   mailboxCircuits: 12,
   high: 1024 * 1024,
@@ -52,6 +54,9 @@ export type RelayStats = {
   closed: Record<string, number>
 }
 export type CoreOptions = {
+  // The names clients know this relay by, such as `relay.example.com`. A proof made for any other name
+  // is refused, so another relay cannot pass one on.
+  names?: string[]
   now?: () => number
   // How long a congested peer may go without reading before it is dropped.
   wedgeMs?: number
@@ -101,7 +106,11 @@ export class Connection {
       this.tokens + ((this.heard - this.refilled) / 1000) * budget.controlPerSecond
     )
     this.refilled = this.heard
-    if (--this.tokens < 0 || frame.length > 64 * 1024) return this.end('rate')
+    if (frame.length > 64 * 1024) return this.end('rate')
+    // Hanging up what somebody else opened is not this peer's doing, so it costs nothing.
+    const hangUp = /^\{"t":"close","circuit":(\d{1,10}),/.exec(frame)
+    const free = hangUp !== null && this.circuits.has(Number(hangUp[1]))
+    if (!free && --this.tokens < 0) return this.end('rate')
     // Signature checks are asynchronous, so control messages are applied in arrival order.
     this.work = this.work
       .then(() => this.control(frame))
@@ -155,7 +164,9 @@ export class RelayCore {
   private congested = new Map<Connection, { since: number; sources: Set<Connection> }>()
   private timer: ReturnType<typeof setInterval>
   private drain?: ReturnType<typeof setInterval>
+  names: string[]
   constructor(private options: CoreOptions = {}) {
+    this.names = options.names ?? []
     this.now = options.now ?? Date.now
     this.timer = setInterval(() => this.sweep(), 1000)
     this.timer.unref?.()
@@ -224,7 +235,7 @@ export class RelayCore {
       if (
         proof.nonce !== connection.nonce ||
         proof.binding !== ticket.route ||
-        proof.relay !== connection.link.relayHost
+        !this.names.includes(proof.relay)
       )
         throw new AccessFault('unauthorized')
       await this.deny(ticket.route, ticket.role === 'device' ? undefined : hello.denials)
@@ -234,15 +245,22 @@ export class RelayCore {
       connection.key = ticket.peer
       connection.route = ticket.route
       connection.expiresAt = ticket.expiresAt
-      if (ticket.role !== 'device') {
+      if (ticket.role === 'device') {
+        const same = [...this.connections].filter(
+          (c) => c.role === 'device' && c.key === ticket.peer
+        )
+        // A phone that lost its signal leaves dead sockets behind. The newest ones are the real ones.
+        if (same.length > budget.devicePerKey) same[0].end('replaced')
+      } else {
         let members = this.routes.get(ticket.route)
         if (!members) this.routes.set(ticket.route, (members = new Map()))
         if (members.size >= limits.nodes + 2 && !members.has(ticket.peer))
           throw new AccessFault('limit')
-        // A process that came back replaces the half-open socket it left behind.
-        members.get(ticket.peer)?.end('replaced')
-        this.routes.set(ticket.route, members)
+        // A process that came back replaces the half-open socket it left behind. In this order, so
+        // that the route and its denials are never without a host in between.
+        const before = members.get(ticket.peer)
         members.set(ticket.peer, connection)
+        before?.end('replaced')
       }
       if (hello.mailbox) {
         if (
@@ -288,8 +306,8 @@ export class RelayCore {
       to = peer === undefined ? undefined : this.routes.get(from.route!)?.get(peer)
     }
     if (!to || to.gone || to === from) return refuse('offline')
-    if (from.circuits.size >= budget.circuits || to.circuits.size >= budget.circuits)
-      return refuse('limit')
+    const own = from.role === 'device' ? budget.deviceCircuits : budget.circuits
+    if (from.circuits.size >= own || to.circuits.size >= budget.circuits) return refuse('limit')
     const near = from.attach(to)
     const far = to.attach(from)
     from.circuits.get(near)!.circuit = far

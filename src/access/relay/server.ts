@@ -107,8 +107,7 @@ export async function startRelay(options: ServerOptions) {
         if (!paused) live.resume?.()
       },
       address: address(request),
-      browser: request.headers.origin !== undefined,
-      relayHost: request.headers.host ?? ''
+      browser: request.headers.origin !== undefined
     })
     if (!connection) return
     live.connection = connection
@@ -233,8 +232,7 @@ export async function startRelay(options: ServerOptions) {
       buffered: () => ws.bufferedAmount,
       pause: (paused) => (paused ? ws.pause() : ws.resume()),
       address: address(request),
-      browser: request.headers.origin !== undefined,
-      relayHost: request.headers.host ?? ''
+      browser: request.headers.origin !== undefined
     })
     if (!connection) return
     ws.on('message', (data, binary) =>
@@ -254,9 +252,11 @@ export async function startRelay(options: ServerOptions) {
     server.once('error', reject)
     server.listen(options.port ?? 0, options.host ?? '127.0.0.1', resolve)
   })
+  const { port } = server.address() as AddressInfo
+  if (!options.names) core.names = [`127.0.0.1:${port}`, `localhost:${port}`]
   return {
     core,
-    port: (server.address() as AddressInfo).port,
+    port,
     async close() {
       clearInterval(sweep)
       core.close()
