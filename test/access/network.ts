@@ -1,5 +1,22 @@
-import { identity, generateKeys, networkId, publicSealKey, routeId, type Identity, type Keys } from '../../src/access/protocol/keys'
-import type { Bodies, Member, Payloads, Route, Row, Signed, Snapshot, Target } from '../../src/access/protocol/schema'
+import {
+  identity,
+  generateKeys,
+  networkId,
+  publicSealKey,
+  routeId,
+  type Identity,
+  type Keys
+} from '../../src/access/protocol/keys'
+import type {
+  Bodies,
+  Member,
+  Payloads,
+  Route,
+  Row,
+  Signed,
+  Snapshot,
+  Target
+} from '../../src/access/protocol/schema'
 import { sign } from '../../src/access/protocol/signed'
 import { createSnapshot } from '../../src/access/protocol/snapshot'
 
@@ -21,9 +38,14 @@ export async function network(relays: string[]) {
   const routing = await actor()
   const id = await networkId(owner.me.key)
   const route = await routeId(routing.me.key)
-  const ticket = (peer: string, role: Bodies['route-ticket']['role'], expiresAt = Date.now() + day): Promise<Signed> =>
+  const ticket = (
+    peer: string,
+    role: Bodies['route-ticket']['role'],
+    expiresAt = Date.now() + day
+  ): Promise<Signed> =>
     sign('route-ticket', { route, peer, role, issuedAt: Date.now(), expiresAt }, routing.me)
-  const denials = (revision: number, peers: string[]) => sign('route-denials', { route, revision, peers }, routing.me)
+  const denials = (revision: number, peers: string[]) =>
+    sign('route-denials', { route, revision, peers }, routing.me)
   const routes = async (peer: string, role: Bodies['route-ticket']['role']): Promise<Route[]> => {
     const value = await ticket(peer, role)
     return relays.map((relay) => ({ relay, ticket: value }))
@@ -76,7 +98,12 @@ export async function network(relays: string[]) {
       audience.push({
         to: n.me.key,
         seal: n.seal,
-        payload: { kind: 'node', ...common, target: n.target, routes: await routes(n.me.key, 'node') }
+        payload: {
+          kind: 'node',
+          ...common,
+          target: n.target,
+          routes: await routes(n.me.key, 'node')
+        }
       })
     return createSnapshot(
       owner.me,

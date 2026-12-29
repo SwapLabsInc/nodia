@@ -71,7 +71,8 @@ if (!process.argv[2]) {
     ...program,
     entryPoints: {
       'nodia-relay': resolve(root, 'src/access/relay/main.ts'),
-      'nodia-authority': resolve(root, 'src/access/authority/main.ts')
+      'nodia-authority': resolve(root, 'src/access/authority/main.ts'),
+      'nodia-store': resolve(root, 'src/access/cold/main.ts')
     },
     outdir,
     outExtension: { '.js': '.cjs' }

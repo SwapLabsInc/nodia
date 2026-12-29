@@ -5,7 +5,13 @@ import { exportKeys, identity, importKeys } from '../../src/access/protocol/keys
 import { pipePair } from '../../src/access/protocol/pipe'
 import { AccessFault, invitation, relayUrl, type Caller } from '../../src/access/protocol/schema'
 import { open, sign } from '../../src/access/protocol/signed'
-import { forReader, memberOf, openEnvelope, supersedes, verifySnapshot } from '../../src/access/protocol/snapshot'
+import {
+  forReader,
+  memberOf,
+  openEnvelope,
+  supersedes,
+  verifySnapshot
+} from '../../src/access/protocol/snapshot'
 import { actor, day, network, targetOf } from './network'
 
 const code = (expected: string) => (error: unknown) => {
@@ -27,12 +33,21 @@ test('a snapshot opens only for its reader and refuses tampering, rollback and f
 
   const mine = await verifySnapshot(forReader(two, phone.me.key), owner, phone.me.key)
   const view = await openEnvelope('device', mine, phone.me.key, phone.keys.seal)
-  assert.deepEqual(view.rows.map((r) => r.workspace), nodes.map((n) => n.target.workspace))
+  assert.deepEqual(
+    view.rows.map((r) => r.workspace),
+    nodes.map((n) => n.target.workspace)
+  )
 
   // A replica holds every envelope, and can read none but its own.
   const replica = await verifySnapshot(two, owner)
-  await assert.rejects(openEnvelope('device', replica, phone.me.key, a.keys.seal), code('unauthorized'))
-  assert.equal((await openEnvelope('node', replica, a.me.key, a.keys.seal)).target.workspace, targetOf(1).workspace)
+  await assert.rejects(
+    openEnvelope('device', replica, phone.me.key, a.keys.seal),
+    code('unauthorized')
+  )
+  assert.equal(
+    (await openEnvelope('node', replica, a.me.key, a.keys.seal)).target.workspace,
+    targetOf(1).workspace
+  )
   await assert.rejects(openEnvelope('device', replica, a.me.key, a.keys.seal), code('invalid'))
 
   // A replica that withholds or swaps an envelope is caught.
@@ -50,7 +65,10 @@ test('a snapshot opens only for its reader and refuses tampering, rollback and f
   assert.equal(supersedes(v2, v1), false)
   const fork = await verifySnapshot(await net.snapshot(2, { devices: [phone], nodes }), owner)
   assert.throws(() => supersedes(v2, fork), code('conflict'))
-  const reset = await verifySnapshot(await net.snapshot(3, { epoch: 2, devices: [phone], nodes }), owner)
+  const reset = await verifySnapshot(
+    await net.snapshot(3, { epoch: 2, devices: [phone], nodes }),
+    owner
+  )
   assert.throws(() => supersedes(v2, reset), code('rollback'))
 })
 
@@ -59,14 +77,18 @@ test('membership ends at revocation, at the device limit and at the offline wind
   const [phone, short, gone] = await Promise.all([actor(), actor(), actor()])
   const now = Date.now()
   const { manifest } = await verifySnapshot(
-    await net.snapshot(1, { devices: [phone, { ...short, until: now + 1000 }], revoked: [gone.me.key], expiresAt: now + day }),
+    await net.snapshot(1, {
+      devices: [phone, { ...short, until: now + 1000 }],
+      revoked: [gone.me.key],
+      expiresAt: now + day
+    }),
     net.owner.me.key
   )
   assert.equal(memberOf(manifest, phone.me.key, now).role, 'device')
   assert.throws(() => memberOf(manifest, short.me.key, now + 1000), code('expired'))
   assert.throws(() => memberOf(manifest, gone.me.key, now), code('revoked'))
   assert.throws(() => memberOf(manifest, phone.me.key, now + day), code('expired'))
-  assert.throws(() => memberOf(manifest, (gone.me.key.slice(0, -1) + 'A'), now), code('unauthorized'))
+  assert.throws(() => memberOf(manifest, gone.me.key.slice(0, -1) + 'A', now), code('unauthorized'))
 })
 
 test('a signature of one kind is never accepted as another', async () => {
@@ -75,7 +97,11 @@ test('a signature of one kind is never accepted as another', async () => {
   const ticket = await net.ticket(phone.me.key, 'device')
   await assert.rejects(open('route-denials', ticket), code('unauthorized'))
   await assert.rejects(open('manifest', ticket), code('unauthorized'))
-  const denials = await sign('route-denials', { route: net.route, revision: 1, peers: [] }, phone.me)
+  const denials = await sign(
+    'route-denials',
+    { route: net.route, revision: 1, peers: [] },
+    phone.me
+  )
   await assert.rejects(open('route-denials', denials, net.routing.me.key), code('unauthorized'))
 })
 
@@ -87,7 +113,14 @@ test('stored keys keep their identity and stop being exportable', async () => {
 })
 
 test('relay addresses and invitations refuse credentials, paths and plain http', () => {
-  for (const bad of ['http://relay.example/', 'https://u:p@relay.example/', 'https://relay.example/x', 'https://relay.example/?token=1', 'javascript:alert(1)', 'file:///etc/passwd'])
+  for (const bad of [
+    'http://relay.example/',
+    'https://u:p@relay.example/',
+    'https://relay.example/x',
+    'https://relay.example/?token=1',
+    'javascript:alert(1)',
+    'file:///etc/passwd'
+  ])
     assert.equal(relayUrl.safeParse(bad).success, false, bad)
   assert.equal(relayUrl.safeParse('https://relay.example/').success, true)
   assert.equal(invitation.safeParse({ v: 1, relay: 'http://192.168.1.4/' }).success, false)
@@ -115,23 +148,37 @@ async function pair(callers: () => Caller[], me = actor(), node = actor()) {
   accepted.catch(() => {})
   return { left, right, phone, server, accepted, writes: () => writes }
 }
-const write = { terminal: 'tm-' + '0'.repeat(16), life: 'lf-' + '0'.repeat(16), write: '0'.repeat(16), data: 'aGk' }
+const write = {
+  terminal: 'tm-' + '0'.repeat(16),
+  life: 'lf-' + '0'.repeat(16),
+  write: '0'.repeat(16),
+  data: 'aGk'
+}
 
 test('a channel answers permitted methods and re-checks permission on every request', async () => {
   let callers: Caller[] = ['inventory', 'attach']
   const p = await pair(() => callers)
-  const channel = await connect(p.left, p.phone.me, { surface: 'runtime', audience: p.server.me.key })
+  const channel = await connect(p.left, p.phone.me, {
+    surface: 'runtime',
+    audience: p.server.me.key
+  })
   assert.deepEqual(await channel.call('directory.version', {}), { epoch: 1, revision: 7 })
   assert.deepEqual(await channel.call('terminal.write', write), { duplicate: false })
   callers = ['inventory']
   await assert.rejects(channel.call('terminal.write', write), code('unauthorized'))
   assert.equal(p.writes(), 1)
   // Owner-only and unimplemented methods, and unknown fields, never reach a handler.
-  await assert.rejects(channel.call('directory.publish', { snapshot: {} } as never), code('invalid'))
+  await assert.rejects(
+    channel.call('directory.publish', { snapshot: {} } as never),
+    code('invalid')
+  )
   await assert.rejects(channel.call('directory.version', { extra: 1 } as never), code('invalid'))
   callers = ['attach']
   // An internal error does not quote local paths to the peer.
-  await assert.rejects(channel.call('terminal.list', {}), (e: Error) => !e.message.includes('/home') && code('unavailable')(e))
+  await assert.rejects(
+    channel.call('terminal.list', {}),
+    (e: Error) => !e.message.includes('/home') && code('unavailable')(e)
+  )
   const server = await p.accepted
   server.close()
   await assert.rejects(channel.call('terminal.list', {}), code('unavailable'))
@@ -145,12 +192,19 @@ test('a channel refuses a wrong peer, a stale target and altered traffic', async
   )
   const stale = await pair(() => ['inventory'])
   await assert.rejects(
-    connect(stale.left, stale.phone.me, { surface: 'runtime', audience: stale.server.me.key, target: targetOf(1, 1) }),
+    connect(stale.left, stale.phone.me, {
+      surface: 'runtime',
+      audience: stale.server.me.key,
+      target: targetOf(1, 1)
+    }),
     code('stale_target')
   )
   const stranger = await pair(() => ['inventory'])
   await assert.rejects(
-    connect(stranger.left, (await actor()).me, { surface: 'runtime', audience: stranger.server.me.key }),
+    connect(stranger.left, (await actor()).me, {
+      surface: 'runtime',
+      audience: stranger.server.me.key
+    }),
     code('unauthorized')
   )
   // Replaying one captured frame ends the channel instead of repeating a write.
@@ -161,7 +215,10 @@ test('a channel refuses a wrong peer, a stale target and altered traffic', async
     seen.push(bytes.slice())
     send(bytes)
   }
-  const channel = await connect(replay.left, replay.phone.me, { surface: 'runtime', audience: replay.server.me.key })
+  const channel = await connect(replay.left, replay.phone.me, {
+    surface: 'runtime',
+    audience: replay.server.me.key
+  })
   await channel.call('terminal.write', write)
   send(seen.at(-1)!)
   assert.match(await channel.closed, /reset|closed|protocol/)

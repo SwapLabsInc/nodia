@@ -1,7 +1,14 @@
 import { random, toBase64 } from '../protocol/bytes'
 import { routeId } from '../protocol/keys'
 import { limits } from '../protocol/limits'
-import { pack, toRelay, unpack, type Frame, type FromRelay, type PeerInfo } from '../protocol/relay-wire'
+import {
+  pack,
+  toRelay,
+  unpack,
+  type Frame,
+  type FromRelay,
+  type PeerInfo
+} from '../protocol/relay-wire'
 import { AccessFault, type Bodies, type Signed } from '../protocol/schema'
 import { open } from '../protocol/signed'
 
@@ -96,11 +103,13 @@ export class Connection {
     this.refilled = this.heard
     if (--this.tokens < 0 || frame.length > 64 * 1024) return this.end('rate')
     // Signature checks are asynchronous, so control messages are applied in arrival order.
-    this.work = this.work.then(() => this.control(frame)).catch((error) => {
-      const code = error instanceof AccessFault ? error.code : 'protocol'
-      this.tell({ t: 'refused', reason: code })
-      this.end(code)
-    })
+    this.work = this.work
+      .then(() => this.control(frame))
+      .catch((error) => {
+        const code = error instanceof AccessFault ? error.code : 'protocol'
+        this.tell({ t: 'refused', reason: code })
+        this.end(code)
+      })
   }
   private async control(frame: string) {
     if (this.gone) return
@@ -114,7 +123,11 @@ export class Connection {
       case 'renew':
         return this.relay.renew(this, message.ticket, message.denials)
       case 'list':
-        return this.tell({ t: 'peers', ref: message.ref, peers: this.relay.list(this, message.after) })
+        return this.tell({
+          t: 'peers',
+          ref: message.ref,
+          peers: this.relay.list(this, message.after)
+        })
       case 'open':
         return this.relay.connect(this, message.ref, message.peer)
       case 'close':
@@ -172,7 +185,11 @@ export class RelayCore {
     if (ticket.expiresAt <= this.now()) throw new AccessFault('expired')
     if (connection.link.browser && ticket.role !== 'device') throw new AccessFault('unauthorized')
     const only = this.options.only
-    if (only && (ticket.route !== only.route() || (ticket.role !== 'device' && ticket.role !== 'owner' && ticket.peer !== only.host)))
+    if (
+      only &&
+      (ticket.route !== only.route() ||
+        (ticket.role !== 'device' && ticket.role !== 'owner' && ticket.peer !== only.host))
+    )
       throw new AccessFault('unauthorized')
     return ticket
   }
@@ -190,7 +207,10 @@ export class RelayCore {
       }
     }
   }
-  async admit(connection: Connection, hello: { ticket?: Signed; denials?: Signed; mailbox?: string; proof?: Signed }) {
+  async admit(
+    connection: Connection,
+    hello: { ticket?: Signed; denials?: Signed; mailbox?: string; proof?: Signed }
+  ) {
     if (!hello.ticket) {
       const mailbox = hello.mailbox && this.mailboxes.get(hello.mailbox)
       // The same answer for an unknown, used up and expired mailbox gives a guesser nothing.
@@ -217,14 +237,19 @@ export class RelayCore {
       if (ticket.role !== 'device') {
         let members = this.routes.get(ticket.route)
         if (!members) this.routes.set(ticket.route, (members = new Map()))
-        if (members.size >= limits.nodes + 2 && !members.has(ticket.peer)) throw new AccessFault('limit')
+        if (members.size >= limits.nodes + 2 && !members.has(ticket.peer))
+          throw new AccessFault('limit')
         // A process that came back replaces the half-open socket it left behind.
         members.get(ticket.peer)?.end('replaced')
         this.routes.set(ticket.route, members)
         members.set(ticket.peer, connection)
       }
       if (hello.mailbox) {
-        if (ticket.role !== 'owner' || this.mailboxes.size >= budget.mailboxes || this.mailboxes.has(hello.mailbox))
+        if (
+          ticket.role !== 'owner' ||
+          this.mailboxes.size >= budget.mailboxes ||
+          this.mailboxes.has(hello.mailbox)
+        )
           throw new AccessFault('limit')
         connection.mailbox = hello.mailbox
         this.mailboxes.set(hello.mailbox, { host: connection, opened: 0 })
@@ -234,7 +259,11 @@ export class RelayCore {
   }
   async renew(connection: Connection, value: Signed, denials?: Signed) {
     const ticket = await this.ticket(connection, value)
-    if (ticket.peer !== connection.key || ticket.role !== connection.role || ticket.route !== connection.route)
+    if (
+      ticket.peer !== connection.key ||
+      ticket.role !== connection.role ||
+      ticket.route !== connection.route
+    )
       throw new AccessFault('unauthorized')
     if (ticket.role !== 'device') await this.deny(ticket.route, denials)
     connection.expiresAt = ticket.expiresAt
@@ -292,7 +321,8 @@ export class RelayCore {
       if (!peer.gone && !stuck && peer.link.buffered() > budget.low) continue
       this.congested.delete(peer)
       for (const source of entry.sources)
-        if (![...this.congested.values()].some((e) => e.sources.has(source))) source.link.pause(false)
+        if (![...this.congested.values()].some((e) => e.sources.has(source)))
+          source.link.pause(false)
       if (stuck && !peer.gone && peer.link.buffered() > budget.low) peer.end('slow')
     }
     if (this.congested.size) return

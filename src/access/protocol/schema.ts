@@ -140,6 +140,12 @@ export const tombstone = z.strictObject({
 })
 export type Tombstone = z.infer<typeof tombstone>
 
+export const coldAccess = z.strictObject({
+  url: relayUrl,
+  token: z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+})
+export type ColdAccess = z.infer<typeof coldAccess>
+
 // What each envelope holds once opened. `kind` keeps one audience's payload from passing as another's.
 export const payloads = {
   device: z.strictObject({
@@ -152,7 +158,9 @@ export const payloads = {
     rows: z.array(row).max(limits.rows),
     tombstones: z.array(tombstone).max(limits.tombstones),
     routes: z.array(route).max(4),
-    authority: z.strictObject({ key, direct: relayUrl.optional() }).optional()
+    authority: z.strictObject({ key, direct: relayUrl.optional() }).optional(),
+    // Optional, off by default: where this reader's sealed copy waits while nothing is running.
+    cold: coldAccess.optional()
   }),
   node: z.strictObject({
     kind: z.literal('node'),
@@ -263,20 +271,36 @@ export const methods = {
     'terminal.list': method(['attach', 'owner'], none, z.array(terminalInfo).max(32)),
     'terminal.create': method(
       ['attach', 'owner'],
-      z.strictObject({ kind: z.enum(['shell', 'claude', 'codex']), title: label.optional(), ...size }),
+      z.strictObject({
+        kind: z.enum(['shell', 'claude', 'codex']),
+        title: label.optional(),
+        ...size
+      }),
       terminalInfo
     ),
     'terminal.attach': method(
       ['attach', 'owner'],
-      z.strictObject({ ...terminal, stream: z.number().int().positive().max(0xffffffff), cursor: count.optional() }),
+      z.strictObject({
+        ...terminal,
+        stream: z.number().int().positive().max(0xffffffff),
+        cursor: count.optional()
+      }),
       // `gap` is true when output before `cursor` was dropped from the bounded scrollback.
       z.strictObject({ cursor: count, gap: z.boolean(), info: terminalInfo, leaseUntil: time })
     ),
-    'terminal.ack': method(['attach', 'owner'], z.strictObject({ ...terminal, cursor: count }), done),
+    'terminal.ack': method(
+      ['attach', 'owner'],
+      z.strictObject({ ...terminal, cursor: count }),
+      done
+    ),
     'terminal.claim': method(['attach', 'owner'], z.strictObject(terminal), terminalInfo),
     'terminal.write': method(
       ['attach', 'owner'],
-      z.strictObject({ ...terminal, write: z.string().regex(/^[a-f0-9]{16}$/), data: blob.max(88_000) }),
+      z.strictObject({
+        ...terminal,
+        write: z.string().regex(/^[a-f0-9]{16}$/),
+        data: blob.max(88_000)
+      }),
       z.strictObject({ duplicate: z.boolean() })
     ),
     'terminal.resize': method(['attach', 'owner'], z.strictObject({ ...terminal, ...size }), done),
@@ -342,7 +366,10 @@ export const methods = {
         seal: key,
         label,
         platform: label,
-        secret: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional()
+        secret: z
+          .string()
+          .regex(/^[A-Za-z0-9_-]{43}$/)
+          .optional()
       }),
       z.strictObject({ nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/), network: networkId })
     ),
@@ -368,7 +395,11 @@ export type Reply<S extends Surface, M extends Method<S>> = z.infer<Spec<S, M>['
 
 export const events = z.discriminatedUnion('event', [
   z.strictObject({ event: z.literal('terminal.info'), info: terminalInfo }),
-  z.strictObject({ event: z.literal('terminal.detached'), ...terminal, reason: z.string().max(80) }),
+  z.strictObject({
+    event: z.literal('terminal.detached'),
+    ...terminal,
+    reason: z.string().max(80)
+  }),
   z.strictObject({ event: z.literal('directory.version'), version })
 ])
 export type Event = z.infer<typeof events>

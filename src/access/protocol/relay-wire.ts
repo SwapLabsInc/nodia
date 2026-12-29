@@ -26,7 +26,11 @@ export const toRelay = z.discriminatedUnion('t', [
 export const fromRelay = z.discriminatedUnion('t', [
   z.strictObject({ t: z.literal('challenge'), nonce: key }),
   z.strictObject({ t: z.literal('welcome'), expiresAt: z.number() }),
-  z.strictObject({ t: z.literal('peers'), ref, peers: z.array(peerInfo).max(limits.peersPerReply) }),
+  z.strictObject({
+    t: z.literal('peers'),
+    ref,
+    peers: z.array(peerInfo).max(limits.peersPerReply)
+  }),
   z.strictObject({ t: z.literal('opened'), ref, circuit: ref }),
   z.strictObject({ t: z.literal('refused'), ref: ref.optional(), reason }),
   z.strictObject({

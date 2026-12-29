@@ -3,6 +3,8 @@ import { key, label, networkId, relayUrl, row, scope, target, tombstone } from '
 
 const time = z.number().int().positive()
 const workspace = target.shape.workspace
+// Clients such as Orca know better names than the hashed ones Nodia stores for their workspaces.
+const labels = z.array(z.strictObject({ workspace, label })).max(256).optional()
 const invitation = z.string().regex(/^iv-[a-f0-9]{32}$/)
 const scopes = z
   .array(scope)
@@ -17,7 +19,10 @@ export const accessRequests = [
   }),
   z.strictObject({
     method: z.literal('access.pair.start'),
+    // Remembered after the first use. Nodia has no hosted default.
     relay: relayUrl.optional(),
+    app: relayUrl.optional(),
+    labels,
     // The two choices offered. `all` also covers workspaces created later.
     include: z.enum(['all', 'selected']),
     workspaces: z.array(workspace).max(256).optional()
@@ -32,7 +37,11 @@ export const accessRequests = [
     acceptShellAccess: z.literal(true).optional()
   }),
   z.strictObject({ method: z.literal('access.devices.revoke'), device: key }),
-  z.strictObject({ method: z.literal('access.enroll'), workspaces: z.array(workspace).max(256).optional() }),
+  z.strictObject({
+    method: z.literal('access.enroll'),
+    workspaces: z.array(workspace).max(256).optional(),
+    labels
+  }),
   z.strictObject({ method: z.literal('access.disable'), confirm: z.literal(true) })
 ] as const
 export type AccessRequest = z.infer<(typeof accessRequests)[number]>
@@ -66,7 +75,7 @@ export const accessResults = {
     enabled: z.boolean(),
     network: networkId.optional(),
     relay: relayUrl.optional(),
-    app: z.url().optional(),
+    app: relayUrl.optional(),
     wake: z.boolean(),
     idle: z.boolean()
   }),
@@ -84,7 +93,9 @@ export const accessResults = {
     invitation,
     state: z.enum(['waiting', 'verify', 'paired', 'expired', 'cancelled', 'failed']),
     expiresAt: time,
-    candidate: z.strictObject({ label, platform: label, verification: z.string().regex(/^\d{6}$/) }).optional(),
+    candidate: z
+      .strictObject({ label, platform: label, verification: z.string().regex(/^\d{6}$/) })
+      .optional(),
     device: key.optional(),
     reason: z.string().max(200).optional()
   }),

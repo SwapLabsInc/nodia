@@ -2,7 +2,15 @@ import { fromBase64, toBase64, type Bytes } from './bytes'
 import type { Identity } from './keys'
 import { limits } from './limits'
 import { Pipe } from './pipe'
-import { fromRelay, pack, unpack, type Frame, type FromRelay, type PeerInfo, type ToRelay } from './relay-wire'
+import {
+  fromRelay,
+  pack,
+  unpack,
+  type Frame,
+  type FromRelay,
+  type PeerInfo,
+  type ToRelay
+} from './relay-wire'
 import { AccessFault, relayUrl, type Bodies, type Signed } from './schema'
 import { sign } from './signed'
 
@@ -132,7 +140,8 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
       while (!ended.signal.aborted) {
         const reply = await repeat(() => post('poll', { cursor }, session, 40_000))
         cursor = reply.cursor ?? cursor
-        for (const frame of reply.frames ?? []) sink.frame('t' in frame ? frame.t : fromBase64(frame.b))
+        for (const frame of reply.frames ?? [])
+          sink.frame('t' in frame ? frame.t : fromBase64(frame.b))
       }
     } catch (error) {
       stop(error instanceof AccessFault ? error.code : 'disconnected')
@@ -144,7 +153,10 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
     kind: 'http',
     send: (frame) => {
       const bytes = frame.length
-      queue.push({ frame: typeof frame === 'string' ? { t: frame } : { b: toBase64(frame) }, bytes })
+      queue.push({
+        frame: typeof frame === 'string' ? { t: frame } : { b: toBase64(frame) },
+        bytes
+      })
       queued += bytes
       void flush()
     },
@@ -164,7 +176,10 @@ export class RelayLink {
   expiresAt = 0
   transport!: Transport
   private pipes = new Map<number, Pipe>()
-  private waiting = new Map<number, { resolve: (m: FromRelay) => void; reject: (e: Error) => void }>()
+  private waiting = new Map<
+    number,
+    { resolve: (m: FromRelay) => void; reject: (e: Error) => void }
+  >()
   private next = 1
   private lastHeard = Date.now()
   private watchdog?: ReturnType<typeof setInterval>
@@ -195,7 +210,8 @@ export class RelayLink {
     const pipe = new Pipe({
       send: (bytes) => this.transport.send(pack(circuit, bytes)),
       close: (reason) => {
-        if (this.pipes.delete(circuit)) this.send({ t: 'close', circuit, reason: reason.slice(0, 40) })
+        if (this.pipes.delete(circuit))
+          this.send({ t: 'close', circuit, reason: reason.slice(0, 40) })
       },
       buffered: () => this.transport.buffered()
     })
@@ -211,7 +227,8 @@ export class RelayLink {
       case 'ping':
         return this.send({ t: 'pong' })
       case 'incoming':
-        if (!this.options.incoming) return this.send({ t: 'close', circuit: message.circuit, reason: 'unsupported' })
+        if (!this.options.incoming)
+          return this.send({ t: 'close', circuit: message.circuit, reason: 'unsupported' })
         return this.options.incoming(this.pipe(message.circuit), message.role)
       case 'closed': {
         const pipe = this.pipes.get(message.circuit)
@@ -274,7 +291,11 @@ export class RelayLink {
     }, 10_000)
     ;(this.watchdog as { unref?: () => void }).unref?.()
   }
-  private ask<T extends FromRelay['t']>(message: { t: 'list' | 'open'; peer?: string; after?: string }) {
+  private ask<T extends FromRelay['t']>(message: {
+    t: 'list' | 'open'
+    peer?: string
+    after?: string
+  }) {
     if (this.reason !== undefined)
       return Promise.reject(new AccessFault('unavailable', 'Relay disconnected'))
     const ref = this.next++
@@ -315,13 +336,16 @@ function refusal({ reason }: { reason?: string } & object) {
 
 export async function connectRelay(options: RelayOptions): Promise<RelayLink> {
   const url = new URL(relayUrl.parse(options.url)).href
-  const kinds = options.transport === 'websocket' || options.transport === 'http'
-    ? [options.transport]
-    : (['websocket', 'http'] as const)
+  const kinds =
+    options.transport === 'websocket' || options.transport === 'http'
+      ? [options.transport]
+      : (['websocket', 'http'] as const)
   let failure: unknown
   for (const kind of kinds) {
     const link = new RelayLink(options)
-    const timeout = AbortSignal.timeout(kind === 'websocket' && kinds.length > 1 ? 5000 : limits.handshakeMs)
+    const timeout = AbortSignal.timeout(
+      kind === 'websocket' && kinds.length > 1 ? 5000 : limits.handshakeMs
+    )
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     try {
       link.transport = await (kind === 'websocket' ? websocket : longPoll)(url, link.sink, signal)

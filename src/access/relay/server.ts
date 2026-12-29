@@ -55,7 +55,8 @@ export async function startRelay(options: ServerOptions) {
     starts.set(from, bucket)
     return --bucket.tokens >= 0
   }
-  const allowed = (origin: string | undefined) => origin === undefined || options.origins.includes(origin)
+  const allowed = (origin: string | undefined) =>
+    origin === undefined || options.origins.includes(origin)
 
   function reply(response: ServerResponse, status: number, body: object = {}) {
     if (response.destroyed || response.writableEnded) return
@@ -156,7 +157,8 @@ export async function startRelay(options: ServerOptions) {
     session.heard = core.now()
     if (path === 'poll') {
       const { cursor } = data
-      if (!Number.isSafeInteger(cursor) || (cursor as number) > session.cursor) return reply(response, 400)
+      if (!Number.isSafeInteger(cursor) || (cursor as number) > session.cursor)
+        return reply(response, 400)
       return poll(session, cursor as number, response)
     }
     if (session.connection.gone) return reply(response, 410)

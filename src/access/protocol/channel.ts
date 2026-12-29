@@ -25,7 +25,13 @@ import {
 
 // Noise XX with libp2p's identity binding: an Ed25519 key signs the Noise static key, so a
 // browser can take part with a WebCrypto key that it is unable to export.
-type Quiet = { (): void; error: () => void; trace: () => void; enabled: false; newScope: () => Quiet }
+type Quiet = {
+  (): void
+  error: () => void
+  trace: () => void
+  enabled: false
+  newScope: () => Quiet
+}
 const quiet: Quiet = Object.assign(() => {}, {
   error: () => {},
   trace: () => {},
@@ -37,7 +43,10 @@ type SendData = Parameters<AbstractMessageStream['sendData']>[0]
 type Encrypted = {
   send: (bytes: Uint8Array) => boolean
   abort: (error: Error) => void
-  addEventListener: (type: string, listener: (event: { data: { subarray: () => Uint8Array } }) => void) => void
+  addEventListener: (
+    type: string,
+    listener: (event: { data: { subarray: () => Uint8Array } }) => void
+  ) => void
 }
 
 class PipeStream extends AbstractMessageStream {

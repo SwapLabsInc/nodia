@@ -9,17 +9,30 @@ import { startRelay } from '../../src/access/relay/server'
 import { actor, network } from './network'
 
 const app = 'https://app.example'
-const code = (expected: string) => (error: unknown) => error instanceof AccessFault && error.code === expected
+const code = (expected: string) => (error: unknown) =>
+  error instanceof AccessFault && error.code === expected
 const url = (relay: { port: number }) => `http://127.0.0.1:${relay.port}/`
 
-async function setup(t: { after: (f: () => unknown) => void }, options: { websocket?: boolean; wedgeMs?: number } = {}) {
+async function setup(
+  t: { after: (f: () => unknown) => void },
+  options: { websocket?: boolean; wedgeMs?: number } = {}
+) {
   const relay = await startRelay({ origins: [app], ...options })
   t.after(() => relay.close())
   const net = await network([url(relay)])
   const links: { close: () => void }[] = []
   t.after(() => links.forEach((l) => l.close()))
-  async function join(who: Awaited<ReturnType<typeof actor>>, role: 'node' | 'device' | 'owner', extra: Partial<RelayOptions> = {}) {
-    const link = await connectRelay({ url: url(relay), identity: who.me, ticket: await net.ticket(who.me.key, role), ...extra })
+  async function join(
+    who: Awaited<ReturnType<typeof actor>>,
+    role: 'node' | 'device' | 'owner',
+    extra: Partial<RelayOptions> = {}
+  ) {
+    const link = await connectRelay({
+      url: url(relay),
+      identity: who.me,
+      ticket: await net.ticket(who.me.key, role),
+      ...extra
+    })
     links.push(link)
     return link
   }
@@ -31,9 +44,12 @@ const echo = (who: Awaited<ReturnType<typeof actor>>) => (pipe: Pipe) =>
     welcome: { software: 'test' },
     callers: () => ['inventory'],
     handlers: { 'directory.version': () => ({ epoch: 1, revision: 1 }) }
-  })).then((channel) => {
-    for (let i = 0; i < 40; i++) channel.data(1, i, new Uint8Array(50_000).fill(i))
-  }, () => {})
+  })).then(
+    (channel) => {
+      for (let i = 0; i < 40; i++) channel.data(1, i, new Uint8Array(50_000).fill(i))
+    },
+    () => {}
+  )
 
 for (const websocket of [true, false])
   test(`a device finds a live host and exchanges data over ${websocket ? 'WebSocket' : 'HTTP when upgrades are blocked'}`, async (t) => {
@@ -43,7 +59,10 @@ for (const websocket of [true, false])
     const link = await join(phone, 'device')
     assert.equal(link.transport.kind, websocket ? 'websocket' : 'http')
     assert.deepEqual(await link.peers(), [{ peer: host.me.key, role: 'node' }])
-    const channel = await connect(await link.open(host.me.key), phone.me, { surface: 'runtime', audience: host.me.key })
+    const channel = await connect(await link.open(host.me.key), phone.me, {
+      surface: 'runtime',
+      audience: host.me.key
+    })
     let expected = 0
     const all = Promise.withResolvers<void>()
     channel.ondata = (_stream, cursor, bytes) => {
@@ -61,7 +80,12 @@ test('routes come back from host registrations alone after a relay restart', asy
   const first = await startRelay({ origins: [app] })
   const net = await network([url(first)])
   const [phone, host] = await Promise.all([actor(), actor()])
-  const hosting = { url: url(first), identity: host.me, ticket: await net.ticket(host.me.key, 'node'), incoming: echo(host) }
+  const hosting = {
+    url: url(first),
+    identity: host.me,
+    ticket: await net.ticket(host.me.key, 'node'),
+    incoming: echo(host)
+  }
   const gone = Promise.withResolvers<string>()
   const link = await connectRelay(hosting)
   link.onclose = gone.resolve
@@ -69,7 +93,11 @@ test('routes come back from host registrations alone after a relay restart', asy
   await gone.promise
   const second = await startRelay({ origins: [app], port: first.port })
   t.after(() => second.close())
-  const device = await connectRelay({ url: url(second), identity: phone.me, ticket: await net.ticket(phone.me.key, 'device') })
+  const device = await connectRelay({
+    url: url(second),
+    identity: phone.me,
+    ticket: await net.ticket(phone.me.key, 'device')
+  })
   assert.deepEqual(await device.peers(), [])
   const back = await connectRelay(hosting)
   assert.equal((await device.peers()).length, 1)
@@ -83,15 +111,32 @@ test('the relay refuses forged, expired, borrowed and revoked registrations', as
   const base = { url: url(relay), transport: 'websocket' as const }
   const mine = await net.ticket(phone.me.key, 'device')
   // Holding a copy of a ticket is not enough.
-  await assert.rejects(connectRelay({ ...base, identity: thief.me, ticket: mine }), code('unauthorized'))
-  await assert.rejects(connectRelay({ ...base, identity: phone.me, ticket: await net.ticket(phone.me.key, 'device', Date.now() - 1) }), code('expired'))
+  await assert.rejects(
+    connectRelay({ ...base, identity: thief.me, ticket: mine }),
+    code('unauthorized')
+  )
+  await assert.rejects(
+    connectRelay({
+      ...base,
+      identity: phone.me,
+      ticket: await net.ticket(phone.me.key, 'device', Date.now() - 1)
+    }),
+    code('expired')
+  )
   const foreign = await network([])
   const forged = { ...(await foreign.ticket(phone.me.key, 'device')) }
   forged.body = forged.body.replace(foreign.route, net.route)
-  await assert.rejects(connectRelay({ ...base, identity: phone.me, ticket: forged }), code('unauthorized'))
+  await assert.rejects(
+    connectRelay({ ...base, identity: phone.me, ticket: forged }),
+    code('unauthorized')
+  )
   // Another network cannot see or reach these hosts.
   await join(host, 'node')
-  const outsider = await connectRelay({ ...base, identity: thief.me, ticket: await foreign.ticket(thief.me.key, 'device') })
+  const outsider = await connectRelay({
+    ...base,
+    identity: thief.me,
+    ticket: await foreign.ticket(thief.me.key, 'device')
+  })
   assert.deepEqual(await outsider.peers(), [])
   await assert.rejects(outsider.open(host.me.key), code('unavailable'))
   outsider.close()
@@ -118,11 +163,18 @@ test('a pairing mailbox admits a candidate to its owner only, and a bounded numb
   const received: string[] = []
   await join(net.owner, 'owner', {
     mailbox,
-    incoming: (pipe, role) => pipe.read((bytes) => received.push(role + ':' + text(bytes)), () => {})
+    incoming: (pipe, role) =>
+      pipe.read(
+        (bytes) => received.push(role + ':' + text(bytes)),
+        () => {}
+      )
   })
   await join(await actor(), 'node')
   const base = { url: url(relay), identity: candidate.me, transport: 'websocket' as const }
-  await assert.rejects(connectRelay({ ...base, mailbox: 'mb-' + toBase64(random(16)) }), code('unavailable'))
+  await assert.rejects(
+    connectRelay({ ...base, mailbox: 'mb-' + toBase64(random(16)) }),
+    code('unavailable')
+  )
   const link = await connectRelay({ ...base, mailbox })
   const pipe = await link.open()
   pipe.send(utf8('hi'))
@@ -130,7 +182,13 @@ test('a pairing mailbox admits a candidate to its owner only, and a bounded numb
   assert.deepEqual(received, ['candidate:hi'])
   await assert.rejects(link.open(net.owner.me.key), code('unavailable'))
   let opened = 1
-  while (await link.open().then(() => true, () => false)) opened++
+  while (
+    await link.open().then(
+      () => true,
+      () => false
+    )
+  )
+    opened++
   assert.equal(opened, 12)
   link.close()
 })
@@ -140,7 +198,9 @@ test('pages act as devices from the trusted origin and nowhere else', async (t) 
   const { WebSocket: Socket } = await import('ws')
   const status = (origin?: string) =>
     new Promise<number>((resolve) => {
-      const ws = new Socket(url(relay).replace('http', 'ws') + 'v1/connect', 'nodia.relay.1', { origin })
+      const ws = new Socket(url(relay).replace('http', 'ws') + 'v1/connect', 'nodia.relay.1', {
+        origin
+      })
       ws.on('open', () => (ws.close(), resolve(101)))
       ws.on('unexpected-response', (_q, r) => resolve(r.statusCode ?? 0))
       ws.on('error', () => {})
@@ -148,13 +208,19 @@ test('pages act as devices from the trusted origin and nowhere else', async (t) 
   assert.equal(await status(app), 101)
   assert.equal(await status('https://evil.example'), 403)
   assert.equal(await status(), 101)
-  const cors = await fetch(url(relay) + 'v1/session', { method: 'POST', body: '{}', headers: { origin: 'https://evil.example' } })
+  const cors = await fetch(url(relay) + 'v1/session', {
+    method: 'POST',
+    body: '{}',
+    headers: { origin: 'https://evil.example' }
+  })
   assert.equal(cors.status, 403)
   // A page that stole a host ticket still cannot become a host.
   const host = await actor()
   const ticket = await net.ticket(host.me.key, 'node')
   const reply = await new Promise<string>((resolve) => {
-    const ws = new Socket(url(relay).replace('http', 'ws') + 'v1/connect', 'nodia.relay.1', { origin: app })
+    const ws = new Socket(url(relay).replace('http', 'ws') + 'v1/connect', 'nodia.relay.1', {
+      origin: app
+    })
     ws.on('message', (data) => {
       const message = JSON.parse(String(data))
       if (message.t === 'challenge') ws.send(JSON.stringify({ t: 'hello', ticket }))
@@ -167,7 +233,13 @@ test('pages act as devices from the trusted origin and nowhere else', async (t) 
 test('a peer that stops reading is dropped without stalling another', async (t) => {
   const { relay, net, join } = await setup(t, { wedgeMs: 1000 })
   const [stuck, healthy, phone] = await Promise.all([actor(), actor(), actor()])
-  await join(healthy, 'node', { incoming: (pipe) => pipe.read((b) => pipe.send(b), () => {}) })
+  await join(healthy, 'node', {
+    incoming: (pipe) =>
+      pipe.read(
+        (b) => pipe.send(b),
+        () => {}
+      )
+  })
   // A raw socket that registers and then never reads again.
   const { WebSocket: Socket } = await import('ws')
   const { sign } = await import('../../src/access/protocol/signed')
@@ -179,8 +251,14 @@ test('a peer that stops reading is dropped without stalling another', async (t) 
       const m = JSON.parse(String(data))
       if (m.t === 'welcome') return resolve()
       if (m.t !== 'challenge') return
-      const proof = await sign('relay-proof', { nonce: m.nonce, relay: `127.0.0.1:${relay.port}`, binding: net.route }, stuck.me)
-      raw.send(JSON.stringify({ t: 'hello', ticket: await net.ticket(stuck.me.key, 'node'), proof }))
+      const proof = await sign(
+        'relay-proof',
+        { nonce: m.nonce, relay: `127.0.0.1:${relay.port}`, binding: net.route },
+        stuck.me
+      )
+      raw.send(
+        JSON.stringify({ t: 'hello', ticket: await net.ticket(stuck.me.key, 'node'), proof })
+      )
     })
   })
   raw.pause()
@@ -191,7 +269,12 @@ test('a peer that stops reading is dropped without stalling another', async (t) 
   const link = await join(phone, 'device')
   const good = await link.open(healthy.me.key)
   const started = Date.now()
-  const echoed = new Promise<string>((resolve) => good.read((b) => resolve(text(b)), () => {}))
+  const echoed = new Promise<string>((resolve) =>
+    good.read(
+      (b) => resolve(text(b)),
+      () => {}
+    )
+  )
   good.send(utf8('alive'))
   assert.equal(await echoed, 'alive')
   assert.ok(Date.now() - started < 1000)
