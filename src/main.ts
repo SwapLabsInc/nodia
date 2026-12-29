@@ -3,39 +3,38 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { text } from 'node:stream/consumers'
 import { id, localHub } from './hub'
 import { credentials, prepare, proxy } from './ssh'
 
 const root = join(homedir(), '.tether')
 const usage =
-  'tether doctor | create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME | orca'
+  'tether doctor | create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]'
 
 function quote(path: string) {
   if (/[\r\n%]/.test(path)) throw new Error('Unsupported path in SSH proxy')
   return "'" + path.replaceAll("'", "'\\''") + "'"
 }
 
-async function main([command, arg]: string[]) {
-  if (!command || command === '--help') return console.log(usage)
-  if (command === 'proxy') return proxy(id(arg))
-  if (command === 'doctor') {
+async function main([mode, arg, ...options]: string[]) {
+  if (!mode || mode === '--help') return console.log(usage)
+  if (mode === 'proxy') return proxy(id(arg))
+  if (mode === 'doctor') {
     credentials()
     await localHub().doctor()
     return console.log(
       'Local hub and Tenki registration found. Base image and cloud access are unverified.'
     )
   }
-  const orca = command === 'orca'
-  const mode = orca ? process.env.ORCA_VM_MODE : command
-  if (!mode || !['create', 'pause', 'suspend', 'resume', 'destroy', 'ssh'].includes(mode))
-    throw new Error(usage)
-  const instance = orca ? process.env.ORCA_VM_INSTANCE_ID : id(arg)
-  if (!instance) throw new Error('Missing workspace instance')
-  const hash = createHash('sha256')
-    .update(JSON.stringify([orca, instance]))
-    .digest('hex')
-    .slice(0, 24)
+  if (!['create', 'pause', 'resume', 'destroy', 'ssh'].includes(mode)) throw new Error(usage)
+  let expected: { boxId: string; sandboxId: string } | undefined
+  if (options.length) {
+    if (mode === 'create' || options.length !== 2 || options[0] !== '--expect')
+      throw new Error(usage)
+    const [box, sandbox, ...extra] = options[1].split('.')
+    if (extra.length) throw new Error('Invalid workspace ID')
+    expected = { boxId: id(box), sandboxId: id(sandbox) }
+  }
+  const hash = createHash('sha256').update(id(arg)).digest('hex').slice(0, 24)
   const name = 'tether-' + hash
   const dir = join(root, name)
   const key = join(dir, 'identity')
@@ -43,22 +42,20 @@ async function main([command, arg]: string[]) {
   const prefix = [process.execPath, process.argv[1]].map(quote).join(' ')
   function target(sandboxId: string) {
     return {
-      label: name,
       host:
         'tether-' + createHash('sha256').update(sandboxId).digest('hex').slice(0, 24) + '.invalid',
       port: 22,
-      username: 'tenki',
+      user: 'tenki',
       identityFile: key,
-      identitiesOnly: true,
       proxyCommand: `${prefix} proxy ${id(sandboxId)}`
     }
   }
   function ready(boxId: string, sandboxId: string) {
     console.log(
       JSON.stringify({
-        schemaVersion: 1,
-        connection: { type: 'ssh', projectRoot: '/workspace', target: target(sandboxId) },
-        userData: { boxId, sandboxId }
+        id: boxId + '.' + sandboxId,
+        directory: '/workspace',
+        ssh: target(sandboxId)
       })
     )
   }
@@ -104,16 +101,8 @@ async function main([command, arg]: string[]) {
       throw new Error('Job still running: ' + jobId)
   }
 
-  const payload = orca ? JSON.parse(await text(process.stdin)) : undefined
-  if (
-    orca &&
-    (payload.schemaVersion !== 1 || payload.mode !== mode || payload.instanceId !== instance)
-  ) {
-    throw new Error('Mismatched Orca lifecycle request')
-  }
-  const expected = payload?.recipeResult?.userData
   if (mode === 'destroy' && !existsSync(dir)) {
-    if (expected && (await hub.exists(id(expected.boxId)))) {
+    if (expected && (await hub.exists(expected.boxId))) {
       throw new Error('Missing local state. Check AgentBox before destroying box ' + expected.boxId)
     }
     return
@@ -127,7 +116,7 @@ async function main([command, arg]: string[]) {
   const boxId = id(saved.boxId)
   const sandboxId = id(saved.sandboxId)
   if (expected && (expected.boxId !== boxId || expected.sandboxId !== sandboxId))
-    throw new Error('Stale Orca instance')
+    throw new Error('Stale workspace ID')
   if (mode === 'destroy' && !(await hub.exists(boxId)))
     return rmSync(dir, { recursive: true, force: true })
   if ((await hub.box(boxId)) !== sandboxId) throw new Error('AgentBox sandbox changed')
