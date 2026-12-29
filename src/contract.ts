@@ -1,3 +1,4 @@
+import { accessRequests } from './access/contract'
 import { portableRequests } from './workspaces/schema'
 import { z } from 'zod'
 export const refSchema = z.string().regex(/^cp-[a-f0-9]{32}$/)
@@ -41,6 +42,7 @@ const borrowing = z.strictObject({
 })
 export const request = z.discriminatedUnion('method', [
   ...portableRequests,
+  ...accessRequests,
   z.strictObject({
     method: z.literal('setup.updateRelay'),
     approval: z.string().regex(/^[a-f0-9]{64}$/),

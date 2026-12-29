@@ -32,10 +32,14 @@ import { machineName, workspaceId, quote } from './identity'
 import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
 
+import { accessCli, accessUsage } from './access/owner'
 import { cli, standalone, usage as standaloneUsage } from './workspaces/cli'
 
 const root = join(homedir(), '.nodia')
 const usage = `${standaloneUsage}
+
+Phone access
+${accessUsage}
 
 Luxor and integration commands
 nodia rpc (one v1 request on stdin)
@@ -50,6 +54,7 @@ nodia fleet [--stdin] | attach MACHINE --expect ID`
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
   if (standalone(mode, arg, options[0])) return cli(mode, process.argv.slice(3))
+  if (['pair', 'devices', 'access', 'agent'].includes(mode)) return accessCli(mode, process.argv.slice(3))
   if (mode === 'maintain-cache') return maintain(arg, options[0])
   if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)

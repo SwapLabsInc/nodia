@@ -1,11 +1,12 @@
 import { build } from 'esbuild'
 import { z } from 'zod'
-import { chmod, readFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
-const outfile = resolve(process.argv[2] || resolve(root, 'dist'), 'nodia.cjs')
+const outdir = resolve(process.argv[2] || resolve(root, 'dist'))
+const outfile = resolve(outdir, 'nodia.cjs')
 const image = process.argv[3]
   ? z
       .strictObject({
@@ -28,12 +29,29 @@ const hook = await build({
   packages: 'external',
   write: false
 })
+const program = {
+  absWorkingDir: root,
+  platform: 'node',
+  target: 'node22',
+  format: 'cjs',
+  bundle: true,
+  minifySyntax: true,
+  minifyWhitespace: true,
+  legalComments: 'none'
+}
+const runtime = await build({
+  ...program,
+  entryPoints: [resolve(root, 'src/access/runtime/main.ts')],
+  write: false
+})
 await build({
   define: {
     NODIA_GIT_SHIM: JSON.stringify(await readFile(resolve(root, 'src/git-shim.sh'), 'utf8')),
     NODIA_IMAGE_STEPS: JSON.stringify(steps),
     NODIA_RELEASE_IMAGE: JSON.stringify(image),
-    NODIA_SEED_MODULE: JSON.stringify(hook.outputFiles[0].text)
+    NODIA_SEED_MODULE: JSON.stringify(hook.outputFiles[0].text),
+    // The CLI ships as one file, so the guest program travels inside it.
+    NODIA_RUNTIME: JSON.stringify(runtime.outputFiles[0].text)
   },
   absWorkingDir: root,
   entryPoints: [resolve(root, 'src/main.ts')],
@@ -46,3 +64,31 @@ await build({
 })
 await chmod(outfile, 0o755)
 console.log(outfile)
+
+// Embedders such as Orca pass an output directory and only need the CLI above.
+if (!process.argv[2]) {
+  await build({
+    ...program,
+    entryPoints: {
+      'nodia-relay': resolve(root, 'src/access/relay/main.ts'),
+      'nodia-authority': resolve(root, 'src/access/authority/main.ts')
+    },
+    outdir,
+    outExtension: { '.js': '.cjs' }
+  })
+  const app = resolve(outdir, 'mobile')
+  await mkdir(app, { recursive: true })
+  await build({
+    absWorkingDir: root,
+    entryPoints: { app: resolve(root, 'apps/mobile/src/main.ts') },
+    outdir: app,
+    platform: 'browser',
+    target: 'es2022',
+    format: 'esm',
+    bundle: true,
+    minify: true,
+    legalComments: 'linked'
+  })
+  await cp(resolve(root, 'apps/mobile/index.html'), resolve(app, 'index.html'))
+  console.log(app)
+}

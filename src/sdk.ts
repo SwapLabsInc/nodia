@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline'
 import { execFile } from 'node:child_process'
 import { z } from 'zod'
+import { accessResults } from './access/contract'
 import { portableResults } from './workspaces/schema'
 import { request, refSchema } from './contract'
 import type { capabilities, onboard } from './setup'
@@ -39,6 +40,7 @@ const auth = z.object({
 })
 const schemas = {
   ...portableResults,
+  ...accessResults,
   'workspace.create': connection,
   'workspace.restore': connection,
   'workspace.connect': connection,

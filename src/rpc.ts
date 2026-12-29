@@ -1,4 +1,5 @@
 import { launchSetup, configureAcceleration, updateRelay } from './launch'
+import { access } from './access/owner'
 import { portable } from './workspaces/service'
 import { request, type Login } from './contract'
 import { z } from 'zod'
@@ -31,6 +32,18 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
     case 'portable.resume':
     case 'portable.destroy':
       return portable(r)
+    case 'access.capabilities':
+    case 'access.pair.start':
+    case 'access.pair.status':
+    case 'access.pair.approve':
+    case 'access.pair.cancel':
+    case 'access.devices.list':
+    case 'access.devices.revoke':
+    case 'access.list':
+    case 'access.enroll':
+    case 'access.sync':
+    case 'access.disable':
+      return access(r)
     case 'capabilities':
       return capabilities()
     case 'workspace.identify':
@@ -146,6 +159,10 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
     readOnly = [
       'providers.list',
       'portable.list',
+      'access.capabilities',
+      'access.pair.status',
+      'access.devices.list',
+      'access.list',
       'capabilities',
       'setup.status',
       'workspace.list',

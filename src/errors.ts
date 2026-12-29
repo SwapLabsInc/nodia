@@ -32,6 +32,9 @@ const remedies = {
   incomplete:
     'Creation or setup was interrupted. Inspect the workspace before cleanup. Setup will not be replayed.',
   pending: 'Check AgentBox jobs and Luxor before retrying.',
+  access: 'Phone access is unavailable. Run nodia access status.',
+  invitation: 'This invitation expired or was already used. Start pairing again.',
+  verification: 'The codes do not match. Cancel, then start pairing again.',
   busy: 'Wait for the current workspace operation to finish.',
   failed: 'Check setup status and workspace inventory before retrying.'
 }
