@@ -9,7 +9,7 @@ import { credentials } from './auth'
 import { onboard } from './setup'
 
 const root = join(homedir(), '.nodia')
-const usage = `nodia status [--json] | doctor | login tenki [--token-stdin] | logout tenki [--stop-hub]
+const usage = `nodia status [--json] | doctor | login tenki [--browser | --token-stdin] [--stop-hub] | logout tenki [--stop-hub]
 nodia setup [--token-stdin] [--accept-plugin] [--prepare] [--json]
 nodia create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]`
 

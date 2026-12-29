@@ -1,10 +1,11 @@
 import { homedir } from 'node:os'
-import { LuxorSandbox, SnapshotNotFoundError } from '@tenkicloud/sandbox'
+import { LuxorSandbox, SnapshotNotFoundError, UnauthorizedError } from '@tenkicloud/sandbox'
 import { spawnSync } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { agentHome, promptKey, readCredential, removeCredential, saveCredential } from './auth'
+import { browserKey } from './luxor'
 import { hubState, prepareImage, snapshotId, startHub, stopManagedHub } from './runtime'
 
 type Account = ReturnType<typeof readCredential>
@@ -30,8 +31,12 @@ async function verify(key?: string) {
       if (error instanceof SnapshotNotFoundError) return { tenki: 'verified', image: 'missing' }
       return { tenki: 'verified', image: 'unavailable' }
     }
-  } catch {
-    return { tenki: 'unverified', image: 'unchecked' }
+  } catch (error) {
+    return {
+      tenki: 'unverified',
+      image: 'unchecked',
+      reauthRequired: error instanceof UnauthorizedError
+    }
   } finally {
     clearTimeout(deadline)
     client?.close()
@@ -84,7 +89,7 @@ export async function onboard(mode: string, args: string[]) {
   const flags = new Set(args)
   const allowed: Record<string, string[]> = {
     setup: ['--json', '--accept-plugin', '--prepare', '--token-stdin'],
-    login: ['--json', '--token-stdin'],
+    login: ['--json', '--token-stdin', '--browser', '--stop-hub'],
     logout: ['--json', '--stop-hub'],
     status: ['--json'],
     doctor: ['--json']
@@ -95,6 +100,8 @@ export async function onboard(mode: string, args: string[]) {
     throw new Error('Unsupported option. Run nodia --help.')
   const json = flags.has('--json')
   const pipe = flags.has('--token-stdin')
+  const browser = flags.has('--browser')
+  if (browser && pipe) throw new Error('Choose --browser or --token-stdin.')
   const setup = mode === 'setup'
   let account = readCredential()
   if (mode === 'logout') {
@@ -117,12 +124,25 @@ export async function onboard(mode: string, args: string[]) {
       throw new Error(
         'Remove the existing environment or AgentBox token before saving a different key.'
       )
-    if ((await hubState()) !== 'stopped')
+    const hub = await hubState()
+    const disconnect = hub === 'managed' && flags.has('--stop-hub') && account.source === 'keychain'
+    if (hub !== 'stopped' && !disconnect)
       throw new Error('Stop the running AgentBox hub before changing its key.')
-    const key = await promptKey(pipe)
+    if (browser && !json)
+      console.error('Opening Luxor in your browser. Sign in and choose a workspace…')
+    const key = browser ? await browserKey() : await promptKey(pipe)
     if (!/^(lx|tk)_[A-Za-z0-9_.=-]{1,512}$/.test(key) || (await verify(key)).tenki !== 'verified') {
       throw new Error('Could not verify the key. Check the Luxor API key and network connection.')
     }
+    // Browser approval can take minutes. Never replace a newer login or stop an unrelated hub.
+    const current = readCredential()
+    if (
+      current.key !== account.key ||
+      current.source !== account.source ||
+      (await hubState()) !== hub
+    )
+      throw new Error('The login or hub changed during sign-in. Check status and try again.')
+    if (disconnect) await stopManagedHub()
     saveCredential(key)
     account = { source: 'keychain', key }
   }
@@ -159,7 +179,13 @@ export async function onboard(mode: string, args: string[]) {
     console.log(
       `GitHub CLI: ${result.github ? 'connected' : 'not detected'}\nAgentBox backups: Claude ${result.claude ? 'found' : 'not found'}, Codex ${result.codex ? 'found' : 'not found'}`
     )
-    if (mode !== 'logout' && !result.ready)
+    if ('reauthRequired' in result && result.reauthRequired) {
+      console.log(
+        result.source === 'keychain'
+          ? 'Login expired or revoked. Run nodia login tenki --browser. Add --stop-hub to disconnect a managed hub.'
+          : 'Update the rejected key in your environment or AgentBox settings.'
+      )
+    } else if (mode !== 'logout' && !result.ready)
       console.log(
         result.image === 'missing'
           ? 'Run nodia setup --prepare to build the cloud image. Charges may apply.'

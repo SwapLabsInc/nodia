@@ -19,17 +19,26 @@ Keep the resulting `nodia.cjs` and Node available for SSH reconnects.
 
 ## Connect Tenki
 
-Use a trusted computer and project. Get a [Luxor Sandbox API key](https://luxor.ai/docs/account/api-keys).
+Use a trusted computer and project.
 Have Node 24, npm and OpenSSH available. On Linux you also need Secret Service and
 `secret-tool` (libsecret-tools) to save a login. On macOS Nodia uses Keychain.
 
 ```sh
+node dist/nodia.cjs login tenki --browser
 node dist/nodia.cjs setup
 node dist/nodia.cjs status --json
 ```
 
-Setup asks for approval, then prompts for a hidden key if needed. Nodia checks it
-against the Luxor usage API before saving it. With no running hub it installs
+On Apple silicon macOS or Linux x64 with xdg-open, browser sign-in downloads
+the [Luxor CLI](https://luxor.ai/docs/sandbox/cli) v2.34.0 into `~/.nodia` and
+checks its SHA-256 before use. Approve the workspace in your browser within
+three minutes. Nodia uses a temporary CLI profile, verifies the resulting
+30-day key against Luxor and saves it in the system keychain. Your regular
+Luxor CLI login stays separate. For headless use or other supported machines,
+omit `--browser` and enter a [Luxor Sandbox API key](https://luxor.ai/docs/account/api-keys)
+at the hidden prompt.
+
+Setup asks for approval and prompts for a key if needed. With no running hub it installs
 [AgentBox](https://agent-box.sh/docs/api) 0.38.0 and the
 [Luxor provider](https://github.com/LuxorLabs/tenki-agentbox-provider) 0.3.1
 under `~/.nodia/runtime`, registers the plugin in your local AgentBox profile
@@ -54,15 +63,19 @@ node dist/nodia.cjs doctor
   `doctor` exits nonzero if required checks fail. Check your dashboard before retrying
   an interrupted preparation or an unverified snapshot.
 - `login tenki` saves a key without installing software. Stop an existing hub before
-  switching accounts. Existing AgentBox token settings in the environment or
+  switching accounts. If status reports `reauthRequired: true` for a keychain login,
+  sign in again to the same workspace. Add `--stop-hub` to disconnect a managed
+  hub after the new key is verified, then rerun setup. A network error alone
+  does not trigger renewal. Existing AgentBox token settings in the environment or
   `~/.agentbox/secrets.env` take precedence over the keychain. An independently
   started hub must already have matching credentials and the provider configured.
 - `logout tenki --stop-hub` disconnects the Nodia-managed hub and deletes the stored
   login. This can interrupt other users. It does not delete VMs, revoke the API key,
   or sign out a separately configured hub. Destroy workspaces first.
 - For integration, launch the built CLI from a trusted location. After explicit user
-  approval, run `setup --accept-plugin --token-stdin --json` with the key on stdin.
-  Omit `--token-stdin` for existing logins. Request `setup --accept-plugin --prepare --json`
+  approval, run `login tenki --browser --json` or `login tenki --token-stdin --json`
+  with the manual key on stdin. Run `setup --accept-plugin --json` after plugin
+  approval. Request `setup --accept-plugin --prepare --json`
   separately after explaining charges. Do not log input or put the key in arguments.
 
 AgentBox clones the project into `/workspace` and can include local edits.
