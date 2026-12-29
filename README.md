@@ -53,6 +53,11 @@ Setup passes the key to the hub through its environment. The hub stays running
 when the CLI exits. The default port is 8787. If you changed it in AgentBox,
 set `AGENTBOX_RELAY_PORT` to the same port.
 
+The Luxor provider requires the `tenki` guest account. Nodia applies a checksum-guarded
+compatibility patch to its own provider 0.3.1 installation so new builders request
+Luxor base v1. The v2 default uses `sandbox`. This leaves workspace defaults,
+explicit registry images and existing snapshots unchanged.
+
 **Paid step.** If the base image is missing, run the following only after
 reviewing your account and agent configuration. Preparation can start a billable
 builder and copy local agent settings, plugins, MCP configuration and skills into

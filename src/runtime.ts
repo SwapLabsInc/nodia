@@ -1,6 +1,15 @@
 import { Fault } from './errors'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { agentHome } from './auth'
@@ -111,11 +120,36 @@ function installed(pkg: string, version: string) {
   return existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).version === version
 }
 
+// Provider 0.3.1 requires the tenki account. Its BASE_IMAGE option selects a registry
+// ref, so only change the default builder request until upstream supports fromBaseImage.
+function pinBuilderBase() {
+  const entry = join(plugin, 'dist', 'index.js')
+  const source = readFileSync(entry, 'utf8')
+  const original = '...baseImage ? { image: baseImage } : {},'
+  const pinned = '...baseImage ? { image: baseImage } : { fromBaseImage: "v1" },'
+  const upstream = source.replace(pinned, original)
+  if (
+    createHash('sha256').update(upstream).digest('hex') !==
+    '0a0fc2a4852ba534862109153d91bd97b3f51eea305384accc121c13861485f2'
+  ) {
+    throw new Fault('provider', 'Unexpected Luxor provider build. Check the Nodia runtime.')
+  }
+  if (source !== upstream) return
+  const tmp = entry + '.' + randomUUID()
+  try {
+    writeFileSync(tmp, upstream.replace(original, pinned), { flag: 'wx', mode: 0o600 })
+    renameSync(tmp, entry)
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+}
+
 function install(node: string) {
   mkdirSync(runtime, { recursive: true, mode: 0o700 })
   if (
     !installed('@madarco/agentbox', '0.38.0') ||
-    !installed('@luxorai/agentbox-provider', '0.3.1')
+    !installed('@luxorai/agentbox-provider', '0.3.1') ||
+    !installed('@tenkicloud/sandbox', '1.15.0')
   ) {
     run(
       node,
@@ -129,12 +163,14 @@ function install(node: string) {
         '--no-fund',
         '--save-exact',
         '@madarco/agentbox@0.38.0',
-        '@luxorai/agentbox-provider@0.3.1'
+        '@luxorai/agentbox-provider@0.3.1',
+        '@tenkicloud/sandbox@1.15.0'
       ],
       'Could not install AgentBox. Check npm and network access, then retry.',
       300000
     )
   }
+  pinBuilderBase()
   writeFileSync(
     launcher,
     "process.env.AGENTBOX_HUB_HOST = '127.0.0.1'\nawait import('./node_modules/@madarco/agentbox/runtime/hub/apps/hub/server.js')\n",
