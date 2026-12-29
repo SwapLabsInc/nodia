@@ -300,9 +300,11 @@ async function acknowledge(node: string, revision: number) {
   })
 }
 
+// Returns the runtimes that are registered with the relay right now.
 async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
+  const online = new Set<string>()
   const state = read()
-  if (!state.relay || !waiting.size) return
+  if (!state.relay || !state.nodes.length) return online
   const { owner, routing } = await ownerKeys()
   const routes = await ticketsFor(
     owner.key,
@@ -313,13 +315,14 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
     Date.now() + 10 * 60_000
   )
   for (const { relay, ticket, denials } of routes) {
-    if (!waiting.size) return
     const link = await connectRelay({ url: relay, identity: owner, ticket, denials }).catch(
       () => undefined
     )
     if (!link) continue
     try {
-      const peers = (await link.peers()).filter((p) => waiting.has(p.peer))
+      const all = await link.peers()
+      for (const { peer } of all) online.add(peer)
+      const peers = all.filter((p) => waiting.has(p.peer))
       for (const { peer, role } of peers) {
         const hello = { audience: peer, network: state.network }
         try {
@@ -347,6 +350,7 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
       link.close()
     }
   }
+  return online
 }
 
 const problem = (error: unknown) =>
@@ -432,10 +436,11 @@ async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
       .map((n) => n.key)
   )
   if (authority && authority.acknowledged < published) waiting.add(authority.key)
-  await overRelay(snapshot, waiting)
+  const online = await overRelay(snapshot, waiting)
   for (const node of active(read())) {
     const candidate = guests.get(node.workspace)
-    if (!waiting.has(node.key) || !candidate?.running) continue
+    // A restarted container or machine has lost its runtime process. Delivering starts it again.
+    if (!candidate?.running || (online.has(node.key) && !waiting.has(node.key))) continue
     const { workspace, incarnation, generation } = node
     try {
       const { revision } = await deliver(

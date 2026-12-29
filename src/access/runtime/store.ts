@@ -118,6 +118,7 @@ export class Clock {
     return this.highest
   }
   save() {
+    this.highest = Math.max(this.highest, Date.now())
     durable(this.path, String(this.highest))
     this.written = this.highest
   }

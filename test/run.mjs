@@ -22,7 +22,8 @@ try {
     entryPoints: {
       runtime: 'src/access/runtime/main.ts',
       authority: 'src/access/authority/main.ts',
-      cloud: 'test/access/fake-cloud.ts'
+      cloud: 'test/access/fake-cloud.ts',
+      relay: 'src/access/relay/main.ts'
     },
     outdir: out,
     outExtension: { '.js': '.cjs' },
@@ -72,6 +73,7 @@ try {
         ORCA_BACKGROUND_LAUNCH: '1',
         NODIA_TEST_RUNTIME: join(out, 'runtime.cjs'),
         NODIA_TEST_AUTHORITY: join(out, 'authority.cjs'),
+        NODIA_TEST_RELAY: join(out, 'relay.cjs'),
         NODIA_TEST_CLOUD: join(out, 'cloud.cjs'),
         NODIA_TEST_APP: join(out, 'mobile'),
         NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')
