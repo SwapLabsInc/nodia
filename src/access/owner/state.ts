@@ -88,7 +88,12 @@ const state = z.strictObject({
     })
   ),
   authority: z
-    .strictObject({ key, seal: key, direct: relayUrl.optional(), policies: z.array(wakePolicy) })
+    .strictObject({
+      key,
+      seal: key,
+      policies: z.array(wakePolicy),
+      acknowledged: z.number().int().nonnegative()
+    })
     .optional(),
   cold: relayUrl.optional()
 })

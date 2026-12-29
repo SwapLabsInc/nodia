@@ -33,6 +33,7 @@ import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
 
 import { accessCli, accessUsage } from './access/owner'
+import { takeBack } from './access/owner/authority'
 import { cli, standalone, usage as standaloneUsage } from './workspaces/cli'
 
 const root = join(homedir(), '.nodia')
@@ -119,6 +120,7 @@ async function workspace(input: WorkspaceCommand) {
       const hub = localHub()
       const dir = join(root, name)
       return exclusive(dir, async () => {
+        await takeBack(old)
         if (existsSync(dir)) {
           readLease(dir, expected.boxId, expected.sandboxId)
           const current = await hub.details(expected.boxId)
@@ -368,6 +370,8 @@ async function instance(
       }
       return rmSync(dir, { recursive: true, force: true })
     }
+    if (['pause', 'resume', 'destroy', 'checkpoint.create'].includes(mode))
+      await takeBack(boxId + '.' + sandboxId)
     if ((await hub.box(boxId)) !== sandboxId)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
     if (mode === 'checkpoint.create') return capture(hub, logical, name, boxId, sandboxId)

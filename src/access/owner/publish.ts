@@ -16,9 +16,11 @@ import {
   type Row,
   type Snapshot
 } from '../protocol/schema'
-import { sign } from '../protocol/signed'
 import { createSnapshot, forReader } from '../protocol/snapshot'
 import type { AccessResult } from '../contract'
+import { changeDelegations, delegations } from '../fence'
+import { wantedDelegations } from './authority'
+import { ticketsFor } from './tickets'
 import { discover, targetFor, type Candidate, type FleetReader, type Found } from './inventory'
 import {
   change,
@@ -84,6 +86,7 @@ export function enrollmentOf(state: State, found: Found): Enrollment[] {
 export function reconcile(state: State, found: Found) {
   const now = Date.now()
   const rows: Row[] = []
+  const delegated = new Set(delegations().map((d) => d.incarnation))
   for (const candidate of found.candidates) {
     const { workspace } = candidate
     const target = targetFor(state, candidate)
@@ -98,9 +101,14 @@ export function reconcile(state: State, found: Found) {
       ...state.bindings.filter((b) => b.workspace !== workspace),
       { ...target, instance: candidate.instance }
     ]
-    if (!included(state, workspace)) continue
+    if (!included(state, workspace)) {
+      if (state.rows.some((r) => r.workspace === workspace))
+        state.tombstones.push({ ...target, at: now, reason: 'excluded' })
+      continue
+    }
     const node = nodeFor(state, target)
-    const policy = state.authority?.policies.find((p) => p.workspace === workspace)
+    const held = delegated.has(target.incarnation)
+    const policy = held && state.authority?.policies.find((p) => p.workspace === workspace)
     const direct = state.direct[workspace]
     rows.push({
       ...target,
@@ -112,7 +120,7 @@ export function reconcile(state: State, found: Found) {
       observed: candidate.observed,
       capabilities: {
         attach: node !== undefined,
-        wake: policy?.wake === true,
+        wake: policy ? policy.wake : false,
         idle: policy ? 'independent' : candidate.provider === 'luxor' ? 'provider-deadline' : 'none'
       },
       note: candidate.note,
@@ -144,34 +152,6 @@ export function reconcile(state: State, found: Found) {
   state.tombstones = state.tombstones.slice(-limits.tombstones)
 }
 
-async function ticketsFor(
-  peer: string,
-  role: 'device' | 'node' | 'authority' | 'owner',
-  relay: string,
-  routing: Routing[],
-  state: State,
-  expiresAt: number
-): Promise<Route[]> {
-  return Promise.all(
-    routing.map(async ({ me, route }) => ({
-      relay,
-      ticket: await sign(
-        'route-ticket',
-        { route, peer, role, issuedAt: Date.now(), expiresAt },
-        me
-      ),
-      denials:
-        role === 'device' || !state.revoked.length
-          ? undefined
-          : await sign(
-              'route-denials',
-              { route, revision: state.denials, peers: state.revoked.map((r) => r.key) },
-              me
-            )
-    }))
-  )
-}
-
 // Signs one new revision if anything a peer can see has changed, or if access is due for renewal.
 export async function publish(force = false): Promise<Snapshot | undefined> {
   return locked('publish', async () => {
@@ -184,9 +164,10 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
     const visible = [
       people,
       nodes.map((n) => [n.key, n.incarnation]),
-      rows,
+      // When something was last looked at is not a change worth a new revision.
+      rows.map((r) => ({ ...r, observed: r.observed.value })),
       tombstones,
-      authority,
+      authority && [authority.key, authority.policies, delegations()],
       revoked,
       relay,
       cold,
@@ -225,10 +206,7 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
           rows: state.rows,
           tombstones: state.tombstones,
           routes: await route(d.key, 'device'),
-          authority: state.authority && {
-            key: state.authority.key,
-            direct: state.authority.direct
-          },
+          authority: state.authority && { key: state.authority.key },
           cold: state.cold ? { url: state.cold, token: d.coldToken } : undefined
         }
       })
@@ -278,11 +256,12 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
   })
 }
 function bindingsFor(state: State, until: number): Binding[] {
+  const held = new Set(delegations().map((d) => d.instance))
   return (state.authority?.policies ?? []).flatMap((policy) => {
     const row = state.rows.find((r) => r.workspace === policy.workspace && r.node)
     const bound = state.bindings.find((b) => b.workspace === policy.workspace)
     const [provider, instance] = bound?.instance.split('\0') ?? []
-    if (!row?.node || provider !== 'luxor' || !instance) return []
+    if (!row?.node || provider !== 'luxor' || !held.has(instance)) return []
     const { workspace, incarnation, generation } = row
     return [
       {
@@ -314,6 +293,8 @@ async function acknowledge(node: string, revision: number) {
         'rollback',
         'A workspace holds a newer directory than this computer. Its records were restored from an old backup. Run nodia access reset --confirm and pair again.'
       )
+    if (s.authority?.key === node)
+      s.authority.acknowledged = Math.max(s.authority.acknowledged, revision)
     const found = s.nodes.find((n) => n.key === node)
     if (found) found.acknowledged = Math.max(found.acknowledged, revision)
   })
@@ -338,9 +319,7 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
     )
     if (!link) continue
     try {
-      const peers = (await link.peers()).filter(
-        (p) => p.role === 'authority' || waiting.has(p.peer)
-      )
+      const peers = (await link.peers()).filter((p) => waiting.has(p.peer))
       for (const { peer, role } of peers) {
         const hello = { audience: peer, network: state.network }
         try {
@@ -424,11 +403,26 @@ export async function sync(options: SyncOptions = {}) {
       await change((s) => reconcile(s, found))
       const snapshot = await publish(options.force)
       if (snapshot) await distribute(snapshot, guests)
+      if (snapshot) await delegate(found, guests)
       const state = await change((s) => settleRevocations(s))
       return { enrollment: enrollmentOf(state, found), replication: replication(state) }
     },
     120_000
   )
+}
+// Hands leases over only to an authority that has just answered, and never leaves two writers.
+async function delegate(found: Found, guests: Map<string, Candidate>) {
+  const state = read()
+  const answered = state.authority && state.authority.acknowledged >= state.published
+  const wanted = wantedDelegations(state)
+  const current = delegations()
+  const same = (a: typeof current) =>
+    JSON.stringify(a.map((d) => [d.instance, d.incarnation]).sort())
+  if (!answered || same(wanted) === same(current)) return
+  await changeDelegations(() => wanted)
+  await change((s) => reconcile(s, found))
+  const snapshot = await publish()
+  if (snapshot) await distribute(snapshot, guests)
 }
 async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
   const { published, authority, cold, devices, network } = read()
@@ -437,7 +431,7 @@ async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
       .filter((n) => n.acknowledged < published)
       .map((n) => n.key)
   )
-  if (authority) waiting.add(authority.key)
+  if (authority && authority.acknowledged < published) waiting.add(authority.key)
   await overRelay(snapshot, waiting)
   for (const node of active(read())) {
     const candidate = guests.get(node.workspace)

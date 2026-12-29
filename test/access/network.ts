@@ -59,9 +59,10 @@ export async function network(relays: string[]) {
       revoked?: string[]
       epoch?: number
       expiresAt?: number
+      authority?: { key: string; seal: string; bindings: Payloads['authority']['bindings'] }
     }
   ): Promise<Snapshot> {
-    const { devices = [], nodes = [], revoked = [], epoch = 1 } = input
+    const { devices = [], nodes = [], revoked = [], epoch = 1, authority } = input
     const issuedAt = Date.now()
     const expiresAt = input.expiresAt ?? issuedAt + day
     const common = { network: id, epoch, revision, issuedAt }
@@ -102,7 +103,19 @@ export async function network(relays: string[]) {
           kind: 'node',
           ...common,
           target: n.target,
+          authority: authority?.key,
           routes: await routes(n.me.key, 'node')
+        }
+      })
+    if (authority)
+      audience.push({
+        to: authority.key,
+        seal: authority.seal,
+        payload: {
+          kind: 'authority',
+          ...common,
+          routes: await routes(authority.key, 'authority'),
+          bindings: authority.bindings
         }
       })
     return createSnapshot(
@@ -116,6 +129,7 @@ export async function network(relays: string[]) {
           until: d.until ?? expiresAt
         })),
         nodes: nodes.map((n) => n.me.key),
+        authority: authority?.key,
         revoked
       },
       audience

@@ -148,7 +148,8 @@ export function memberOf(manifest: Manifest, key: string, now: number) {
   if (manifest.revoked.includes(key)) throw new AccessFault('revoked')
   if (now >= manifest.expiresAt) throw new AccessFault('expired', 'The offline access window ended')
   if (key === manifest.signer) return { role: 'owner' as const }
-  if (manifest.nodes.includes(key)) return { role: 'node' as const }
+  // The authority replicates the directory like any runtime, and may do nothing else with one.
+  if (manifest.nodes.includes(key) || manifest.authority === key) return { role: 'node' as const }
   const device = manifest.devices.find((d) => d.key === key)
   if (!device) throw new AccessFault('unauthorized')
   if (now >= device.until) throw new AccessFault('expired', 'Access for this device ended')

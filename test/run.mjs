@@ -18,8 +18,13 @@ try {
   // The same guest program that build.mjs embeds in the CLI.
   await build({
     absWorkingDir: root,
-    entryPoints: ['src/access/runtime/main.ts'],
-    outfile: join(out, 'runtime.cjs'),
+    entryPoints: {
+      runtime: 'src/access/runtime/main.ts',
+      authority: 'src/access/authority/main.ts',
+      cloud: 'test/access/fake-cloud.ts'
+    },
+    outdir: out,
+    outExtension: { '.js': '.cjs' },
     platform: 'node',
     target: 'node22',
     format: 'cjs',
@@ -63,6 +68,8 @@ try {
         NODIA_ROOT: root,
         ORCA_BACKGROUND_LAUNCH: '1',
         NODIA_TEST_RUNTIME: join(out, 'runtime.cjs'),
+        NODIA_TEST_AUTHORITY: join(out, 'authority.cjs'),
+        NODIA_TEST_CLOUD: join(out, 'cloud.cjs'),
         NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')
       }
     }

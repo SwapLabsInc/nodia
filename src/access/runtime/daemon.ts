@@ -2,12 +2,13 @@ import { chmodSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { accept, connect, type Channel } from '../protocol/channel'
-import { limits, retryDelay } from '../protocol/limits'
+import { limits } from '../protocol/limits'
 import type { Pipe } from '../protocol/pipe'
-import { connectRelay, type RelayLink } from '../protocol/relay-client'
-import { AccessFault, snapshot, type Route } from '../protocol/schema'
+import type { RelayLink } from '../protocol/relay-client'
+import { AccessFault, snapshot } from '../protocol/schema'
 import { startRelay, type Relay } from '../relay/server'
 import { ActivityReporter, activityIntervals } from './activity'
+import { Links, routeOf } from '../local/links'
 import { LocalPeer } from '../local/peer'
 import { Replica } from './replica'
 import { Session } from './session'
@@ -19,8 +20,6 @@ const pulseMs = 2000
 const suspendedMs = 20_000
 const sweepMs = 30_000
 const repairMs = 15 * 60_000
-
-type Dialled = { route: Route; link?: RelayLink; attempt: number; stopped: boolean }
 
 export async function runDaemon(workspace: string, program: string) {
   const dir = directory(workspace)
@@ -35,16 +34,15 @@ export async function runDaemon(workspace: string, program: string) {
   const replica = await Replica.open(dir, saved)
   const terminals = new Terminals(dir, saved.cwd, program)
   const sessions = new Set<Session>()
-  const routes = new Map<string, Dialled>()
   const ending = Promise.withResolvers<number>()
   let direct: Relay | undefined
 
-  const live = () => [...routes.values()].find((d) => d.link)?.link
+  const links = new Links(replica.me, serve, () => void reconcile())
   const activity = new ActivityReporter(
     dir,
     replica,
     terminals,
-    live,
+    () => links.live()[0],
     process.env.NODIA_TEST_INTERVAL_MS
       ? {
           input: Number(process.env.NODIA_TEST_INTERVAL_MS),
@@ -62,7 +60,7 @@ export async function runDaemon(workspace: string, program: string) {
     steady = performance.now()
     if (elapsed < suspendedMs) return false
     // Sockets, grants and queued input from before the pause are not to be trusted now.
-    for (const dialled of routes.values()) dialled.link?.close('suspended')
+    links.reconnect('suspended')
     for (const session of [...sessions]) session.channel?.close('suspended')
     return true
   }
@@ -101,61 +99,10 @@ export async function runDaemon(workspace: string, program: string) {
   }
 
   function dial() {
-    const wanted = new Map((replica.mine?.routes ?? []).map((r) => [r.relay + routeOf(r), r]))
-    if (direct && replica.mine?.routes[0]) {
-      const { ticket, denials } = replica.mine.routes[0]
-      const relay = `http://127.0.0.1:${direct.port}/`
-      wanted.set('direct', { relay, ticket, denials })
-    }
-    for (const [id, dialled] of routes)
-      if (!wanted.has(id)) {
-        dialled.stopped = true
-        dialled.link?.close()
-        routes.delete(id)
-      }
-    for (const [id, route] of wanted) {
-      const existing = routes.get(id)
-      if (!existing) {
-        const dialled: Dialled = { route, attempt: 0, stopped: false }
-        routes.set(id, dialled)
-        void keep(dialled)
-      } else if (
-        existing.route.ticket.body !== route.ticket.body ||
-        existing.route.denials?.body !== route.denials?.body
-      ) {
-        existing.route = route
-        existing.link?.renew(route.ticket, route.denials)
-      }
-    }
+    const given = replica.mine?.routes ?? []
+    const own = direct && given[0] && { ...given[0], relay: `http://127.0.0.1:${direct.port}/` }
+    links.set(own ? [...given, own] : given)
   }
-  async function keep(dialled: Dialled) {
-    while (!dialled.stopped) {
-      try {
-        const { relay, ticket, denials } = dialled.route
-        const link = await connectRelay({
-          url: relay,
-          identity: replica.me,
-          ticket,
-          denials,
-          incoming: serve
-        })
-        const closed = Promise.withResolvers<void>()
-        link.onclose = () => closed.resolve()
-        if (dialled.stopped || link.reason !== undefined) link.close()
-        else {
-          dialled.link = link
-          dialled.attempt = 0
-          void reconcile()
-          await closed.promise
-        }
-        dialled.link = undefined
-      } catch {
-        dialled.attempt++
-      }
-      if (!dialled.stopped) await pause(retryDelay(dialled.attempt))
-    }
-  }
-  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
   // Compares revisions with a few siblings and lets go again. Nobody stays connected for this.
   let reconciling = false
@@ -166,8 +113,8 @@ export async function runDaemon(workspace: string, program: string) {
     try {
       do {
         again = false
-        for (const { link } of routes.values()) {
-          if (!link || !replica.current) continue
+        for (const link of links.live()) {
+          if (!replica.current) continue
           const nodes = (await link.peers().catch(() => [])).filter((p) => p.role === 'node')
           const chosen = nodes
             .map((p) => ({ p, order: Math.random() }))
@@ -220,8 +167,8 @@ export async function runDaemon(workspace: string, program: string) {
             target: saved.target,
             software,
             version: replica.current && replica.version,
-            connected: [...routes.values()].filter((d) => d.link).length,
-            routes: routes.size,
+            connected: links.live().length,
+            routes: links.total,
             sessions: sessions.size
           })
         } else if (message.do === 'stop') {
@@ -278,14 +225,10 @@ export async function runDaemon(workspace: string, program: string) {
   for (const timer of timers) clearInterval(timer)
   activity.close()
   for (const session of [...sessions]) session.channel?.close('stopping')
-  for (const dialled of routes.values()) {
-    dialled.stopped = true
-    dialled.link?.close()
-  }
+  links.close()
   control.close()
   await direct?.close()
   rmSync('control.sock', { force: true })
   rmSync(join(dir, 'daemon.pid'), { force: true })
   return code
 }
-const routeOf = (route: Route) => (JSON.parse(route.ticket.body) as { route: string }).route

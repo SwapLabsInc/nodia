@@ -9,7 +9,7 @@ import type { Replica } from './replica'
 import { durable } from '../local/files'
 import type { Terminals } from './terminals'
 
-type Report = Pick<Params<'authority', 'activity'>, 'kind' | 'terminal' | 'life' | 'at'>
+type Report = Pick<Params<'authority', 'activity'>, 'kind' | 'terminal' | 'at'>
 type Watched = { peer: LocalPeer; info: HostInfo; inputSent: number; workedAt: number }
 export const activityIntervals = { input: 30_000, working: 60_000 }
 
@@ -33,8 +33,8 @@ export class ActivityReporter {
     this.sequence = existsSync(path) ? Number(readFileSync(path, 'utf8')) : 0
   }
   private note(watched: Watched, kind: Report['kind']) {
-    const { terminal, life } = watched.info
-    this.pending.set(terminal, { kind, terminal, life, at: Date.now() })
+    const { terminal } = watched.info
+    this.pending.set(terminal, { kind, terminal, at: Date.now() })
   }
   private observe(watched: Watched, next: HostInfo) {
     const before = watched.info

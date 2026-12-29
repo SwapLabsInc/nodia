@@ -5,7 +5,7 @@ import { test, type TestContext } from 'node:test'
 import { deliver, install, remove, status, type Guest } from '../../src/access/enroll'
 import { AccessFault, type Snapshot, type Target } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
-import { bundle, daemonPid, eventually, localGuest, Phone, scratch, sweep } from './guest'
+import { bundle, daemonPid, eventually, localGuest, Phone, reached, scratch, sweep } from './guest'
 import { actor, network, targetOf, type Actor } from './network'
 
 const code = (expected: string) => (error: unknown) => {
@@ -31,7 +31,10 @@ async function world(t: TestContext, count = 1, options: { websocket?: boolean }
     nodes.push({ guest, home, target, me: { key: installed.node }, seal: installed.seal })
   }
   const asActors = (list: Node[]) => list as unknown as (Actor & { target: Target })[]
-  const snapshot = (revision: number, input: Parameters<typeof net.snapshot>[1] & { on?: Node[] }) => {
+  const snapshot = (
+    revision: number,
+    input: Parameters<typeof net.snapshot>[1] & { on?: Node[] }
+  ) => {
     const { on = nodes, ...rest } = input
     return net.snapshot(revision, { ...rest, nodes: asActors(on) })
   }
@@ -42,18 +45,7 @@ async function world(t: TestContext, count = 1, options: { websocket?: boolean }
     phones.push(p)
     const ticket = await net.ticket(who.me.key, 'device')
     // The runtime registers itself, so a phone may simply have to wait for it.
-    let refusal: unknown
-    const joined = await eventually(async () => {
-      try {
-        return await p.connect({ url, ticket }, node.me.key, target)
-      } catch (error) {
-        if (error instanceof AccessFault && error.code === 'unavailable') return
-        refusal = error
-        return p
-      }
-    })
-    if (refusal) throw refusal
-    return joined
+    return reached(() => p.connect({ url, ticket }, node.me.key, target))
   }
   return { relay, net, nodes, snapshot, phone, url }
 }
@@ -64,7 +56,11 @@ for (const websocket of [true, false])
     const w = await world(t, 1, { websocket })
     const [desktop, mobile] = await Promise.all([actor(), actor()])
     assert.deepEqual(
-      await deliver(w.nodes[0].guest, w.nodes[0].target, await w.snapshot(1, { devices: [desktop, mobile] })),
+      await deliver(
+        w.nodes[0].guest,
+        w.nodes[0].target,
+        await w.snapshot(1, { devices: [desktop, mobile] })
+      ),
       { epoch: 1, revision: 1 }
     )
     const first = await w.phone(desktop, w.nodes[0], w.nodes[0].target)
@@ -88,7 +84,11 @@ for (const websocket of [true, false])
     const back = await w.phone(desktop)
     assert.equal((await back.attach(listed)).info.writer, 'other')
     await assert.rejects(back.write(listed, 'echo no\n'), code('not_writer'))
-    assert.equal((await back.channel.call('terminal.claim', { terminal: listed.terminal, life: listed.life })).writer, 'you')
+    assert.equal(
+      (await back.channel.call('terminal.claim', { terminal: listed.terminal, life: listed.life }))
+        .writer,
+      'you'
+    )
     await eventually(() => second.infos.some((i) => i.writer === 'other'))
     await assert.rejects(second.write(listed, 'echo no\n'), code('not_writer'))
     await back.write(listed, 'echo home=$$; exit 3\n')
@@ -104,7 +104,10 @@ test('killing the network process loses neither the program nor a byte of its ou
   const before = await w.phone(phone)
   const shell = await before.channel.call('terminal.create', { kind: 'shell', ...size })
   await before.attach(shell, 0)
-  await before.write(shell, 'stty -echo; i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo "line $i."; sleep 0.01; done; echo pid=$$\n')
+  await before.write(
+    shell,
+    'stty -echo; i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo "line $i."; sleep 0.01; done; echo pid=$$\n'
+  )
   await before.sees(/line 50\./)
   const pid = daemonPid(w.nodes[0].home, w.nodes[0].target)
   process.kill(pid, 'SIGKILL')
@@ -115,8 +118,13 @@ test('killing the network process loses neither the program nor a byte of its ou
   assert.equal(gap, false)
   await after.sees(/pid=\d+/)
   assert.deepEqual([...before.gaps, ...after.gaps], [])
-  const lines = [...(before.output + after.output).matchAll(/line (\d+)\./g)].map((m) => Number(m[1]))
-  assert.deepEqual(lines, Array.from({ length: 400 }, (_, i) => i + 1))
+  const lines = [...(before.output + after.output).matchAll(/line (\d+)\./g)].map((m) =>
+    Number(m[1])
+  )
+  assert.deepEqual(
+    lines,
+    Array.from({ length: 400 }, (_, i) => i + 1)
+  )
 })
 
 test('a runtime that was away learns the newest directory from a sibling and never goes back', async (t) => {
@@ -126,7 +134,9 @@ test('a runtime that was away learns the newest directory from a sibling and nev
   const one = await w.snapshot(1, { devices: [phone] })
   for (const n of w.nodes) await deliver(n.guest, n.target, one)
   const run = (n: Node, command: string) =>
-    n.guest.run(`node "$HOME/.nodia-runtime/${n.target.workspace}/runtime.cjs" ${command} ${n.target.workspace}`)
+    n.guest.run(
+      `node "$HOME/.nodia-runtime/${n.target.workspace}/runtime.cjs" ${command} ${n.target.workspace}`
+    )
   await run(b, 'stop')
   const two = await w.snapshot(2, { devices: [phone] })
   await deliver(a.guest, a.target, two)
@@ -178,14 +188,21 @@ test('access follows the newest revision on channels that are already open', asy
   await assert.rejects(w.phone(phone, node, targetOf(1, 2)), code('stale_target'))
 
   const steady = await w.phone(other)
-  await deliver(node.guest, node.target, await w.snapshot(2, { devices: [other], revoked: [phone.me.key] }))
+  await deliver(
+    node.guest,
+    node.target,
+    await w.snapshot(2, { devices: [other], revoked: [phone.me.key] })
+  )
   assert.match(await live.channel.closed, /peer|closed|revoked/)
   await assert.rejects(w.phone(phone), code('revoked'))
   assert.equal((await steady.channel.call('terminal.list', {})).length, 1)
 
   // A sibling runtime is trusted with ciphertext, not with terminals.
   const keys = JSON.parse(
-    readFileSync(join(sibling.home, '.nodia-runtime', sibling.target.workspace, 'identity.json'), 'utf8')
+    readFileSync(
+      join(sibling.home, '.nodia-runtime', sibling.target.workspace, 'identity.json'),
+      'utf8'
+    )
   ).keys
   const { importKeys, identity } = await import('../../src/access/protocol/keys')
   const pair = await importKeys(keys)
@@ -201,16 +218,30 @@ test('an ended window stays ended when the clock is set back', async (t) => {
   const w = await world(t)
   const [node] = w.nodes
   const phone = await actor()
-  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [{ ...phone, until: Date.now() + 3000 }] }))
+  await deliver(
+    node.guest,
+    node.target,
+    await w.snapshot(1, { devices: [{ ...phone, until: Date.now() + 3000 }] })
+  )
   const p = await w.phone(phone)
-  await eventually(async () => p.channel.call('terminal.list', {}).then(() => false, (e) => e.code === 'expired'))
+  await eventually(async () =>
+    p.channel.call('terminal.list', {}).then(
+      () => false,
+      (e) => e.code === 'expired'
+    )
+  )
   const dir = join(node.home, '.nodia-runtime', node.target.workspace)
-  const run = (command: string) => node.guest.run(`node "${dir}/runtime.cjs" ${command} ${node.target.workspace}`)
+  const run = (command: string) =>
+    node.guest.run(`node "${dir}/runtime.cjs" ${command} ${node.target.workspace}`)
   await run('stop')
   // What a machine whose clock went back an hour looks like to the runtime.
   writeFileSync(join(dir, 'clock'), String(Date.now() + 3_600_000))
   await run('start')
-  await deliver(node.guest, node.target, await w.snapshot(2, { devices: [{ ...phone, until: Date.now() + 60_000 }] }))
+  await deliver(
+    node.guest,
+    node.target,
+    await w.snapshot(2, { devices: [{ ...phone, until: Date.now() + 60_000 }] })
+  )
   await assert.rejects(w.phone(phone), code('expired'))
 })
 
@@ -230,7 +261,10 @@ test('input is applied once, and lost scrollback is reported', async (t) => {
   const again = await w.phone(phone)
   assert.deepEqual(await again.write(shell, 'n=$((n+1)); echo "n=$n;"\n', id), { duplicate: true })
   await again.attach(shell, 0)
-  await again.write(shell, 'echo "total=$n;"; head -c 1500000 /dev/zero | tr "\\0" x; echo; echo "done;"\n')
+  await again.write(
+    shell,
+    'echo "total=$n;"; head -c 1500000 /dev/zero | tr "\\0" x; echo; echo "done;"\n'
+  )
   await again.sees(/total=1;/)
   await again.sees(/done;/, 20_000)
   again.close()
@@ -249,10 +283,14 @@ test('installation refuses what it cannot run and leaves neighbours alone', asyn
   const input = { network: net.id, owner: net.owner.me.key }
   const guest = localGuest(home)
   const bin = join(home, 'bin')
-  await guest.run(`mkdir -p "${bin}"; printf '#!/bin/sh\\nexit 1\\n' > "${bin}/node"; chmod +x "${bin}/node"`)
+  await guest.run(
+    `mkdir -p "${bin}"; printf '#!/bin/sh\\nexit 1\\n' > "${bin}/node"; chmod +x "${bin}/node"`
+  )
   const old = localGuest(home, { PATH: `${bin}:${process.env.PATH}` })
   await assert.rejects(install(old, { ...input, target: one }), /Install Node\.js 22\.15/)
-  const damaged: Guest = { run: (s, i) => guest.run(s, i && i.length > 100_000 ? i.subarray(1) : i) }
+  const damaged: Guest = {
+    run: (s, i) => guest.run(s, i && i.length > 100_000 ? i.subarray(1) : i)
+  }
   await assert.rejects(install(damaged, { ...input, target: one }), /damaged while copying/)
   assert.equal((await status(guest, one)).installed, false)
 
@@ -260,7 +298,10 @@ test('installation refuses what it cannot run and leaves neighbours alone', asyn
   await install(guest, { ...input, target: two })
   assert.deepEqual(await install(guest, { ...input, target: one }), first)
   assert.notEqual((await install(guest, { ...input, target: targetOf(1, 2) })).node, first.node)
-  assert.equal(readFileSync(join(home, '.nodia-runtime', one.workspace, 'runtime.cjs'), 'utf8'), program)
+  assert.equal(
+    readFileSync(join(home, '.nodia-runtime', one.workspace, 'runtime.cjs'), 'utf8'),
+    program
+  )
   await remove(guest, targetOf(1, 2))
   assert.equal((await status(guest, one)).installed, false)
   assert.equal((await status(guest, two)).installed, true)

@@ -6,7 +6,7 @@ import type { Guest } from '../../src/access/enroll'
 import { connect, type Channel } from '../../src/access/protocol/channel'
 import { hex, random, toBase64, utf8 } from '../../src/access/protocol/bytes'
 import { connectRelay, type RelayOptions } from '../../src/access/protocol/relay-client'
-import type { TerminalInfo, Target } from '../../src/access/protocol/schema'
+import { AccessFault, type TerminalInfo, type Target } from '../../src/access/protocol/schema'
 import type { Actor } from './network'
 
 export function bundle() {
@@ -21,15 +21,28 @@ export const scratch = () => {
   return mkdtempSync(join(parent, 't-'))
 }
 // A workspace that is only a private HOME and a project directory on this machine.
-export function localGuest(home: string, env: Record<string, string> = {}): Guest & { env: NodeJS.ProcessEnv } {
+export function localGuest(
+  home: string,
+  env: Record<string, string> = {}
+): Guest & { env: NodeJS.ProcessEnv } {
   const cwd = join(home, 'project')
   mkdirSync(cwd, { recursive: true })
-  const full = { PATH: process.env.PATH, HOME: home, SHELL: '/bin/sh', NODIA_TEST_INTERVAL_MS: '100', ...env }
+  const full = {
+    PATH: process.env.PATH,
+    HOME: home,
+    SHELL: '/bin/sh',
+    NODIA_TEST_INTERVAL_MS: '100',
+    ...env
+  }
   return {
     env: full,
     run: (script, input) =>
       new Promise((resolve, reject) => {
-        const child = spawn('/bin/sh', ['-c', script], { cwd, env: full, stdio: ['pipe', 'pipe', 'inherit'] })
+        const child = spawn('/bin/sh', ['-c', script], {
+          cwd,
+          env: full,
+          stdio: ['pipe', 'pipe', 'inherit']
+        })
         let out = ''
         child.stdout.on('data', (d) => (out += d))
         child.stdin.on('error', () => {})
@@ -40,7 +53,10 @@ export function localGuest(home: string, env: Record<string, string> = {}): Gues
 }
 // Kills whatever a test left behind in its own HOME, and nothing else.
 export function sweep(home: string) {
-  const pids = execFileSync('/bin/sh', ['-c', `grep -lz "^HOME=${home}$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; true`])
+  const pids = execFileSync('/bin/sh', [
+    '-c',
+    `grep -lz "^HOME=${home}$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; true`
+  ])
     .toString()
     .split('\n')
     .filter(Boolean)
@@ -53,9 +69,18 @@ export function sweep(home: string) {
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 }
 export const daemonPid = (home: string, target: Target) =>
-  Number(execFileSync('cut', ['-d ', '-f1', join(home, '.nodia-runtime', target.workspace, 'daemon.pid')]))
+  Number(
+    execFileSync('cut', [
+      '-d ',
+      '-f1',
+      join(home, '.nodia-runtime', target.workspace, 'daemon.pid')
+    ])
+  )
 
-export async function eventually<T>(task: () => Promise<T | undefined | false> | T | undefined | false, ms = 15_000): Promise<T> {
+export async function eventually<T>(
+  task: () => Promise<T | undefined | false> | T | undefined | false,
+  ms = 15_000
+): Promise<T> {
   const until = Date.now() + ms
   let last: unknown
   while (Date.now() < until) {
@@ -68,6 +93,23 @@ export async function eventually<T>(task: () => Promise<T | undefined | false> |
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
   throw new Error('Timed out', { cause: last })
+}
+
+// Waits for something to come up, but takes a definite refusal for an answer.
+export async function reached<T>(task: () => Promise<T | undefined>) {
+  let refusal: { error: unknown } | undefined
+  const value = await eventually(async () => {
+    try {
+      const found = await task()
+      return found && { found }
+    } catch (error) {
+      if (error instanceof AccessFault && error.code === 'unavailable') return
+      refusal = { error }
+      return { found: undefined }
+    }
+  })
+  if (refusal) throw refusal.error
+  return value.found as T
 }
 
 // A phone, as far as a runtime can tell: real keys, real relay, real channel.
@@ -83,7 +125,11 @@ export class Phone {
     const link = await connectRelay({ ...relay, identity: this.who.me })
     this.close = () => link.close()
     try {
-      this.channel = await connect(await link.open(node), this.who.me, { surface: 'runtime', audience: node, target })
+      this.channel = await connect(await link.open(node), this.who.me, {
+        surface: 'runtime',
+        audience: node,
+        target
+      })
     } catch (error) {
       link.close()
       throw error
@@ -100,13 +146,20 @@ export class Phone {
       if (expected !== undefined && at !== expected) this.gaps.push(`${expected}->${at}`)
       expected = this.cursor = at + bytes.length
       this.output += Buffer.from(bytes).toString('latin1')
-      void this.channel.call('terminal.ack', { terminal, life, cursor: this.cursor }).catch(() => {})
+      void this.channel
+        .call('terminal.ack', { terminal, life, cursor: this.cursor })
+        .catch(() => {})
     }
     return this.channel.call('terminal.attach', { terminal, life, stream: 1, cursor })
   }
   write(info: Pick<TerminalInfo, 'terminal' | 'life'>, data: string, write = hex(random(8))) {
     const { terminal, life } = info
-    return this.channel.call('terminal.write', { terminal, life, write, data: toBase64(utf8(data)) })
+    return this.channel.call('terminal.write', {
+      terminal,
+      life,
+      write,
+      data: toBase64(utf8(data))
+    })
   }
   async sees(pattern: RegExp, ms?: number) {
     return eventually(() => pattern.exec(this.output) ?? undefined, ms)

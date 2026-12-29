@@ -35,6 +35,8 @@ const remedies = {
   access: 'Phone access is unavailable. Run nodia access status.',
   invitation: 'This invitation expired or was already used. Start pairing again.',
   verification: 'The codes do not match. Cancel, then start pairing again.',
+  delegated:
+    'Your lifecycle authority manages this VM and cannot be reached, so nothing was changed. It keeps its current deadline.',
   busy: 'Wait for the current workspace operation to finish.',
   failed: 'Check setup status and workspace inventory before retrying.'
 }

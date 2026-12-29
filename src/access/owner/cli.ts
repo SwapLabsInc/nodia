@@ -2,18 +2,22 @@ import { createInterface } from 'node:readline/promises'
 import { text } from 'node:stream/consumers'
 import { parseArgs } from 'node:util'
 import { toString } from 'qrcode'
-import { relayUrl, target } from '../protocol/schema'
+import { key as keySchema, relayUrl, target } from '../protocol/schema'
+import { changeDelegations, delegations } from '../fence'
+import { takeBack } from './authority'
 import { runInteractive } from '../../workspaces/service'
 import type { AccessRequest, AccessResult } from '../contract'
 import { runBroker } from './broker'
 import { access } from './index'
-import { sync } from './publish'
+import { latest, sync } from './publish'
 import { change, configured, erase, keyStorage, read, readSecrets, saveSecrets } from './state'
 
 export const accessUsage = `nodia pair [--relay URL --app URL] [--selected NAME_OR_ID…]
 nodia devices [revoke DEVICE]
 nodia access status | enroll [ID…] | sync | include ID… | exclude ID…
 nodia access cold --url URL (write token on stdin) | cold --off
+nodia access authority set --key=KEY --seal=SEAL [--wake] [--budget-hours 12] [--lease-hours 4] ID…
+nodia access authority snapshot | authority remove [--force]
 nodia access direct ID --url URL --listen HOST:PORT | direct ID --off
 nodia access disable --confirm | reset --confirm
 nodia agent [--name NAME] [shell | claude | codex] [--new] [-- COMMAND…]`
@@ -168,6 +172,8 @@ async function manage(args: string[]) {
       }
       return report((await sync()).replication)
     }
+    case 'authority':
+      return authority(rest)
     case 'direct': {
       const [id, ...flags] = rest
       const workspace = target.shape.workspace.parse(id)
@@ -215,6 +221,72 @@ async function manage(args: string[]) {
     }
   }
   throw new Error(accessUsage)
+}
+
+async function authority([action, ...args]: string[]) {
+  const hour = 60 * 60_000
+  if (action === 'snapshot') {
+    const current = latest()
+    if (!current) throw new Error('Nothing has been published yet.')
+    return console.log(JSON.stringify(current))
+  }
+  if (action === 'remove') {
+    for (const { instance } of delegations())
+      await takeBack(instance).catch((error) => {
+        if (args[0] !== '--force')
+          throw new Error(error.message + ' Stop that service first, then pass --force.')
+      })
+    await change((s) => void delete s.authority)
+    // It stops acting when it reads this revision. Only then may this computer write again.
+    const { replication } = await sync({ force: true })
+    await changeDelegations(() => [])
+    return report(replication)
+  }
+  if (action !== 'set') throw new Error(accessUsage)
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      key: { type: 'string' },
+      seal: { type: 'string' },
+      wake: { type: 'boolean' },
+      'budget-hours': { type: 'string' },
+      'lease-hours': { type: 'string' }
+    }
+  })
+  const hours = (value: string | undefined, fallback: number) => {
+    const n = Number(value ?? fallback)
+    if (!(n > 0 && n <= 24)) throw new Error('Hours must be between 0 and 24.')
+    return Math.round(n * hour)
+  }
+  const budgetMs = hours(values['budget-hours'], 12)
+  const maxLeaseMs = hours(values['lease-hours'], 4)
+  const workspaces = positionals.map((id) => target.shape.workspace.parse(id))
+  if (!workspaces.length) throw new Error('Name each workspace it may manage.')
+  await change((s) => {
+    const key = keySchema.parse(values.key)
+    s.authority = {
+      key,
+      seal: keySchema.parse(values.seal),
+      acknowledged: s.authority?.key === key ? s.authority.acknowledged : 0,
+      policies: workspaces.map((workspace) => ({
+        workspace,
+        wake: values.wake === true,
+        maxLeaseMs,
+        budgetMs
+      }))
+    }
+  })
+  const { replication } = await sync()
+  console.log(
+    delegations().length
+      ? `It now keeps the lease of ${delegations().length} workspace(s), for at most ${budgetMs / hour} hours at a time.`
+      : 'It has not answered yet, so this computer still keeps every lease. Run nodia access authority snapshot, give the output to nodia-authority apply, start it, then run nodia access sync.'
+  )
+  console.log(
+    'Update every Nodia and Orca on this account first. Older versions do not know that somebody else holds a lease.'
+  )
+  return report(replication)
 }
 
 async function people(args: string[]) {

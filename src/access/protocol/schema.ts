@@ -158,7 +158,7 @@ export const payloads = {
     rows: z.array(row).max(limits.rows),
     tombstones: z.array(tombstone).max(limits.tombstones),
     routes: z.array(route).max(4),
-    authority: z.strictObject({ key, direct: relayUrl.optional() }).optional(),
+    authority: z.strictObject({ key }).optional(),
     // Optional, off by default: where this reader's sealed copy waits while nothing is running.
     cold: coldAccess.optional()
   }),
@@ -230,7 +230,9 @@ export const leaseView = z.strictObject({
   epoch: count,
   idleAt: time.optional(),
   limitAt: time.optional(),
-  protected: z.enum(['active', 'none', 'lost'])
+  protected: z.enum(['active', 'none', 'lost']),
+  // Why it was last paused: nothing left to do, or the approved budget ran out.
+  ended: z.enum(['idle', 'budget']).optional()
 })
 export const operationState = z.enum([
   'pending',
@@ -341,15 +343,16 @@ export const methods = {
       operationView
     ),
     operation: method(['wake', 'owner'], z.strictObject({ operation: operationId }), operationView),
+    // From the runtime of that exact target, or from the owner's computer for work it can see itself.
     activity: method(
-      ['node'],
+      ['node', 'owner'],
       z.strictObject({
         ...target.shape,
         sequence: z.number().int().positive(),
         // `input` is a person typing. `working` is a supervised agent or task that has not finished.
+        // `unknown` only shows that the runtime is there. It never extends anything.
         kind: z.enum(['input', 'working', 'finished', 'unknown']),
-        terminal: terminalId,
-        life: lifeId,
+        terminal: terminalId.optional(),
         at: time
       }),
       leaseView

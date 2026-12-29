@@ -14,6 +14,8 @@ import { arm, exclusive, hourly, readLease, saveState, policy } from './policy'
 import { reconcile, localRecords, type Candidate } from './recovery'
 import { ensureGitRelay } from './git-relay'
 import { prepare } from './ssh'
+import { delegationOf } from './access/fence'
+import { reportWork, takeBack } from './access/owner/authority'
 
 const root = join(homedir(), '.nodia')
 const key = (vm: Candidate) =>
@@ -136,6 +138,8 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
   const box = id(vm.boxId)
   const sandbox = id(vm.sandboxId)
   return exclusive(dir, async () => {
+    // One writer at a time. An authority that holds this lease has to let go of it first.
+    if (req.action !== 'tick') await takeBack(key(vm))
     if ((await hub.box(box)) !== sandbox)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
     if (vm.kind === 'recoverable') {
@@ -233,7 +237,8 @@ function describe(vm: Candidate) {
 function selected(vm: Candidate, req: Request) {
   if (req.action === 'list') return false
   if (req.action === 'pauseAll') return actionable(vm) && vm.state === 'RUNNING'
-  if (req.action === 'tick') return vm.kind === 'managed' && vm.state === 'RUNNING'
+  if (req.action === 'tick')
+    return vm.kind === 'managed' && vm.state === 'RUNNING' && !delegationOf(key(vm))
   if (req.target !== key(vm)) return false
   if (!actionable(vm) || (req.action === 'extend' && vm.kind !== 'managed'))
     throw new Fault('stale_instance', 'Cannot confirm local ownership')
@@ -279,12 +284,13 @@ function provider() {
 async function renew(client: LuxorSandbox, req: Request) {
   const renewed = new Map<string, Candidate>()
   const pending = new Set(req.active)
+  for (const instance of await reportWork([...pending])) pending.delete(instance)
   if (pending.size) {
     for (const [name, saved] of localRecords()) {
       const { boxId, sandboxId } = saved
       if (!boxId || !sandboxId) continue
       const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
-      if (!pending.has(key(vm))) continue
+      if (!pending.has(key(vm)) || delegationOf(key(vm))) continue
       try {
         await change(client, vm, req)
         if (vm.state === 'RUNNING') {
