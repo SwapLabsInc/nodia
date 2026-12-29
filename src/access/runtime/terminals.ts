@@ -24,6 +24,7 @@ function claudeSettings(program: string) {
   ]
   return JSON.stringify({
     hooks: {
+      SessionStart: hook('idle'),
       UserPromptSubmit: hook('active'),
       PreToolUse: hook('active'),
       Stop: hook('idle'),

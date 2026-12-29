@@ -72,7 +72,14 @@ export async function serve({ directory, provider, policy, tickMs = 30_000, http
   const keys: Keys = await importKeys(own.keys)
   const me = await identity(keys.sign)
   const store = fileStore(directory)
-  const authority = new Authority({ provider, store, policy })
+  const authority = new Authority({
+    provider,
+    store,
+    policy,
+    // The error itself may quote a machine or an account, so only its kind is written down.
+    trouble: (error) =>
+      console.error('nodia-authority: a check failed and will be repeated:', (error as Error)?.name)
+  })
   const path = join(directory, 'directory.json')
   const channels = new Set<{ channel: Channel<'authority'>; check: () => void }>()
   let current: Verified | undefined

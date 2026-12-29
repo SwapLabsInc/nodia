@@ -16,8 +16,14 @@ if (process.argv[2] === 'fake-cloud') {
       `for p in $(grep -lzx "HOME=${home}" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do kill -${name} $p 2>/dev/null; done; true`
     ])
   const homes = new Map(machines.map((m) => [m.instance, m.home]))
-  cloud.onchange = (instance, state) =>
-    signal(homes.get(instance)!, state === 'running' ? 'CONT' : 'STOP')
+  cloud.onchange = (instance, state) => {
+    const home = homes.get(instance)!
+    if (state !== 'running') return void signal(home, 'STOP')
+    signal(home, 'CONT')
+    // `script` stops itself when it learns that its child was stopped by a signal. A real pause sends
+    // none, so this only undoes what the imitation caused.
+    for (const ms of [200, 600]) setTimeout(() => signal(home, 'CONT'), ms)
+  }
   for (const { instance, state, deadline } of machines) cloud.add(instance, { state, deadline })
   setInterval(() => cloud.enforce(), 50)
   const server = createServer(async (request, response) => {

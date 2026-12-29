@@ -29,7 +29,14 @@ export const defaultPolicy: Policy = {
   startMs: 3 * 60_000,
   consentMs: 5 * 60_000
 }
-type Options = { provider: Provider; store: Store; now?: () => number; policy?: Partial<Policy> }
+type Options = {
+  provider: Provider
+  store: Store
+  now?: () => number
+  policy?: Partial<Policy>
+  // A check that failed is repeated at the next one, but never in silence.
+  trouble?: (error: unknown) => void
+}
 const keyOf = ({ workspace, incarnation, generation }: Target) =>
   [workspace, incarnation, generation].join('/')
 const targetOf = ({ workspace, incarnation, generation }: Target): Target => ({
@@ -142,7 +149,8 @@ export class Authority {
   // The provider's deadline is the backstop. It sits a little behind the idle check here, so input
   // that arrives at the last moment does not lose to it, and it never passes the budget.
   private backstop(lease: Lease) {
-    return Math.min(lease.idleAt + this.policy.idleMs / 15, lease.limitAt, lease.budgetAt)
+    const slack = Math.round(this.policy.idleMs / 15)
+    return Math.min(lease.idleAt + slack, lease.limitAt, lease.budgetAt)
   }
   // Sets the provider's own deadline and believes it only once it has been read back.
   private async apply(lease: Lease) {
@@ -206,7 +214,7 @@ export class Authority {
           await this.settle(binding)
           const lease = await this.adopt(binding)
           if (lease) await this.check(lease)
-        }).catch(() => {})
+        }).catch((error) => this.options.trouble?.(error))
       )
     )
   }

@@ -63,9 +63,9 @@ export async function hostTerminal(dir: string, spec: Launch) {
   let writer: string | undefined
   let inputAt: number | undefined
   let { cols, rows } = spec
-  // A supervised task is busy until it exits. An agent says so itself. A shell is never assumed busy.
-  let state: z.infer<typeof activity> =
-    spec.kind === 'task' ? 'active' : spec.kind === 'claude' ? 'idle' : 'unknown'
+  // A supervised task is busy until it exits. An agent says so itself, and until its first word nothing
+  // is known about it. A shell is never assumed busy.
+  let state: z.infer<typeof activity> = spec.kind === 'task' ? 'active' : 'unknown'
   const viewers = new Set<Viewer>()
   const writes = new Map<string, string[]>()
 

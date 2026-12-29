@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { AccessFault, target } from '../protocol/schema'
 import { runAgent } from './agent'
@@ -116,7 +116,9 @@ async function main(): Promise<unknown> {
       const socket = process.env.NODIA_TERMINAL
       if (!socket) process.exit(0)
       setTimeout(() => process.exit(0), 1000).unref()
-      const peer = await dial(socket)
+      // A socket's full path may be longer than the system allows. Its name never is.
+      process.chdir(dirname(socket))
+      const peer = await dial(basename(socket))
       await peer.ask({ do: 'activity', state: argument }, 800)
       process.exit(0)
     }
