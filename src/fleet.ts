@@ -111,7 +111,7 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
       if (vm.kind === 'recoverable' || !existsSync(identity)) {
         const host =
           'nodia-' + createHash('sha256').update(sandbox).digest('hex').slice(0, 24) + '.invalid'
-        await prepare(sandbox, identity, host, AbortSignal.timeout(45000))
+        await prepare(session, identity, host, AbortSignal.timeout(45000))
       }
       const old = vm.kind === 'managed' && !paused ? readLease(dir, box, sandbox) : undefined
       saveState(dir, await arm(session, box, old))

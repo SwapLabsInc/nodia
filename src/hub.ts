@@ -176,9 +176,11 @@ export function localHub() {
       return 'unknown' as const
     },
     async renew(box: string, sandbox: string, agent: 'claude' | 'codex') {
-      const health = await api('/health')
+      const [health, { accounts, storeError }] = await Promise.all([
+        api('/health'),
+        api('/accounts')
+      ])
       if (health.version !== '0.38.0' || health.apiVersion !== 'v1') throw new Fault('login')
-      const { accounts, storeError } = await api('/accounts')
       if (
         storeError ||
         !Array.isArray(accounts) ||
@@ -250,6 +252,7 @@ export function localHub() {
           opts: {
             persistent: false,
             carrySkip: true,
+            ...(options?.snapshot ? {} : { bundleDepth: 100 }),
             vnc: false,
             size,
             ...(options?.snapshot

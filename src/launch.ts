@@ -15,16 +15,17 @@ import { agentHome, readCredential } from './auth'
 import { Fault } from './errors'
 import { exclusive, defaultSize, sizes } from './policy'
 import { hubState, startHub, snapshotId, ensureRuntime } from './runtime'
+import { acceleration, setChoice } from './acceleration'
 import { localHub } from './hub'
 
 type Release = { ref: string; owner: string; imageId: string; snapshotId: string }
 declare const NODIA_RELEASE_IMAGE: Release | null
-const release = typeof NODIA_RELEASE_IMAGE === 'undefined' ? null : NODIA_RELEASE_IMAGE
+export const release = typeof NODIA_RELEASE_IMAGE === 'undefined' ? null : NODIA_RELEASE_IMAGE
 const record = join(agentHome, 'tenki-prepared.json')
 const root = join(homedir(), '.nodia')
 const gib = 2 ** 30
 
-function capacity(usage: WorkspaceUsageLimit[], build: boolean) {
+export function capacity(usage: WorkspaceUsageLimit[], build: boolean) {
   return sizes
     .filter(({ cpu, memoryGb }) =>
       usage.every(({ key, current, max, unit }) => {
@@ -171,13 +172,43 @@ export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hub
     const approval = createHash('sha256')
       .update(JSON.stringify([base.workspaceId, image, hub, network]))
       .digest('hex')
-    return { approval, image, network, available, install, issue }
+    return {
+      approval,
+      image,
+      network,
+      available,
+      install,
+      issue,
+      acceleration: hub === 'external' ? undefined : acceleration(base.workspaceId)
+    }
   } finally {
     clearTimeout(deadline)
     client.close()
   }
 }
 
+export async function configureAcceleration(revision: string, enabled: boolean) {
+  mkdirSync(root, { recursive: true, mode: 0o700 })
+  return exclusive(join(root, 'setup'), async () => {
+    const { key } = readCredential()
+    if (!key) throw new Fault('key')
+    const client = new LuxorSandbox({ authToken: key, baseUrl: 'https://api.luxor.ai' })
+    const deadline = setTimeout(() => client.close(), 15000)
+    try {
+      const { workspaceId } = await client.getBaseImageDefaults()
+      if (
+        !workspaceId ||
+        readCredential().key !== key ||
+        acceleration(workspaceId).revision !== revision
+      )
+        throw new Fault('plan_changed')
+      setChoice(workspaceId, enabled)
+    } finally {
+      clearTimeout(deadline)
+      client.close()
+    }
+  })
+}
 function adopt(
   image: Extract<Awaited<ReturnType<typeof imageFor>>, { kind: 'prebuilt' | 'recover' }>
 ) {

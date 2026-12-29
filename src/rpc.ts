@@ -1,4 +1,4 @@
-import { launchSetup } from './launch'
+import { launchSetup, configureAcceleration } from './launch'
 import { request } from './contract'
 import { z } from 'zod'
 import { failure, Fault } from './errors'
@@ -14,6 +14,7 @@ export type WorkspaceCommand = {
   size?: string
   operationId?: string
   agent?: 'claude' | 'codex'
+  trustedRepository?: boolean
   borrowCredentials?: string[]
   ref?: string
 }
@@ -25,6 +26,9 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
       return capabilities()
     case 'workspace.identify':
       return { workspaceId: logicalId(machineName(r.name)) }
+    case 'setup.acceleration':
+      await configureAcceleration(r.revision, r.acceptProxyAndCharges)
+      return onboard('status', ['--json'], {})
     case 'setup.status':
       return onboard('status', ['--json'], {})
     case 'auth.login': {
@@ -79,6 +83,7 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
           mode: 'create',
           name,
           size,
+          trustedRepository: r.trustedRepository,
           borrowCredentials: r.borrowing?.agents,
           operationId: r.operationId
         })

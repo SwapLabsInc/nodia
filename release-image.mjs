@@ -1,34 +1,10 @@
 import { LuxorSandbox } from '@tenkicloud/sandbox'
-import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-// Only the generic provider install plan is allowed here. prepareTenki also uploads host settings.
-const agents = '@anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0 opencode-ai@1.19.6'
-export function recipe(plugin, modules) {
-  const assets = plugin.PREPARE_ASSETS.map(({ shared }) => {
-    if (!/^[\w.-]+$/.test(shared)) throw new Error('Invalid asset')
-    const path = join(modules, '@madarco/agentbox/runtime/_shared', shared)
-    return {
-      path,
-      remote: plugin.stagedAssetPath(shared),
-      hash: createHash('sha256').update(readFileSync(path)).digest('hex')
-    }
-  })
-  const steps = plugin
-    .buildInstallPlan()
-    .map((step) =>
-      step.name !== 'coding-agents'
-        ? step
-        : { ...step, command: 'set -euo pipefail\nnpm install -g ' + agents }
-    )
-  const version = createHash('sha256')
-    .update(JSON.stringify(['v1', assets.map((a) => [a.remote, a.hash]), steps]))
-    .digest('hex')
-    .slice(0, 16)
-  return { assets, steps, tag: 'agentbox-038-' + version }
-}
+import { recipe } from './image-recipe.mjs'
+export { recipe }
 
 async function bake(client, backend, plan, owner) {
   const builder = await client.create({
@@ -48,7 +24,12 @@ async function bake(client, backend, plan, owner) {
   try {
     if (builder.workspaceId !== owner) throw new Error('Wrong builder workspace')
     const handle = { sandboxId: builder.id }
-    for (const asset of plan.assets) await backend.uploadFile(handle, asset.path, asset.remote)
+    for (let i = 0; i < plan.assets.length; i += 2) {
+      const batch = await Promise.allSettled(
+        plan.assets.slice(i, i + 2).map((a) => backend.uploadFile(handle, a.path, a.remote))
+      )
+      if (batch.some((r) => r.status === 'rejected')) throw new Error('Image asset upload failed')
+    }
     for (const step of plan.steps) {
       console.log('Installing', step.name)
       const result = await backend.exec(handle, step.command, {
@@ -150,7 +131,8 @@ async function main() {
   const plugin = await import(
     pathToFileURL(join(modules, '@luxorai/agentbox-provider/dist/index.js'))
   )
-  const plan = recipe(plugin, modules)
+  const extra = JSON.parse(process.env.NODIA_IMAGE_STEPS ?? '[]')
+  const plan = recipe(plugin, modules, extra)
   if (!process.env.LUXOR_AUTH_TOKEN) throw new Error('Missing publisher credential')
   const client = new LuxorSandbox({
     authToken: process.env.LUXOR_AUTH_TOKEN,

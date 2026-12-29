@@ -17,6 +17,11 @@ const borrowing = z.strictObject({
 })
 export const request = z.discriminatedUnion('method', [
   z.strictObject({ method: z.enum(['capabilities', 'setup.status']) }),
+  z.strictObject({
+    method: z.literal('setup.acceleration'),
+    revision: z.string().regex(/^[0-9a-f]{64}$/),
+    acceptProxyAndCharges: z.boolean()
+  }),
   z.strictObject({ method: z.literal('workspace.identify'), name }),
   z.strictObject({
     method: z.literal('auth.login'),
@@ -39,6 +44,7 @@ export const request = z.discriminatedUnion('method', [
     target,
     operationId: name,
     borrowing: borrowing.optional(),
+    trustedRepository: z.literal(true).optional(),
     setup: z
       .strictObject({
         approval: z.string().regex(/^[a-f0-9]{64}$/),

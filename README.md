@@ -36,6 +36,9 @@ node build.mjs dist "$RUNNER_TEMP/nodia-image.json"
 The recipe installs generic AgentBox assets and tools. It skips the personal
 configuration upload. The release embeds a verified immutable registry reference.
 Never publish an existing personal base, repository checkout or session checkpoint.
+A trusted client build may set `NODIA_IMAGE_STEPS` to a JSON array of
+`{name, command}` objects for both build commands. These commands run in
+the image builder and contribute to the recipe version. Keep secrets out of them.
 A verified local base still takes precedence. Without a prebuilt image, the
 client can offer recovery or a separately approved personal build.
 
@@ -135,6 +138,78 @@ NODIA=/absolute/path/to/nodia/dist/nodia.cjs
 Names are unique per local user and accept 1–128 letters, digits, underscores or hyphens.
 Destroy removes the VM and local identity. Save work before destroying. Checkpointing and replacement require explicit requests.
 There is no automatic backup, migration or multi-device handoff.
+
+## Faster launches for private repositories
+
+Clients can ask once during setup. Read `launch.acceleration` from
+`setup.status`. An absent field means unavailable. An `enabled` value of
+`null` means the user has not decided. Explain the proxy, private snapshot
+access and builder/storage charges below, then send `setup.acceleration`
+with the returned `revision` and an explicit boolean `acceptProxyAndCharges`.
+Refresh status after a stale revision. Decisions are local to this computer
+and the selected Luxor workspace. A new workspace requires a new decision.
+Choosing standard launches stops automatic cloning, cache use and renewals.
+Existing snapshots expire on their own or can be removed immediately.
+
+For clean, eligible projects with acceleration enabled, the first launch
+tries a cloud clone. After the second successful creation, Nodia can start
+a separate builder in the background. A local lock and attempt record
+prevent duplicate charges across checkouts of the same GitHub repository
+in this Luxor workspace. A failed or uncertain build blocks further
+automatic attempts. Check Luxor before explicitly preparing a replacement.
+The builder has a 45-minute provider limit. Each successful cache hit
+renews its expiry to seven days after use. A changed base or dependency
+inputs can trigger a replacement. Restores and resumes do not count.
+
+Only send `trustedRepository: true` with `workspace.create` when the user
+has granted repository-wide trust. Nodia only installs dependencies
+automatically for those projects with a supported lockfile. Other projects
+can still use a source-only cache.
+
+For manual controls run these from the Git root. Set `NODIA` to the absolute
+path of your built or bundled `nodia.cjs`. Disabling cloud clones for this
+checkout overrides workspace acceleration for Git credential injection.
+
+```sh
+node "$NODIA" cache status
+node "$NODIA" cache enable-cloud --accept-proxy
+node "$NODIA" cache disable-cloud
+```
+
+Cloud clone requires a GitHub.com origin and Luxor session credential
+injection. This allows Luxor to intercept HTTPS traffic for the session.
+The worker reads a noninteractive host HTTPS credential for GitHub or uses
+the active `gh` token. Luxor receives that credential and substitutes it only
+on the repository's Git discovery and fetch requests. The guest gets a
+placeholder. Nodia verifies HEAD and revokes the grant before handing off.
+If revocation cannot be confirmed, provisioning stops. The grant is for
+initial checkout only. SSH keys stay on the host. With SSH-only access,
+unsupported injection or a rejected clone, AgentBox can transfer the local
+checkout. Keep credentials out of origin URLs.
+
+```sh
+node "$NODIA" cache prepare --accept-charges
+# Or include dependencies when preparing a trusted project
+node "$NODIA" cache prepare --accept-charges --dependencies
+node "$NODIA" cache remove
+```
+
+Preparation incurs **builder and storage charges**. It uploads committed
+Git history to a clean builder in your Luxor workspace, then saves a
+workspace snapshot for up to seven days. Only use a workspace whose members
+may access that source. The snapshot may contain any secrets committed to
+Git. It excludes local Git settings, agent sessions and uncommitted files.
+Remove the current cache before replacing it. Dependencies require a pnpm
+or npm lockfile and packages accessible without private registry credentials.
+Lifecycle scripts are disabled. A changed manifest or lockfile bypasses
+that dependency cache. Run any required build scripts after connecting.
+
+Fresh launches prefer a compatible snapshot and use AgentBox to transfer
+later commits. Otherwise they can clone in the VM if enabled. Both paths
+require a clean, pushed GitHub checkout at the tracked default branch tip
+(or a matching remote branch if origin/HEAD is unset), without submodules
+or Git LFS. Other checkouts retain the host transfer path. Restoring a
+workspace checkpoint takes precedence over these optimizations.
 
 ## Runtime and cost controls
 

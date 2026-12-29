@@ -13,7 +13,7 @@ export async function runGuest(
   const result = await session.exec(['bash', '-euo', 'pipefail', '-c', script, 'nodia', ...args], {
     timeoutMs
   })
-  if (result.exitCode !== 0) throw new Fault('inspection_failed')
+  if (result.exitCode !== 0 || result.status !== 'SUCCEEDED') throw new Fault('inspection_failed')
   return Buffer.from(result.stdout).toString().trim()
 }
 

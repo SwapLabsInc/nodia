@@ -20,6 +20,10 @@ import { arm, exclusive, readLease, resources, saveState } from './policy'
 import { fleet } from './fleet'
 import { prepare, proxy, withSession } from './ssh'
 import { report } from './launch'
+import { cache, maintain, schedule } from './seeds'
+import { candidate, readChoice, type Launch } from './acceleration'
+import { checkRemote, hasSeedProfile } from './seed-plan'
+import { hubState, ensureRuntime, snapshotId } from './runtime'
 import { credentials } from './auth'
 import { onboard } from './setup'
 import { machineName, workspaceId, quote } from './identity'
@@ -30,12 +34,16 @@ const root = join(homedir(), '.nodia')
 const usage = `nodia rpc (one v1 request on stdin)
 nodia status [--json] | doctor | login tenki [--browser | --token-stdin] [--stop-hub] | logout tenki [--stop-hub]
 nodia setup [--token-stdin] [--accept-plugin] [--prepare] [--json]
+nodia cache status | prepare --accept-charges [--dependencies] | remove
+nodia cache enable-cloud --accept-proxy | disable-cloud
 nodia create NAME [--size small|medium|large]
 nodia ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]
 nodia fleet [--stdin] | attach MACHINE --expect ID`
 
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
+  if (mode === 'maintain-cache') return maintain(arg, options[0])
+  if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)
   if (mode === 'fleet') {
     if (options.length || (arg && arg !== '--stdin')) throw new Error(usage)
@@ -145,7 +153,16 @@ async function workspace(input: WorkspaceCommand) {
 }
 
 async function instance(
-  { mode, name, expected, size, operationId, borrowCredentials, agent }: WorkspaceCommand,
+  {
+    mode,
+    name,
+    expected,
+    size,
+    operationId,
+    borrowCredentials,
+    agent,
+    trustedRepository
+  }: WorkspaceCommand,
   logical: string,
   restore?: Point
 ) {
@@ -185,15 +202,34 @@ async function instance(
       if (existsSync(dir))
         throw new Fault('pending', 'Workspace already exists. Check its inventory.')
       credentials()
+      checkRemote(restore?.project ?? process.cwd())
       await hub.doctor()
       const abort = new AbortController()
       const cancel = () => abort.abort()
       process.once('SIGTERM', cancel)
       process.once('SIGINT', cancel)
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(10 * 60 * 1000)])
+      let fast: Launch | 1 | undefined
+      if (!restore) {
+        try {
+          const choice = readChoice()
+          const launch = choice
+            ? candidate(process.cwd(), snapshotId(), trustedRepository === true)
+            : hasSeedProfile(process.cwd())
+              ? 1
+              : undefined
+          if (launch && (await hubState()) === 'managed') {
+            ensureRuntime()
+            fast = launch
+          }
+        } catch {
+          report('Using standard repository transfer')
+        }
+      }
       const projectId = await hub.project(signal, restore?.project)
       signal.throwIfAborted()
       mkdirSync(dir, { mode: 0o700 })
+      if (fast) writeFileSync(join(dir, 'seed-enabled'), JSON.stringify(fast), { mode: 0o600 })
       if (logical !== name)
         writeFileSync(join(dir, 'logical'), logical, { mode: 0o600, flag: 'wx' })
       const pendingAt = Date.now()
@@ -223,11 +259,24 @@ async function instance(
         verifiedSandbox = sandboxId
         if (restore) await restoreGuest(sandboxId, restore)
         if (!restore && operationId) report('Connecting to the workspace over SSH')
-        await prepare(sandboxId, key, target(sandboxId).host, signal)
-        signal.throwIfAborted()
-        const lease = await withSession(sandboxId, (session) => arm(session, id(boxId)))
+        const lease = await withSession(sandboxId, async (session) => {
+          if (
+            fast &&
+            fast !== 1 &&
+            (session.workspaceId !== fast.workspace || session.networkMode === 'RESTRICTED')
+          )
+            fast = undefined
+          const [ssh, armed] = await Promise.allSettled([
+            prepare(session, key, target(sandboxId).host, signal),
+            arm(session, id(boxId))
+          ])
+          if (ssh.status === 'rejected') throw ssh.reason
+          if (armed.status === 'rejected') throw armed.reason
+          return armed.value
+        })
         signal.throwIfAborted()
         saveState(dir, lease)
+        if (fast && fast !== 1) schedule(name, fast, sandboxId)
         return ready(boxId, sandboxId)
       } catch (error) {
         if (!jobId)
