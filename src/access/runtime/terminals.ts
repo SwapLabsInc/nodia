@@ -1,0 +1,171 @@
+import { spawn } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { userInfo } from 'node:os'
+import { join } from 'node:path'
+import { hex, random } from '../protocol/bytes'
+import { AccessFault, faults, type TerminalInfo } from '../protocol/schema'
+import { record, type HostInfo, type HostRecord, type Launch } from './host'
+import { dial, type LocalPeer } from '../local/peer'
+
+const maxTerminals = 32
+type Kind = TerminalInfo['kind']
+
+// Claude reports its own turns. The hook reaches only the terminal that started it.
+function claudeSettings(program: string) {
+  const hook = (state: string) => [
+    {
+      hooks: [
+        {
+          type: 'command',
+          command: `${JSON.stringify(process.execPath)} ${JSON.stringify(program)} hook ${state}`
+        }
+      ]
+    }
+  ]
+  return JSON.stringify({
+    hooks: {
+      UserPromptSubmit: hook('active'),
+      PreToolUse: hook('active'),
+      Stop: hook('idle'),
+      StopFailure: hook('idle'),
+      SessionEnd: hook('idle')
+    }
+  })
+}
+function loginShell() {
+  const candidates = [process.env.SHELL, userInfo().shell, '/bin/bash', '/bin/sh']
+  return (
+    candidates.find((path) => path && /^\/[\w./-]+$/.test(path) && existsSync(path)) ?? '/bin/sh'
+  )
+}
+function argvFor(kind: Exclude<Kind, 'task'>, program: string) {
+  const shell = loginShell()
+  if (kind === 'shell') return [shell, '-l']
+  // Through a login shell, because that is where people put these programs on PATH.
+  if (kind === 'codex') return [shell, '-lc', 'exec codex']
+  return [shell, '-lc', 'exec claude --settings "$0"', claudeSettings(program)]
+}
+
+export class Terminals {
+  constructor(
+    private dir: string,
+    private cwd: string,
+    private program: string
+  ) {}
+
+  private records(): HostRecord[] {
+    return readdirSync('t')
+      .filter((name) => name.endsWith('.json'))
+      .flatMap((name) => {
+        try {
+          return [record.parse(JSON.parse(readFileSync(join('t', name), 'utf8')))]
+        } catch {
+          return []
+        }
+      })
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+  async open(terminal: string, life?: string): Promise<LocalPeer> {
+    let peer: LocalPeer
+    try {
+      peer = await dial(join('t', terminal.slice(3) + '.sock'))
+    } catch {
+      throw new AccessFault('not_found', 'This terminal is no longer running')
+    }
+    const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
+    if (life !== undefined && info.life !== life) {
+      peer.close()
+      throw new AccessFault('stale_target', 'This terminal was restarted')
+    }
+    return peer
+  }
+  async list(): Promise<HostInfoOrLost[]> {
+    return Promise.all(
+      this.records().map(async (saved) => {
+        try {
+          const peer = await this.open(saved.terminal, saved.life)
+          const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
+          peer.close()
+          return info
+        } catch {
+          const { version: _version, exited, ...rest } = saved
+          // No exit was recorded, so the program was cut off. That is not the same as finishing.
+          return {
+            ...rest,
+            state: exited ? 'exited' : 'lost',
+            activity: exited ? 'idle' : 'unknown'
+          }
+        }
+      })
+    )
+  }
+  async create(input: {
+    kind: Kind
+    title?: string
+    argv?: string[]
+    cols: number
+    rows: number
+    cwd?: string
+  }): Promise<HostInfo> {
+    const existing = await this.list()
+    const ended = existing.filter((t) => t.state !== 'running')
+    while (existing.length >= maxTerminals) {
+      const oldest = ended.shift()
+      if (!oldest) throw new AccessFault('limit', 'Close a terminal first')
+      existing.splice(existing.indexOf(oldest), 1)
+      for (const suffix of ['json', 'sock', 'tty'])
+        rmSync(join('t', `${oldest.terminal.slice(3)}.${suffix}`), { force: true })
+    }
+    const argv = input.kind === 'task' ? input.argv : argvFor(input.kind, this.program)
+    if (!argv?.length) throw new AccessFault('invalid', 'A task needs a command')
+    const spec: Launch = {
+      terminal: 'tm-' + hex(random(8)),
+      life: 'lf-' + hex(random(8)),
+      kind: input.kind,
+      title:
+        input.title ??
+        { shell: 'Shell', claude: 'Claude', codex: 'Codex', task: 'Task' }[input.kind],
+      argv,
+      cwd: input.cwd ?? this.cwd,
+      cols: input.cols,
+      rows: input.rows
+    }
+    const child = spawn(process.execPath, [this.program, 'host', this.dir], {
+      cwd: this.dir,
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore']
+    })
+    child.on('error', () => {})
+    child.stdin.on('error', () => {})
+    child.stdin.end(JSON.stringify(spec))
+    child.unref()
+    for (let attempt = 0; attempt < 100; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      const peer = await this.open(spec.terminal, spec.life).catch(() => undefined)
+      if (!peer) continue
+      const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
+      peer.close()
+      return info
+    }
+    throw new AccessFault('unavailable', 'The terminal did not start')
+  }
+}
+export type HostInfoOrLost = Omit<HostInfo, 'state'> & { state: TerminalInfo['state'] }
+
+export function viewed(info: HostInfoOrLost, viewer: string): TerminalInfo {
+  const { inputAt: _inputAt, writer, ...rest } = info
+  return { ...rest, writer: writer === undefined ? 'none' : writer === viewer ? 'you' : 'other' }
+}
+
+// Turns a host's refusal back into the fault it was.
+export async function askHost<T>(peer: LocalPeer, message: Record<string, unknown>): Promise<T> {
+  let reply: Record<string, unknown>
+  try {
+    reply = await peer.ask(message)
+  } catch {
+    throw new AccessFault('not_found', 'This terminal is no longer running')
+  }
+  if (reply.error === undefined) return reply as T
+  const code = faults.safeParse(reply.error)
+  throw new AccessFault(code.success ? code.data : 'unavailable', String(reply.reason ?? 'refused'))
+}

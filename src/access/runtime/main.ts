@@ -1,2 +1,143 @@
-console.error('nodia-runtime: not implemented')
-process.exitCode = 1
+import { spawn } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { text } from 'node:stream/consumers'
+import { AccessFault, target } from '../protocol/schema'
+import { runAgent } from './agent'
+import { exits, runDaemon } from './daemon'
+import { hostTerminal, launch } from './host'
+import { dial } from '../local/peer'
+import { directory, enroll, runningPid, software } from './store'
+
+const program = resolve(process.argv[1])
+const [mode, argument, ...rest] = process.argv.slice(2)
+const workspace = () => target.shape.workspace.parse(argument)
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms))
+
+async function ask(message: object, id = workspace()) {
+  process.chdir(directory(id))
+  const peer = await dial('control.sock')
+  try {
+    const reply = await peer.ask<Record<string, unknown>>({ ...message }, 20_000)
+    if (reply.error) throw new AccessFault('unavailable', String(reply.reason))
+    delete reply.re
+    return reply
+  } finally {
+    peer.close()
+  }
+}
+
+// A few lines of shell restart the process after a crash and cost almost no memory while idle.
+const supervisor = `
+delay=1
+while :; do
+  start=$(date +%s)
+  "$0" "$1" daemon "$2"
+  code=$?
+  case $code in ${exits.done}|${exits.retired}|${exits.busy}) exit;; esac
+  if [ $(($(date +%s) - start)) -gt 60 ]; then delay=1; fi
+  sleep $delay
+  if [ $delay -lt 60 ]; then delay=$((delay * 2)); fi
+done`
+
+async function start() {
+  const dir = directory(workspace())
+  if (runningPid(join(dir, 'daemon.pid')) === undefined) {
+    spawn('/bin/sh', ['-c', supervisor, process.execPath, program, workspace()], {
+      cwd: dir,
+      detached: true,
+      stdio: 'ignore'
+    }).unref()
+  }
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const status = await ask({ do: 'status' }).catch(() => undefined)
+    if (status) return status
+    await pause(100)
+  }
+  throw new AccessFault('unavailable', 'The workspace runtime did not start')
+}
+
+async function stop(id = workspace()) {
+  const dir = directory(id)
+  await ask({ do: 'stop' }, id).catch(() => {})
+  for (let i = 0; i < 50 && runningPid(join(dir, 'daemon.pid')) !== undefined; i++) await pause(100)
+}
+
+async function main(): Promise<unknown> {
+  switch (mode) {
+    case 'enroll': {
+      const input = JSON.parse(await text(process.stdin))
+      const path = join(directory(target.parse(input.target).workspace), 'identity.json')
+      const before = existsSync(path) ? readFileSync(path, 'utf8') : undefined
+      const result = await enroll(input)
+      // A process still using the previous binding ends here. Terminals live in their own processes.
+      if (before !== undefined && before !== readFileSync(path, 'utf8'))
+        await stop(input.target.workspace)
+      return result
+    }
+    case 'apply': {
+      const { snapshot } = JSON.parse(await text(process.stdin))
+      await start()
+      return ask({ do: 'apply', snapshot })
+    }
+    case 'status': {
+      const installed = existsSync(join(directory(workspace()), 'identity.json'))
+      const status = await ask({ do: 'status' }).catch(() => undefined)
+      return { installed, running: status !== undefined, software, ...status }
+    }
+    // Starts it again after the machine or container restarted.
+    case 'start':
+      return start()
+    case 'stop':
+      return stop().then(() => ({}))
+    case 'remove': {
+      await stop()
+      const dir = directory(workspace())
+      if (!existsSync(dir)) return {}
+      process.chdir(dir)
+      for (const name of existsSync('t') ? readdirSync('t') : [])
+        if (name.endsWith('.sock')) {
+          const peer = await dial(join('t', name)).catch(() => undefined)
+          peer?.send({ do: 'stop' })
+          setTimeout(() => peer?.close(), 200)
+        }
+      await pause(300)
+      process.chdir('/')
+      rmSync(dir, { recursive: true, force: true })
+      return {}
+    }
+    case 'daemon':
+      process.exit(await runDaemon(workspace(), program))
+    case 'host':
+      await hostTerminal(argument, launch.parse(JSON.parse(await text(process.stdin))))
+      process.exit(0)
+    case 'hook': {
+      // Runs inside an agent, so it must never fail loudly or hold the agent up.
+      const socket = process.env.NODIA_TERMINAL
+      if (!socket) process.exit(0)
+      setTimeout(() => process.exit(0), 1000).unref()
+      const peer = await dial(socket)
+      await peer.ask({ do: 'activity', state: argument }, 800)
+      process.exit(0)
+    }
+    case 'agent':
+      return runAgent(workspace(), program, rest)
+  }
+  throw new Error('Unsupported command')
+}
+
+main().then(
+  (result) => {
+    if (result !== undefined && mode !== 'agent') {
+      console.log(JSON.stringify(result))
+      process.exit(0)
+    }
+  },
+  (error) => {
+    if (mode === 'hook') process.exit(0)
+    const message =
+      error instanceof AccessFault || mode === 'agent' ? error.message : 'Invalid request'
+    console.error('nodia-runtime:', message)
+    process.exit(1)
+  }
+)

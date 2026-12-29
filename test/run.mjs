@@ -15,6 +15,19 @@ if (!files.length) throw new Error('No tests found')
 const out = join(root, 'dist', 'test-' + process.pid)
 mkdirSync(out, { recursive: true })
 try {
+  // The same guest program that build.mjs embeds in the CLI.
+  await build({
+    absWorkingDir: root,
+    entryPoints: ['src/access/runtime/main.ts'],
+    outfile: join(out, 'runtime.cjs'),
+    platform: 'node',
+    target: 'node22',
+    format: 'cjs',
+    bundle: true,
+    minifySyntax: true,
+    minifyWhitespace: true,
+    legalComments: 'none'
+  })
   await build({
     entryPoints: files,
     outdir: out,
@@ -43,7 +56,7 @@ try {
     {
       stdio: 'inherit',
       cwd: root,
-      env: { ...process.env, NODIA_ROOT: root, ORCA_BACKGROUND_LAUNCH: '1' }
+      env: { ...process.env, NODIA_ROOT: root, ORCA_BACKGROUND_LAUNCH: '1', NODIA_TEST_RUNTIME: join(out, 'runtime.cjs') }
     }
   )
   process.exitCode = run.status ?? 1

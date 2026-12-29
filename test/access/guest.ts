@@ -1,0 +1,114 @@
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { Guest } from '../../src/access/enroll'
+import { connect, type Channel } from '../../src/access/protocol/channel'
+import { hex, random, toBase64, utf8 } from '../../src/access/protocol/bytes'
+import { connectRelay, type RelayOptions } from '../../src/access/protocol/relay-client'
+import type { TerminalInfo, Target } from '../../src/access/protocol/schema'
+import type { Actor } from './network'
+
+export function bundle() {
+  const program = readFileSync(process.env.NODIA_TEST_RUNTIME!, 'utf8')
+  ;(globalThis as { NODIA_RUNTIME?: string }).NODIA_RUNTIME = program
+  return program
+}
+
+export const scratch = () => {
+  const parent = join(homedir(), '.cache', 'nodia-access', 'runtime')
+  mkdirSync(parent, { recursive: true })
+  return mkdtempSync(join(parent, 't-'))
+}
+// A workspace that is only a private HOME and a project directory on this machine.
+export function localGuest(home: string, env: Record<string, string> = {}): Guest & { env: NodeJS.ProcessEnv } {
+  const cwd = join(home, 'project')
+  mkdirSync(cwd, { recursive: true })
+  const full = { PATH: process.env.PATH, HOME: home, SHELL: '/bin/sh', NODIA_TEST_INTERVAL_MS: '100', ...env }
+  return {
+    env: full,
+    run: (script, input) =>
+      new Promise((resolve, reject) => {
+        const child = spawn('/bin/sh', ['-c', script], { cwd, env: full, stdio: ['pipe', 'pipe', 'inherit'] })
+        let out = ''
+        child.stdout.on('data', (d) => (out += d))
+        child.stdin.on('error', () => {})
+        child.stdin.end(input)
+        child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error('exit ' + code))))
+      })
+  }
+}
+// Kills whatever a test left behind in its own HOME, and nothing else.
+export function sweep(home: string) {
+  const pids = execFileSync('/bin/sh', ['-c', `grep -lz "^HOME=${home}$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; true`])
+    .toString()
+    .split('\n')
+    .filter(Boolean)
+  for (const pid of pids)
+    try {
+      process.kill(Number(pid), 'SIGKILL')
+    } catch {
+      /* Already gone. */
+    }
+  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+}
+export const daemonPid = (home: string, target: Target) =>
+  Number(execFileSync('cut', ['-d ', '-f1', join(home, '.nodia-runtime', target.workspace, 'daemon.pid')]))
+
+export async function eventually<T>(task: () => Promise<T | undefined | false> | T | undefined | false, ms = 15_000): Promise<T> {
+  const until = Date.now() + ms
+  let last: unknown
+  while (Date.now() < until) {
+    try {
+      const value = await task()
+      if (value) return value
+    } catch (error) {
+      last = error
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  throw new Error('Timed out', { cause: last })
+}
+
+// A phone, as far as a runtime can tell: real keys, real relay, real channel.
+export class Phone {
+  channel!: Channel<'runtime'>
+  output = ''
+  cursor = 0
+  infos: TerminalInfo[] = []
+  gaps: string[] = []
+  close = () => {}
+  constructor(readonly who: Actor) {}
+  async connect(relay: Omit<RelayOptions, 'identity'>, node: string, target?: Target) {
+    const link = await connectRelay({ ...relay, identity: this.who.me })
+    this.close = () => link.close()
+    try {
+      this.channel = await connect(await link.open(node), this.who.me, { surface: 'runtime', audience: node, target })
+    } catch (error) {
+      link.close()
+      throw error
+    }
+    this.channel.onevent = (event) => {
+      if (event.event === 'terminal.info') this.infos.push(event.info)
+    }
+    return this
+  }
+  async attach(info: Pick<TerminalInfo, 'terminal' | 'life'>, cursor?: number) {
+    const { terminal, life } = info
+    let expected = cursor
+    this.channel.ondata = (_stream, at, bytes) => {
+      if (expected !== undefined && at !== expected) this.gaps.push(`${expected}->${at}`)
+      expected = this.cursor = at + bytes.length
+      this.output += Buffer.from(bytes).toString('latin1')
+      void this.channel.call('terminal.ack', { terminal, life, cursor: this.cursor }).catch(() => {})
+    }
+    return this.channel.call('terminal.attach', { terminal, life, stream: 1, cursor })
+  }
+  write(info: Pick<TerminalInfo, 'terminal' | 'life'>, data: string, write = hex(random(8))) {
+    const { terminal, life } = info
+    return this.channel.call('terminal.write', { terminal, life, write, data: toBase64(utf8(data)) })
+  }
+  async sees(pattern: RegExp, ms?: number) {
+    return eventually(() => pattern.exec(this.output) ?? undefined, ms)
+  }
+}
