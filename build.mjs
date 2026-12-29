@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
-const outfile = resolve(process.argv[2] || resolve(root, 'dist'), 'tether.cjs')
+const outfile = resolve(process.argv[2] || resolve(root, 'dist'), 'nodia.cjs')
 await build({
+  absWorkingDir: root,
   entryPoints: [resolve(root, 'src/main.ts')],
   outfile,
   platform: 'node',

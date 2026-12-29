@@ -39,28 +39,28 @@ async function withSession(sandboxId: string, run: (session: Session) => Promise
 const setup = `set -eu
 test "$(git -C /workspace rev-parse --show-toplevel)" = /workspace
 sudo -n sh -eu -c '
-  install -d -m 755 /run/sshd /etc/tether
-  cd /etc/tether
+  install -d -m 755 /run/sshd /etc/nodia
+  cd /etc/nodia
   ssh-keygen -q -t ed25519 -N "" -f host
   printf "%s\\n" "$1" > authorized_keys
   chmod 644 authorized_keys
   cat > config <<EOF
-HostKey /etc/tether/host
-AuthorizedKeysFile /etc/tether/authorized_keys
+HostKey /etc/nodia/host
+AuthorizedKeysFile /etc/nodia/authorized_keys
 UsePAM yes
 AllowUsers tenki
 AuthenticationMethods publickey
 Subsystem sftp internal-sftp
 EOF
-  /usr/sbin/sshd -t -f /etc/tether/config
+  /usr/sbin/sshd -t -f /etc/nodia/config
   cat host.pub
-' tether "$1"`
+' nodia "$1"`
 
 export async function prepare(sandboxId: string, key: string, host: string, signal: AbortSignal) {
-  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'tether', '-f', key])
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'nodia', '-f', key])
   const pub = readFileSync(key + '.pub', 'utf8').trim()
   await withSession(sandboxId, async (session) => {
-    const result = await session.exec(['sh', '-c', setup, 'tether', pub], {
+    const result = await session.exec(['sh', '-c', setup, 'nodia', pub], {
       signal,
       timeoutMs: 30000
     })
@@ -79,7 +79,7 @@ export async function prepare(sandboxId: string, key: string, host: string, sign
 export async function proxy(sandboxId: string) {
   await withSession(sandboxId, async (session) => {
     const child = session.run(
-      ['sudo', '-n', '/usr/sbin/sshd', '-i', '-e', '-f', '/etc/tether/config'],
+      ['sudo', '-n', '/usr/sbin/sshd', '-i', '-e', '-f', '/etc/nodia/config'],
       {
         stdin: Readable.toWeb(process.stdin),
         streamOnly: true

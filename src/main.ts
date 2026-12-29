@@ -6,9 +6,9 @@ import { execFileSync } from 'node:child_process'
 import { id, localHub } from './hub'
 import { credentials, prepare, proxy } from './ssh'
 
-const root = join(homedir(), '.tether')
+const root = join(homedir(), '.nodia')
 const usage =
-  'tether doctor | create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]'
+  'nodia doctor | create NAME | ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]'
 
 function quote(path: string) {
   if (/[\r\n%]/.test(path)) throw new Error('Unsupported path in SSH proxy')
@@ -35,7 +35,7 @@ async function main([mode, arg, ...options]: string[]) {
     expected = { boxId: id(box), sandboxId: id(sandbox) }
   }
   const hash = createHash('sha256').update(id(arg)).digest('hex').slice(0, 24)
-  const name = 'tether-' + hash
+  const name = 'nodia-' + hash
   const dir = join(root, name)
   const key = join(dir, 'identity')
   const state = join(dir, 'state.json')
@@ -43,7 +43,7 @@ async function main([mode, arg, ...options]: string[]) {
   function target(sandboxId: string) {
     return {
       host:
-        'tether-' + createHash('sha256').update(sandboxId).digest('hex').slice(0, 24) + '.invalid',
+        'nodia-' + createHash('sha256').update(sandboxId).digest('hex').slice(0, 24) + '.invalid',
       port: 22,
       user: 'tenki',
       identityFile: key,
@@ -148,6 +148,6 @@ async function main([mode, arg, ...options]: string[]) {
 }
 
 main(process.argv.slice(2)).catch((error) => {
-  console.error('Tether:', error.message)
+  console.error('Nodia:', error.message)
   process.exitCode = 1
 })

@@ -1,11 +1,11 @@
 {
-  "name": "@swaplabs/tether",
+  "name": "@swaplabs/nodia",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "check:changed": "pnpm build && node --check dist/tether.cjs && node dist/tether.cjs --help"
+    "check:changed": "pnpm build && node --check dist/nodia.cjs && node dist/nodia.cjs --help"
   },
   "dependencies": {
     "@tenkicloud/sandbox": "1.15.0"
