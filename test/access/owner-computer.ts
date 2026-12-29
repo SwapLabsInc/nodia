@@ -17,10 +17,10 @@ import { scratch, sweep } from './guest'
 import type { Actor } from './network'
 
 const cli = process.env.NODIA_TEST_CLI!
-export const app = 'https://app.example/'
+export const defaultApp = 'https://app.example/'
 
 // A person's computer: its own HOME, a project, and an `ssh` that reaches private pretend hosts.
-export function computer(relay?: string) {
+export function computer(relay?: string, app = defaultApp) {
   const root = scratch()
   const home = join(root, 'home')
   const bin = join(root, 'bin')
@@ -114,7 +114,7 @@ export async function pairPhone(
   shown: (digits: string) => void,
   options: { label?: string; breakCommitment?: boolean; dropReply?: boolean } = {}
 ): Promise<Paired> {
-  const invitation = 'link' in how ? readInvitation(how.link, app) : undefined
+  const invitation = 'link' in how ? readInvitation(how.link, defaultApp) : undefined
   const relay = invitation?.relay ?? (how as { relay: string }).relay
   const mailbox = invitation?.mailbox ?? (await mailboxForCode((how as { code: string }).code))
   const link = await connectRelay({ url: relay, identity: who.me, mailbox })

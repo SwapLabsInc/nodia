@@ -92,7 +92,8 @@ export async function network(relays: string[]) {
           until: d.until ?? expiresAt,
           rows,
           tombstones: [],
-          routes: await routes(d.me.key, 'device')
+          routes: await routes(d.me.key, 'device'),
+          authority: authority && { key: authority.key }
         }
       })
     for (const n of nodes)

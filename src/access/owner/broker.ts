@@ -40,7 +40,8 @@ import {
 import { sign } from '../protocol/signed'
 import { forReader } from '../protocol/snapshot'
 import { accessResults, type AccessResult } from '../contract'
-import { publish, replication, windowMs } from './publish'
+import { discover, type Found } from './inventory'
+import { publish, reconcile, replication, windowMs } from './publish'
 import { scheduleSync } from './schedule'
 import { change, newToken, ownerKeys, read, root } from './state'
 
@@ -194,6 +195,11 @@ export async function runBroker() {
       ]
       return structuredClone(s)
     })
+    // The phone should see what already exists right away. Setting it up follows in the background.
+    const none = { candidates: [], excluded: [], partial: true }
+    const slow = new Promise<Found>((resolve) => setTimeout(resolve, 4000, none))
+    const found = await Promise.race([discover(current).catch(() => none), slow])
+    await change((s) => reconcile(s, found))
     const snapshot = await publish(true)
     if (!snapshot) throw new Fault('access')
     winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }

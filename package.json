@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "typecheck": "tsc -p . && tsc -p apps/mobile",
+    "typecheck": "tsc -p . && tsc -p apps/mobile && tsc -p test/access",
     "test:access": "node test/run.mjs",
     "check:changed": "pnpm typecheck && pnpm build && node --check dist/nodia.cjs && node dist/nodia.cjs --help && node --test --test-concurrency=1 test/rpc.test.mjs && pnpm test:access"
   },
@@ -28,6 +28,7 @@
     "@types/node": "24.10.1",
     "@types/qrcode": "^1.5.6",
     "@types/ws": "^8.18.2",
+    "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "esbuild": "0.28.2",
     "jsqr": "1.4.0",

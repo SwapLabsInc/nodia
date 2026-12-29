@@ -1,13 +1,24 @@
 {
   "compilerOptions": {
-    "lib": ["ES2024"],
+    "lib": [
+      "ES2024"
+    ],
     "target": "ES2024",
     "module": "preserve",
     "strict": true,
     "allowJs": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src", "test/access"]
+  "include": [
+    "src",
+    "test/access"
+  ],
+  "exclude": [
+    "test/access/app.test.ts",
+    "test/access/browser.ts"
+  ]
 }

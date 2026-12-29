@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { globSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildApp } from '../apps/mobile/build.mjs'
 
 // Bundles the TypeScript tests that were named, or every access test, and runs them with node:test.
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -33,6 +34,8 @@ try {
     minifyWhitespace: true,
     legalComments: 'none'
   })
+  // Same app, except that it may talk to a relay on loopback.
+  await buildApp(join(out, 'mobile'), { version: 'test', loopback: true })
   const cli = spawnSync(process.execPath, ['build.mjs', join(out, 'cli')], { cwd: root })
   if (cli.status !== 0) throw new Error('CLI build failed: ' + cli.stderr)
   await build({
@@ -70,6 +73,7 @@ try {
         NODIA_TEST_RUNTIME: join(out, 'runtime.cjs'),
         NODIA_TEST_AUTHORITY: join(out, 'authority.cjs'),
         NODIA_TEST_CLOUD: join(out, 'cloud.cjs'),
+        NODIA_TEST_APP: join(out, 'mobile'),
         NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')
       }
     }

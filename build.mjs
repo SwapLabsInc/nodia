@@ -1,8 +1,9 @@
 import { build } from 'esbuild'
 import { z } from 'zod'
-import { chmod, cp, mkdir, readFile } from 'node:fs/promises'
+import { chmod, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
+import { buildApp } from './apps/mobile/build.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const outdir = resolve(process.argv[2] || resolve(root, 'dist'))
@@ -78,18 +79,7 @@ if (!process.argv[2]) {
     outExtension: { '.js': '.cjs' }
   })
   const app = resolve(outdir, 'mobile')
-  await mkdir(app, { recursive: true })
-  await build({
-    absWorkingDir: root,
-    entryPoints: { app: resolve(root, 'apps/mobile/src/main.ts') },
-    outdir: app,
-    platform: 'browser',
-    target: 'es2022',
-    format: 'esm',
-    bundle: true,
-    minify: true,
-    legalComments: 'linked'
-  })
-  await cp(resolve(root, 'apps/mobile/index.html'), resolve(app, 'index.html'))
-  console.log(app)
+  const { version } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
+  const { bytes } = await buildApp(app, { version })
+  console.log(app + ' (' + Math.round(bytes / 1024) + ' KB)')
 }
