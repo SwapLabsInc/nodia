@@ -77,17 +77,26 @@ export async function exclusive<T>(dir: string, task: () => Promise<T>): Promise
   }
 }
 
-export async function arm(session: Session, boxId: string, previous?: Lease, extend = false) {
+export async function arm(
+  session: Session,
+  boxId: string,
+  previous?: Lease,
+  reason: 'refresh' | 'active' | 'extend' = 'refresh'
+) {
   if (session.state !== 'RUNNING') throw new Error('Session is not running')
   const now = Date.now()
-  const limitAt = previous?.limitAt ?? now + windowMs
-  if (!extend && now >= limitAt)
+  const idleAt = now + idleMs
+  let limitAt = previous?.limitAt ?? now + windowMs
+  // Only live client activity can carry work past the unattended limit, one idle interval at a time.
+  if (reason === 'active') limitAt = Math.max(limitAt, idleAt)
+  if (reason === 'extend') limitAt += windowMs
+  if (now >= limitAt)
     throw new Error('Runtime limit reached. Pause and resume to start another session.')
   const next: Lease = {
     boxId,
     sandboxId: session.id,
-    limitAt: extend ? limitAt + windowMs : limitAt,
-    idleAt: now + idleMs
+    limitAt,
+    idleAt
   }
   const until = Math.min(next.limitAt, next.idleAt)
   // Replacing a deadline makes an ambiguous response safe to reconcile. extend() is additive.

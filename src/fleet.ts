@@ -58,11 +58,11 @@ async function updateLease(session: Session, vm: Candidate, dir: string, req: Re
   const box = id(vm.boxId)
   const previous = readLease(dir, box, session.id)
   const now = Date.now()
-  const active = req.active.has(key(vm))
+  const active = req.action === 'tick' && req.active.has(key(vm))
   const extend = req.action === 'extend'
   if (extend && (!previous || req.limitAt !== previous.limitAt))
     throw new Error('Runtime limit changed. Refresh before extending.')
-  if (previous && !extend) {
+  if (previous && !extend && !active) {
     const until = Math.min(previous.limitAt, previous.idleAt)
     if (until <= now) {
       await localHub().action(box, 'pause')
@@ -71,12 +71,11 @@ async function updateLease(session: Session, vm: Candidate, dir: string, req: Re
     }
     const drift = session.sticky || session.timeoutAt.getTime() > until + 10000
     if (
-      !active &&
       !drift &&
       (until - now > 180000 || previous.limitAt === until || !(await building(session)))
     )
       return
-    if (drift && !active) {
+    if (drift) {
       await session.update({ sticky: false, maxDurationMs: Math.max(1, until - Date.now()) })
       if (session.sticky || Math.abs(session.timeoutAt.getTime() - until) > 10000)
         throw new Error('Session deadline mismatch')
@@ -84,7 +83,7 @@ async function updateLease(session: Session, vm: Candidate, dir: string, req: Re
       return
     }
   }
-  const next = await arm(session, box, previous, extend)
+  const next = await arm(session, box, previous, extend ? 'extend' : active ? 'active' : 'refresh')
   saveState(dir, next)
   vm.timeoutAt = session.timeoutAt.getTime()
 }

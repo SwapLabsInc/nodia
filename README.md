@@ -104,10 +104,11 @@ automatic backup, replacement, migration or multi-device handoff.
 ## Runtime and cost controls
 
 Each VM starts with a 15-minute provider deadline. A client reports workspace
-activity through the CLI. Nodia refreshes the deadline up to a four-hour
-continuous runtime limit. Explicit extension adds four hours to the limit and
-keeps idle expiry enabled. A resume from paused starts a new window. An SSH
-connection alone does not renew it. No client daemon or concurrency limit is
+activity through the CLI. Each report of user input or active chat work keeps
+that VM running for another 15 minutes, even across the four-hour limit.
+Without client activity, guest builds can renew idle time only up to that
+limit. Explicit extension adds four hours and keeps idle expiry enabled.
+A resume from paused starts a new window. An SSH connection alone does not renew it. No client daemon or concurrency limit is
 required. The managed hub gets the same initial timeout on its next start.
 Nodia sets and verifies the deadline again on each successful create and resume.
 
@@ -133,7 +134,9 @@ for partial failures. Times are Unix milliseconds. Examples use placeholder IDs.
 - `{"action":"tick","active":["box.sandbox"]}` reports recent work. Call at startup
   and about every 30 seconds while running, even when `active` is empty. Near
   idle expiry Nodia checks for common build tools in the guest. Custom workloads
-  should report activity directly. Warn users when `deadline` is within two minutes.
+  should report activity directly. Send active IDs only for live work or recent
+  input. Merely having an open chat does not count. Warn users when `deadline`
+  is within two minutes.
 - `{"action":"extend","id":"box.sandbox","limitAt":1800000000000}` requires the
   last observed limit to prevent duplicate extensions.
 - `{"action":"pause","id":"box.sandbox"}` pauses one VM. `{"action":"pauseAll"}`
