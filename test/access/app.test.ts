@@ -1990,6 +1990,8 @@ describe('without a relay', { concurrency: 4 }, () => {
         )
       await says(page, 'checkout-api', online)
       await page.emulateMedia({ reducedMotion: 'reduce' })
+      // What had begun to move before that still ends.
+      await settle(200)
       await page.getByRole('button', { name: 'Start something new' }).click()
       assert.deepEqual(await moving(), [])
       await close()
