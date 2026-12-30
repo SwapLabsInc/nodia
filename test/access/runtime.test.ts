@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type AddressInfo, type Socket as Tcp } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -872,6 +872,25 @@ test('work is reported to the authority over a relay that was switched on after 
   )
   t.after(() => desk.kill('SIGKILL'))
   await eventually(() => heard.includes('working'))
+})
+
+test('a runtime whose process is wedged is replaced when it is started, and its terminals stay', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const before = await w.phone(who)
+  const shell = await before.channel.call('terminal.create', { kind: 'shell', ...size })
+  // It holds its lock and answers nothing, as a version before this one could while stopping.
+  const pid = daemonPid(node.home, node.target)
+  process.kill(pid, 'SIGSTOP')
+  rmSync(join(node.home, '.nodia-runtime', node.target.workspace, 'control.sock'))
+  await w.run(node, 'start')
+  assert.notEqual(daemonPid(node.home, node.target), pid)
+  const after = await w.phone(who)
+  const [listed] = await after.channel.call('terminal.list', {})
+  assert.equal(listed.life, shell.life)
+  assert.equal(listed.state, 'running')
 })
 
 test('reinstalling with another address, another name or none takes effect and ends no terminal', async (t) => {

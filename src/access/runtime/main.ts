@@ -43,20 +43,34 @@ done`
 
 async function start(id = workspace()) {
   const dir = directory(id)
-  if (runningPid(join(dir, 'daemon.pid')) === undefined) {
+  const lock = join(dir, 'daemon.pid')
+  const supervise = () =>
     spawn('/bin/sh', ['-c', supervisor, process.execPath, program, id], {
       cwd: dir,
       detached: true,
       stdio: 'ignore'
     }).unref()
-  }
-  const until = Date.now() + 15_000
-  while (Date.now() < until) {
+  let before = runningPid(lock)
+  if (before === undefined) supervise()
+  const began = Date.now()
+  while (Date.now() < began + 15_000) {
     const status = await ask({ do: 'status' }, id, 3000).catch(() => undefined)
     if (status) return status
+    // A process that was there before and has answered nothing for this long is not going to. An
+    // earlier version could hang while stopping, for one. It is replaced. Terminals are not its
+    // children, so they stay.
+    if (before !== undefined && Date.now() - began > 5000 && runningPid(lock) === before) {
+      process.kill(before, 'SIGKILL')
+      for (let i = 0; i < 20 && runningPid(lock) !== undefined; i++) await pause(50)
+      before = undefined
+      if (runningPid(lock) === undefined) supervise()
+    }
     await pause(100)
   }
-  throw new AccessFault('unavailable', 'The workspace runtime did not start')
+  throw new AccessFault(
+    'unavailable',
+    'The workspace runtime did not start. Run nodia access enroll again.'
+  )
 }
 
 async function stop(id = workspace()) {
