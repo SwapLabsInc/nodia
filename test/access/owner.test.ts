@@ -760,7 +760,7 @@ describe('without a relay', { concurrency: true }, () => {
   })
 
   test('while a phone is being let in, a cancel is refused and the phone ends up a member', async (t) => {
-    const { pc, ts, workspaceId } = await ready(t)
+    const { pc, workspaceId } = await ready(t)
     const phone = await actor()
     const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
     const digits = Promise.withResolvers<string>()
@@ -794,7 +794,6 @@ describe('without a relay', { concurrency: true }, () => {
       (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).state,
       'paired'
     )
-    void ts
   })
 
   test('records written before addresses existed are read, kept and built on', async (t) => {
@@ -1033,7 +1032,7 @@ describe('without a relay', { concurrency: true }, () => {
       )
       // A workspace on a machine without Tailscale is something that could work, as far as the
       // records go. Starting to pair finds out, and leaves nothing behind.
-      const { workspaceId } = await pc.up('first', 'one')
+      await pc.up('first', 'one')
       assert.equal((await pc.rpc({ method: 'access.capabilities' })).pairing, 'ready')
       await assert.rejects(
         pc.rpc({ method: 'access.pair.start', include: 'all' }),
@@ -1041,7 +1040,6 @@ describe('without a relay', { concurrency: true }, () => {
       )
       assert.deepEqual(runtimes(pc, 'one'), [])
       assert.deepEqual(stateOf(pc).pairings ?? [], [])
-      void workspaceId
     }
     await Promise.all([here(true), here(false), nowhere()])
   })

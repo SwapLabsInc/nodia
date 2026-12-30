@@ -232,8 +232,9 @@ async function manage(args: string[]) {
           'This forgets every phone and creates a new network. Pass --confirm, then pair again.'
         )
       if (configured()) {
-        // A reset forgets what there is to take away, so this is the last chance to do it.
-        const left = await forget()
+        // A reset forgets what there is to take away, so this is the last chance to do it. Records
+        // that cannot be read are what a reset is for, and name nothing that could be taken away.
+        const left = await forget().catch(() => [])
         if (left.length)
           console.log(
             `${left.length} address(es) could not be taken away, because where they are did not answer. They are forgotten now.`
