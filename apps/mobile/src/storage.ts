@@ -5,18 +5,23 @@ import {
   type Identity,
   type Keys
 } from '../../../src/access/protocol/keys'
-import type { Snapshot } from '../../../src/access/protocol/schema'
+import { z } from 'zod'
+import { key, label, networkId, type Snapshot } from '../../../src/access/protocol/schema'
 
-export type Paired = {
-  owner: string
-  network: string
-  relay: string
-  pairedAt: number
-  name: string
-}
+const paired = z.strictObject({
+  v: z.literal(2),
+  owner: key,
+  network: networkId,
+  pairedAt: z.number().int().positive(),
+  name: label
+})
+export type Paired = z.infer<typeof paired>
+// Before version 2 the record also named the relay the phone had paired through. Nothing read it, and
+// where to ask has always come from the directory, so the rest carries over as it is.
+const pairedBefore = paired.omit({ v: true }).extend({ relay: z.string() })
 export type Records = {
   keys: Keys
-  paired: Paired
+  paired: unknown
   // Stays sealed on the phone too. Only the key above can open it.
   snapshot: { value: Snapshot; checkedAt: number }
   wake: Record<string, string>
@@ -45,6 +50,18 @@ export const load = <K extends keyof Records>(key: K) =>
   run('readonly', (s) => s.get(key)) as Promise<Records[K] | undefined>
 export const save = <K extends keyof Records>(key: K, value: Records[K]) =>
   run('readwrite', (s) => s.put(value, key)).then(() => {})
+
+// Throws for a record this version cannot read. That is never the same as not being paired.
+export async function loadPaired(): Promise<Paired | undefined> {
+  const stored = await load('paired')
+  if (stored === undefined) return
+  const current = paired.safeParse(stored)
+  if (current.success) return current.data
+  const { relay: _relay, ...rest } = pairedBefore.parse(stored)
+  const upgraded: Paired = { v: 2, ...rest }
+  await save('paired', upgraded)
+  return upgraded
+}
 
 export type Device = { me: Identity; keys: Keys; seal: string }
 const deviceFrom = async (keys: Keys): Promise<Device> => ({

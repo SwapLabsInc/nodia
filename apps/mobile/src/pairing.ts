@@ -6,21 +6,26 @@ import {
   verificationDigits
 } from '../../../src/access/protocol/pairing'
 import { connectRelay } from '../../../src/access/protocol/relay-client'
+import { z } from 'zod'
 import { AccessFault, relayUrl, type Invitation } from '../../../src/access/protocol/schema'
 import { openDirectory, type Directory } from './network'
 import type { Device, Paired } from './storage'
 
 export type Way = { invitation: Invitation } | { code: string; relay: string }
 
-export async function defaultRelay(): Promise<string | undefined> {
-  try {
-    const response = await fetch('/config.json', { credentials: 'omit' })
-    const parsed = relayUrl.safeParse(((await response.json()) as { relay?: unknown }).relay)
-    return parsed.success ? parsed.data : undefined
-  } catch {
-    return undefined
-  }
-}
+const config = z.strictObject({ relay: relayUrl.nullable() })
+let asked: Promise<string | null | undefined> | undefined
+// The relay this copy of the app was published for. A typed code needs one, because it has no room
+// for an address. Null when it names none, which is also how an unreadable file counts, since that
+// only hides the typed code. Undefined when the file could not be fetched, and then it is asked again.
+export const defaultRelay = () =>
+  (asked ??= fetch('/config.json', { credentials: 'omit' }).then(
+    async (response) => {
+      const parsed = config.safeParse(await response.json().catch(() => undefined))
+      return parsed.success ? parsed.data.relay : null
+    },
+    () => (asked = undefined)
+  ))
 
 // Runs one attempt. The caller retries with the same device, which the owner recognises.
 export async function pairOnce(
@@ -31,9 +36,10 @@ export async function pairOnce(
   signal: AbortSignal
 ): Promise<{ paired: Paired; directory: Directory }> {
   const invitation = 'invitation' in way ? way.invitation : undefined
-  const relay = 'invitation' in way ? way.invitation.meet : way.relay
+  // A workspace, the owner's computer or a relay: whatever answers there speaks the same protocol.
+  const meet = 'invitation' in way ? way.invitation.meet : way.relay
   const mailbox = 'invitation' in way ? way.invitation.mailbox : await mailboxForCode(way.code)
-  const link = await connectRelay({ url: relay, identity: device.me, mailbox, signal })
+  const link = await connectRelay({ url: meet, identity: device.me, mailbox, signal })
   const stop = () => link.close()
   signal.addEventListener('abort', stop, { once: true })
   try {
@@ -68,7 +74,7 @@ export async function pairOnce(
     const directory = await openDirectory(snapshot, owner, device)
     return {
       directory,
-      paired: { owner, network: directory.view.network, relay, pairedAt: Date.now(), name }
+      paired: { v: 2, owner, network: directory.view.network, pairedAt: Date.now(), name }
     }
   } finally {
     signal.removeEventListener('abort', stop)

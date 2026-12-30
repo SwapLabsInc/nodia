@@ -3,7 +3,6 @@ import { hex, random } from '../../../src/access/protocol/bytes'
 import {
   AccessFault,
   label as labelSchema,
-  relayUrl,
   type Invitation,
   type OperationView,
   type Reply,
@@ -12,10 +11,10 @@ import {
 } from '../../../src/access/protocol/schema'
 import { retryDelay } from '../../../src/access/protocol/limits'
 import { ago, button, day, duration, h } from './dom'
-import { Network, openDirectory, type Directory } from './network'
+import { Network, openDirectory, usesTailscale, type Directory } from './network'
 import { defaultRelay, installed, pairOnce, platform, type Way } from './pairing'
 import { TerminalSession, type Status } from './session'
-import { forget, load, openDevice, save, type Device, type Paired } from './storage'
+import { forget, load, loadPaired, openDevice, save, type Device, type Paired } from './storage'
 
 declare const VERSION: string
 type Freshness = 'checking' | 'fresh' | 'offline'
@@ -74,37 +73,58 @@ function message(title: string, text: string, ...actions: Node[]) {
 
 // Pairing ----------------------------------------------------------------------------------------
 
+// The relay named by this copy of the app, once that is known. Null means it names none.
+let codeRelay: string | null | undefined
+
 function welcome(problem?: string) {
-  screen(() => {
-    const iphone = /^iP/.test(platform()) && !installed()
-    show(
-      h(
-        'main',
-        { class: 'page center' },
-        heading('Connect this phone'),
+  screen((signal) => {
+    const iphone = /^iP/.test(platform())
+    const safari = iphone && !installed()
+    const render = () =>
+      show(
         h(
-          'p',
-          {},
-          'On the computer with your workspaces, run ',
-          h('code', {}, 'nodia pair'),
-          ' or choose Pair phone in Orca.'
-        ),
-        problem && h('p', { class: 'problem', attrs: { role: 'alert' } }, problem),
-        iphone &&
+          'main',
+          { class: 'page center' },
+          heading('Connect this phone'),
           h(
             'p',
-            { class: 'note' },
-            'First add Nodia to your Home Screen from the Share menu, then open it from there. What you connect in Safari may not carry over.'
+            {},
+            'On the computer with your workspaces, run ',
+            h('code', {}, 'nodia pair'),
+            ' or choose Pair phone in Orca.'
           ),
-        h(
-          'div',
-          { class: 'actions' },
-          button('Scan the code', scanning, iphone ? '' : 'primary'),
-          button('Enter a code instead', () => void typing(), 'quiet')
-        ),
-        iphone && h('p', { class: 'small' }, 'You can still connect in Safari for now.')
+          problem && h('p', { class: 'problem', attrs: { role: 'alert' } }, problem),
+          safari &&
+            h(
+              'p',
+              { class: 'note' },
+              'First add Nodia to your Home Screen from the Share menu, then open it from there. What you connect in Safari may not carry over.'
+            ),
+          h(
+            'div',
+            { class: 'actions' },
+            button('Scan the code', scanning, safari ? '' : 'primary'),
+            codeRelay && button('Enter a code instead', () => typing(codeRelay!), 'quiet')
+          ),
+          // A short code has no room for an address, so without a relay the link has to be opened.
+          codeRelay === null &&
+            h(
+              'p',
+              { class: 'small' },
+              "Or scan the code with your phone's camera app and open the link it shows.",
+              iphone &&
+                installed() &&
+                ' On an iPhone that link may open in Safari instead of this app.'
+            ),
+          safari && h('p', { class: 'small' }, 'You can still connect in Safari for now.')
+        )
       )
-    )
+    render()
+    if (codeRelay === undefined)
+      void defaultRelay().then((relay) => {
+        codeRelay = relay
+        if (!signal.aborted) render()
+      })
   })
 }
 function scanning() {
@@ -126,7 +146,7 @@ function scanning() {
         { class: 'page scan' },
         video,
         hint,
-        button('Enter a code instead', () => void typing(), 'quiet')
+        codeRelay && button('Enter a code instead', () => typing(codeRelay!), 'quiet')
       )
     )
     import('./scan')
@@ -146,14 +166,16 @@ function scanning() {
           signal
         )
       )
-      .catch(() => {
-        if (!signal.aborted)
-          void typing('Nodia cannot use the camera. Enter the code shown under it instead.')
+      .catch(async () => {
+        const relay = await defaultRelay()
+        if (signal.aborted) return
+        if (relay)
+          typing(relay, 'Nodia cannot use the camera. Enter the code shown under it instead.')
+        else welcome('Nodia cannot use the camera here.')
       })
   })
 }
-async function typing(note?: string) {
-  const known = await defaultRelay()
+function typing(relay: string, note?: string) {
   screen(() => {
     const code = h('input', {
       type: 'text',
@@ -167,16 +189,6 @@ async function typing(note?: string) {
         required: true
       }
     })
-    const relay = h('input', {
-      type: 'url',
-      attrs: {
-        id: 'relay',
-        autocomplete: 'off',
-        placeholder: 'https://',
-        value: known,
-        required: true
-      }
-    })
     const problem = h('p', { class: 'problem', attrs: { role: 'alert' } })
     const form = h(
       'form',
@@ -185,15 +197,8 @@ async function typing(note?: string) {
         on: {
           submit: (event) => {
             event.preventDefault()
-            const address = relayUrl.safeParse(relay.value.trim())
             try {
-              const typed = normalizeCode(code.value)
-              if (!address.success)
-                throw new AccessFault(
-                  'invalid',
-                  'Enter the relay address from your computer, starting with https://'
-                )
-              void pairing({ code: typed, relay: address.data })
+              void pairing({ code: normalizeCode(code.value), relay })
             } catch (error) {
               problem.textContent = words(error)
             }
@@ -203,7 +208,6 @@ async function typing(note?: string) {
       note && h('p', {}, note),
       h('label', { attrs: { for: 'code' } }, 'Code'),
       code,
-      ...(known ? [] : [h('label', { attrs: { for: 'relay' } }, 'Relay address'), relay]),
       problem,
       h('button', { class: 'button primary', type: 'submit' }, 'Connect')
     )
@@ -293,55 +297,96 @@ function enter(next: Paired, found: Directory) {
   paired = next
   directory = found
   network = new Network(device, next, () => directory)
-  network.onlive = () => current?.()
+  network.onchange = () => current?.()
   list()
-  void refresh()
+  startOver()
 }
+const lookEveryMs = 30_000
 let refreshing: Promise<void> | undefined
 let again: ReturnType<typeof setTimeout> | undefined
 let misses = 0
-// While somebody is looking, keep looking: soon when nothing answered, now and then when it did.
+let lookedAt = 0
+// Raised whenever everything starts over, so a round that began before then publishes nothing.
+let turn = 0
+// Only while somebody has the list in front of them: soon when nothing answered, now and then when
+// it did. Nothing is asked from the background or from behind another screen.
 function lookAgain() {
   clearTimeout(again)
-  if (document.visibilityState !== 'visible' || !paired || blocked) return
-  const wait = freshness === 'fresh' ? 30_000 : 1000 + retryDelay(misses)
+  if (document.visibilityState !== 'visible' || !paired || blocked || !current) return
+  const wait =
+    freshness === 'fresh'
+      ? Math.max(0, lookedAt + lookEveryMs - Date.now())
+      : 1000 + retryDelay(misses)
   again = setTimeout(() => void refresh(), wait)
+}
+// Rows on screen are the only ones asked whether they answer, each at its own address.
+function watch() {
+  if (document.visibilityState !== 'visible' || !current) return
+  const rows = new Map(directory.view.rows.map((row) => [row.workspace, row]))
+  network.look(
+    [...root.querySelectorAll<HTMLElement>('li[data-workspace]')].flatMap((element) => {
+      const { top, bottom } = element.getBoundingClientRect()
+      const row = rows.get(element.dataset.workspace!)
+      return row && bottom > 0 && top < innerHeight ? [row] : []
+    })
+  )
 }
 function refresh(): Promise<void> {
   if (!paired) return Promise.resolve()
   clearTimeout(again)
+  const mine = turn
   return (refreshing ??= (async () => {
+    let saving = Promise.resolve()
     try {
-      const { found, answered, trust } = await network.refresh()
-      if (found) {
-        directory = found
-        await save('snapshot', { value: found.verified.snapshot, checkedAt: Date.now() })
-      } else if (answered) {
-        directory = { ...directory, checkedAt: Date.now() }
-        await save('snapshot', { value: directory.verified.snapshot, checkedAt: Date.now() })
-      }
+      // Every answer is shown as it arrives. The slowest place asked does not hold up the first.
+      const round = network.refresh((found) => {
+        if (mine !== turn) return
+        directory = found ?? { ...directory, checkedAt: Date.now() }
+        freshness = 'fresh'
+        const { verified, checkedAt } = directory
+        saving = saving.then(() => save('snapshot', { value: verified.snapshot, checkedAt }))
+        current?.()
+      })
+      watch()
+      const { answered, trust, revoked } = await round
+      await saving
+      if (mine !== turn) return
       freshness = answered ? 'fresh' : 'offline'
-      blocked = trust && {
-        title: 'This list cannot be trusted',
-        text:
-          trust.code === 'rollback'
-            ? 'Your computer started over with new keys. Connect this phone again.'
-            : 'Two different versions of your workspace list claim to be the same one. Nodia kept the version it already had. Check your computer, then connect again.'
-      }
-    } catch (error) {
-      freshness = 'offline'
-      if (error instanceof AccessFault && error.code === 'revoked')
-        blocked = {
-          title: 'This phone was removed',
-          text: 'Its access was ended from your computer. To use it again, connect it again.'
-        }
+      blocked = revoked
+        ? {
+            title: 'This phone was removed',
+            text: 'Its access was ended from your computer. To use it again, connect it again.'
+          }
+        : trust && {
+            title: 'This list cannot be trusted',
+            text:
+              trust.code === 'rollback'
+                ? 'Your computer started over with new keys. Connect this phone again.'
+                : 'Two different versions of your workspace list claim to be the same one. Nodia kept the version it already had. Check your computer, then connect again.'
+          }
+    } catch {
+      if (mine === turn) freshness = 'offline'
     } finally {
-      refreshing = undefined
-      misses = freshness === 'fresh' ? 0 : misses + 1
-      current?.()
-      lookAgain()
+      if (mine === turn) {
+        refreshing = undefined
+        lookedAt = Date.now()
+        misses = freshness === 'fresh' ? 0 : misses + 1
+        current?.()
+        lookAgain()
+      }
     }
   })())
+}
+// After the background, or when somebody asks: drop every socket and what was known about who
+// answers, and ask afresh.
+function startOver() {
+  turn++
+  refreshing = undefined
+  network.reset()
+  misses = 0
+  freshness = 'checking'
+  current?.()
+  void refresh()
 }
 const canAttach = () => directory.view.scopes.includes('attach')
 const expired = () =>
@@ -356,15 +401,17 @@ const seen: Record<Row['observed']['value'], string> = {
 }
 // The four facts stay separate: what was last seen, whether it answers, what is allowed, how old this is.
 function facts(row: Row) {
-  const { observed, node, capabilities } = row
-  const reachable = node !== undefined && network.live.has(node)
+  const { observed, capabilities } = row
+  const reachable = network.reachable(row)
   const lines = [
     `Last seen ${seen[observed.value]}, ${ago(observed.at)}`,
-    freshness === 'checking'
+    reachable === undefined
       ? 'Checking the connection…'
       : reachable
         ? 'Online'
-        : "Can't reach it right now"
+        : usesTailscale(row)
+          ? "Can't reach it. Check that Tailscale is on."
+          : "Can't reach it right now"
   ]
   let reason: string | undefined
   if (!canAttach()) reason = 'This phone can see the list only.'
@@ -373,19 +420,20 @@ function facts(row: Row) {
       observed.value === 'paused'
         ? 'Joins the next time you start it from your computer.'
         : 'Not set up for phones yet.'
-  else if (!reachable && freshness !== 'checking')
-    reason = capabilities.wake
-      ? undefined
-      : observed.value === 'paused' || observed.value === 'running'
-        ? 'If it is paused, resume it from your computer.'
-        : undefined
+  else if (reachable === false)
+    reason =
+      capabilities.wake && network.canStart()
+        ? undefined
+        : observed.value === 'paused' || observed.value === 'running'
+          ? 'If it is paused, resume it from your computer.'
+          : undefined
   return { lines, reachable, reason }
 }
 const providers = { docker: 'Docker', ssh: 'SSH', luxor: 'Luxor' }
 const describe = (row: Row) => `${providers[row.provider]} · ${row.workspace.slice(-4)}`
 
 function list() {
-  screen(() => {
+  screen((signal) => {
     const render = () => {
       const { rows } = directory.view
       const old = freshness === 'offline'
@@ -426,12 +474,7 @@ function list() {
                   ? `Nothing answered. This list is from ${day(directory.checkedAt)}.`
                   : `Up to date, ${ago(directory.checkedAt)}`
             ),
-            button(
-              'Refresh',
-              () => ((misses = 0), (freshness = 'checking'), void refresh()),
-              'quiet',
-              { disabled: freshness === 'checking' }
-            )
+            button('Refresh', startOver, 'quiet', { disabled: freshness === 'checking' })
           ),
           rows.length
             ? h('ul', { class: 'rows' }, ...rows.map(item))
@@ -450,22 +493,37 @@ function list() {
         )
       )
     }
-    current = render
-    render()
+    current = () => {
+      render()
+      watch()
+    }
+    let settle: ReturnType<typeof setTimeout> | undefined
+    addEventListener(
+      'scroll',
+      () => {
+        clearTimeout(settle)
+        settle = setTimeout(watch, 150)
+      },
+      { passive: true, signal }
+    )
+    signal.addEventListener('abort', () => clearTimeout(settle))
+    current()
+    lookAgain()
   })
 }
 function item(row: Row) {
   const { lines, reachable, reason } = facts(row)
   const mayOpen = canAttach() && row.capabilities.attach && !blocked && !expired()
   const mayWake =
-    !reachable &&
+    reachable === false &&
     row.capabilities.wake &&
+    network.canStart() &&
     directory.view.scopes.includes('wake') &&
     !blocked &&
     !expired()
   return h(
     'li',
-    { class: 'row' },
+    { class: 'row', attrs: { 'data-workspace': row.workspace } },
     h(
       'div',
       { class: 'what' },
@@ -482,7 +540,7 @@ function item(row: Row) {
       mayOpen &&
         button('Open', () => workspace(row), reachable ? 'primary' : '', {
           'aria-label': `Open ${row.label}`,
-          disabled: !reachable && freshness !== 'checking'
+          disabled: reachable === false
         }),
       mayWake &&
         button('Start…', () => void waking(row), 'primary', { 'aria-label': `Start ${row.label}` })
@@ -536,7 +594,7 @@ function workspace(row: Row) {
           'div',
           { class: 'actions' },
           stale
-            ? button('Refresh', () => (list(), void refresh()), 'primary')
+            ? button('Refresh', () => (list(), startOver()), 'primary')
             : button('Try again', () => workspace(row), 'primary')
         )
       )
@@ -940,11 +998,8 @@ function returning() {
   if (document.visibilityState !== 'visible') return clearTimeout(again)
   if (!paired) return
   // Sockets rarely survive the background, and nothing here relies on them doing so.
-  network.reset()
+  startOver()
   resume?.()
-  misses = 0
-  freshness = 'checking'
-  void refresh()
 }
 // The on-screen keyboard covers the page on iOS. Terminals use only what is left visible.
 const fitKeyboard = () =>
@@ -962,7 +1017,11 @@ export async function start(invited: Invitation | AccessFault | undefined) {
       'Nodia needs a browser that can keep private keys to itself. Use Safari 17 or newer, Chrome 137 or newer, or Firefox 130 or newer, outside private browsing.'
     )
   }
-  const [known, stored] = await Promise.all([load('paired'), load('snapshot')])
+  const unreadable = 'What this phone had stored cannot be read. Connect it again.'
+  const [known, stored] = await Promise.all([
+    loadPaired().catch(() => unreadable),
+    load('snapshot')
+  ])
   fitKeyboard()
   visualViewport?.addEventListener('resize', fitKeyboard)
   document.addEventListener('visibilitychange', returning)
@@ -971,12 +1030,19 @@ export async function start(invited: Invitation | AccessFault | undefined) {
   if (invited instanceof AccessFault) return welcome(invited.message)
   // Opening a link is not a decision. Somebody else may have sent it.
   if (invited) return asked(invited, known !== undefined)
+  if (typeof known === 'string') return welcome(known)
   if (!known || !stored) return welcome()
   try {
     enter(known, await openDirectory(stored.value, known.owner, device, stored.checkedAt))
   } catch {
-    welcome('What this phone had stored is damaged. Connect it again.')
+    welcome(unreadable)
   }
+}
+// An invitation that arrived while the app was open. It only asks, like one the app was opened with.
+export function invite(invited: Invitation | AccessFault) {
+  if (!device) return
+  if (invited instanceof AccessFault) return paired ? undefined : welcome(invited.message)
+  asked(invited, paired !== undefined)
 }
 export function offer(worker: ServiceWorker) {
   update = worker
