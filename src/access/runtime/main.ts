@@ -8,6 +8,7 @@ import { exits, runDaemon } from './daemon'
 import { hostTerminal, launch } from './host'
 import { dial } from '../local/peer'
 import { directory, enroll, runningPid, software } from './store'
+import { working } from './working'
 
 const program = resolve(process.argv[1])
 const [mode, argument, ...rest] = process.argv.slice(2)
@@ -91,6 +92,8 @@ async function main(): Promise<unknown> {
       return start()
     case 'stop':
       return stop().then(() => ({}))
+    case 'activity':
+      return working(workspace())
     case 'remove': {
       await stop()
       const dir = directory(workspace())

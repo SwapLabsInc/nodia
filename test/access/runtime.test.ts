@@ -662,3 +662,74 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
       return health.connections === 1
     })
 })
+
+// The process that owns one terminal: the parent of the program it started.
+function hostOf(terminal: string) {
+  const inside = execFileSync('/bin/sh', [
+    '-c',
+    `grep -lz "^NODIA_TERMINAL=.*/t/${terminal.slice(3)}.sock$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; true`
+  ])
+    .toString()
+    .split('\n')
+    .filter(Boolean)
+    .map(Number)
+  const parents = inside.map((pid) =>
+    Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))![1])
+  )
+  return parents.find((pid) => !inside.includes(pid))!
+}
+
+test('activity is answered by the terminals themselves, whatever state the rest is in', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const activity = async (): Promise<GuestActivity> => JSON.parse(await w.run(node, 'activity'))
+  const elsewhere = scratch()
+  t.after(() => sweep(elsewhere))
+  assert.equal(
+    await localGuest(elsewhere).run(
+      `node "${process.env.NODIA_TEST_RUNTIME}" activity ${workspace}`
+    ),
+    '{"active":false}\n'
+  )
+  assert.deepEqual(await activity(), { active: false })
+
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const p = await w.phone(who)
+  const shell = await p.channel.call('terminal.create', { kind: 'shell', ...size })
+  await p.attach(shell)
+  const onPhone = Date.now()
+  await p.write(shell, 'echo typed\n')
+  // Somebody typing is not a program at work.
+  const typed = await activity()
+  assert.equal(typed.active, false)
+  assert.ok(typed.inputAt! >= onPhone && typed.inputAt! <= Date.now())
+
+  // A task started from the person's own keyboard, which then types into it.
+  const dir = join(node.home, '.nodia-runtime', workspace)
+  const desk = spawn(
+    process.execPath,
+    [join(dir, 'runtime.cjs'), 'agent', workspace, '--', 'sleep', '300'],
+    { env: envs.get(node.home), stdio: ['pipe', 'ignore', 'ignore'] }
+  )
+  t.after(() => desk.kill('SIGKILL'))
+  await eventually(async () => (await activity()).active)
+  const atDesk = Date.now()
+  desk.stdin.write('x')
+  await eventually(async () => ((await activity()).inputAt ?? 0) >= atDesk)
+
+  await w.run(node, 'stop')
+  assert.equal((await status(node.guest, node.target)).running, false)
+  const down = await activity()
+  assert.equal(down.active, true)
+  assert.ok(down.inputAt! >= atDesk)
+  // Asking started nothing.
+  assert.equal((await status(node.guest, node.target)).running, false)
+
+  // A terminal that has stopped answering holds nobody up, and is not taken for work or for rest.
+  process.kill(hostOf(shell.terminal), 'SIGSTOP')
+  const started = Date.now()
+  assert.deepEqual(await activity(), down)
+  assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
+})
