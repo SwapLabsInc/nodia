@@ -18,7 +18,17 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { id, isNodiaName, localHub } from './hub'
-import { arm, exclusive, readLabel, readLease, resources, saveLabel, saveState } from './policy'
+import {
+  arm,
+  exclusive,
+  letGo,
+  readLabel,
+  readLease,
+  resources,
+  saveLabel,
+  saveState,
+  stopping
+} from './policy'
 import { fleet, launched } from './fleet'
 import { ensureGitRelay } from './git-relay'
 import { prepare, proxy, withSession } from './ssh'
@@ -44,8 +54,6 @@ const root = join(homedir(), '.nodia')
 // How long a VM that was started can take to show at the hub and the provider. Until then a look
 // that finds nothing has not found out anything.
 const settleMs = 5 * 60_000
-// How long a create that was told to stop is left alone to take back what it began.
-const stopMs = 30_000
 const minutes = (ms: number) => (ms > 60_000 ? Math.ceil(ms / 60_000) + ' minutes' : 'a minute')
 const usage = `${standaloneUsage}
 
@@ -277,15 +285,25 @@ async function instance(
       const abort = new AbortController()
       // The first signal cancels, and what follows is the cancelling: taking back a job, or a VM
       // that was started all the same. Whoever stops a whole group of processes reaches this one
-      // more than once, and a later signal must not cut that short. It is ignored for a while,
-      // and after that ends the process as it always would.
+      // more than once, and a later signal must not cut that short, so it is ignored.
+      // The cancelling can wait for a provider that keeps a connection open and says nothing,
+      // and nobody signals again. This process would then keep the machine's lock for ever, and
+      // nothing else could remove what it left. So after a while it ends by itself: the record
+      // says what was begun, and whoever destroys the workspace next takes that back.
       const cancel = () => {
         if (abort.signal.aborted) return
         abort.abort()
         setTimeout(() => {
-          process.off('SIGTERM', cancel)
-          process.off('SIGINT', cancel)
-        }, stopMs).unref()
+          letGo()
+          const end = () => process.exit(1)
+          // Whoever started this may be gone, and with them the other end of this pipe.
+          process.stderr.once('error', end)
+          process.stderr.write(
+            'Nodia: Stopping took too long, and what was started may still be there. ' +
+              'Destroy the workspace to remove it.\n',
+            end
+          )
+        }, stopping.limitMs).unref()
       }
       process.on('SIGTERM', cancel)
       process.on('SIGINT', cancel)

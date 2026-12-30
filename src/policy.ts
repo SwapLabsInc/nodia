@@ -70,11 +70,24 @@ export function readLabel(dir: string): string | undefined {
   }
 }
 
+// How long a create that was told to stop may take over taking back what it began. It keeps the
+// machine's lock for that time, and nobody else can touch the machine. A test may shorten it.
+export const stopping = { limitMs: 30_000 }
+
+// The lock files of this process, for one that has to end in the middle of what it holds them
+// for. Left behind, they would be this process's to all appearances until its number is given to
+// another one, and that one's from then on.
+const held = new Set<string>()
+export function letGo() {
+  for (const path of held) rmSync(path, { force: true })
+}
+
 // A heartbeat and an explicit resume can come from different processes.
 export async function exclusive<T>(dir: string, task: () => Promise<T>): Promise<T> {
   const lock = dir + '.lock'
   const temp = lock + '-' + randomUUID()
   writeFileSync(temp, String(process.pid), { flag: 'wx', mode: 0o600 })
+  held.add(temp)
   try {
     if (existsSync(lock)) {
       const pid = Number(readFileSync(lock, 'utf8'))
@@ -100,13 +113,16 @@ export async function exclusive<T>(dir: string, task: () => Promise<T>): Promise
       if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Fault('busy')
       throw e
     }
+    held.add(lock)
     try {
       return await task()
     } finally {
       rmSync(lock, { force: true })
+      held.delete(lock)
     }
   } finally {
     rmSync(temp, { force: true })
+    held.delete(temp)
   }
 }
 
