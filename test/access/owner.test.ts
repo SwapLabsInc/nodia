@@ -126,7 +126,7 @@ async function refresh(t: TestContext, who: Actor, paired: Paired, version = 1) 
   }, 20_000)
 }
 
-test('one pairing before any workspace exists also covers the ones created later', async (t) => {
+async function relayed1(t: TestContext) {
   const { pc, url } = await setup(t)
   const phone = await actor()
   const paired = await pair(pc, phone, url)
@@ -156,9 +156,9 @@ test('one pairing before any workspace exists also covers the ones created later
     ['enrolled', 'enrolled']
   )
   assert.equal(listed.replication.independentCopy, true)
-})
+}
 
-test('two phones race for one invitation, and the winner survives a lost reply', async (t) => {
+async function relayed2(t: TestContext) {
   const { pc, url } = await setup(t)
   const [first, second] = await Promise.all([actor(), actor()])
   const invited = await start(pc)
@@ -199,9 +199,9 @@ test('two phones race for one invitation, and the winner survives a lost reply',
     (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).state,
     'paired'
   )
-})
+}
 
-test('a typed code pairs too, and a phone cannot search for a number that matches', async (t) => {
+async function relayed3(t: TestContext) {
   const { pc, url } = await setup(t)
   const paired = await pair(pc, await actor(), url, 'code')
   assert.equal(paired.verified.manifest.devices.length, 1)
@@ -240,9 +240,9 @@ test('a typed code pairs too, and a phone cannot search for a number that matche
     }),
     /explicit approval of shell access/
   )
-})
+}
 
-test('a revocation is pending until every workspace has confirmed it', async (t) => {
+async function relayed4(t: TestContext) {
   const { pc, url } = await setup(t)
   const [lost, kept] = await Promise.all([actor(), actor()])
   const lostPhone = await pair(pc, lost, url)
@@ -286,9 +286,9 @@ test('a revocation is pending until every workspace has confirmed it', async (t)
   const after = await refresh(t, kept, keptPhone, before.view.revision + 1)
   assert.equal(after.view.routes.length, 2)
   assert.equal(after.view.rows.length, 2)
-})
+}
 
-test('destroying, recreating and failing to list never merge or lose the wrong workspace', async (t) => {
+async function relayed5(t: TestContext) {
   const { pc, url } = await setup(t)
   const phone = await actor()
   const paired = await pair(pc, phone, url)
@@ -308,9 +308,9 @@ test('destroying, recreating and failing to list never merge or lose the wrong w
     [[old.workspaceId, 'deleted']]
   )
   void paired
-})
+}
 
-test('two processes changing state at once lose nothing, and no revision is signed twice', async (t) => {
+async function relayed6(t: TestContext) {
   const { pc, url } = await setup(t)
   const phone = await actor()
   await pair(pc, phone, url)
@@ -334,7 +334,7 @@ test('two processes changing state at once lose nothing, and no revision is sign
   await pc.rpc({ method: 'access.sync' })
   renameSync(backup, path)
   await assert.rejects(pc.rpc({ method: 'access.sync' }), /restored from an old backup/)
-})
+}
 
 // Puts something else in the place of the runtime on one pretend host, as code running there could.
 function impostor(pc: Computer, host: string, command: string, reply: object) {
@@ -346,7 +346,7 @@ function impostor(pc: Computer, host: string, command: string, reply: object) {
   )
   chmodSync(join(bin, 'node'), 0o755)
 }
-test('one lying workspace fails alone and cannot hold up a revocation', async (t) => {
+async function relayed7(t: TestContext) {
   const { pc, url } = await setup(t)
   const [lost, kept] = await Promise.all([actor(), actor()])
   await pair(pc, lost, url)
@@ -380,9 +380,9 @@ test('one lying workspace fails alone and cannot hold up a revocation', async (t
   const [honest] = readdirSync(file)
   const stored = JSON.parse(readFileSync(join(file, honest, 'directory.json'), 'utf8'))
   assert.ok(JSON.parse(stored.manifest.body).revoked.includes(lost.me.key))
-})
+}
 
-test('a workspace that was excluded still has to hear about a revocation', async (t) => {
+async function relayed8(t: TestContext) {
   const { pc, url } = await setup(t)
   const lost = await actor()
   await pair(pc, lost, url)
@@ -410,9 +410,9 @@ test('a workspace that was excluded still has to hear about a revocation', async
   await pc.nodia(['access', 'include', workspaceId])
   const { enrollment, replication } = await pc.rpc({ method: 'access.enroll' })
   assert.deepEqual([enrollment[0].state, replication.pending], ['enrolled', 0])
-})
+}
 
-test('members cannot see a pairing in progress, and a failed approval lets nobody in', async (t) => {
+async function relayed9(t: TestContext) {
   const { pc, url } = await setup(t)
   const member = await actor()
   const paired = await pair(pc, member, url)
@@ -443,9 +443,9 @@ test('members cannot see a pairing in progress, and a failed approval lets nobod
   writeFileSync(path, good)
   await approve(pc, invited.invitation, shown)
   assert.equal((await pairing).view.kind, 'device')
-})
+}
 
-test('without phone access nothing is written, started or asked for', async (t) => {
+async function relayed10(t: TestContext) {
   const pc = computer()
   t.after(() => pc.close())
   await pc.up('plain', 'one')
@@ -468,9 +468,9 @@ test('without phone access nothing is written, started or asked for', async (t) 
   })
   assert.equal(JSON.parse(asked.stdout).error.code, 'needs_workspace')
   assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
-})
+}
 
-test('secrets stay out of output, files that outlive pairing, and process lists', async (t) => {
+async function relayed11(t: TestContext) {
   const { pc } = await setup(t)
   const invited = await start(pc)
   const { readInvitation } = await import('../../src/access/protocol/pairing')
@@ -495,6 +495,27 @@ test('secrets stay out of output, files that outlive pairing, and process lists'
   const text = pc.transcript.join('\n').replaceAll(invited.link, '')
   assert.ok(!text.includes(secret) && !text.includes(sign.split('.')[0]))
   assert.ok(AccessFault)
+}
+
+// Each of them has a relay and a computer of its own, so none waits for another.
+describe('through a relay', { concurrency: true }, () => {
+  test('one pairing before any workspace exists also covers the ones created later', relayed1)
+  test('two phones race for one invitation, and the winner survives a lost reply', relayed2)
+  test('a typed code pairs too, and a phone cannot search for a number that matches', relayed3)
+  test('a revocation is pending until every workspace has confirmed it', relayed4)
+  test(
+    'destroying, recreating and failing to list never merge or lose the wrong workspace',
+    relayed5
+  )
+  test(
+    'two processes changing state at once lose nothing, and no revision is signed twice',
+    relayed6
+  )
+  test('one lying workspace fails alone and cannot hold up a revocation', relayed7)
+  test('a workspace that was excluded still has to hear about a revocation', relayed8)
+  test('members cannot see a pairing in progress, and a failed approval lets nobody in', relayed9)
+  test('without phone access nothing is written, started or asked for', relayed10)
+  test('secrets stay out of output, files that outlive pairing, and process lists', relayed11)
 })
 
 // From here on nobody runs a relay. A phone knows the addresses in its directory and nothing else.
@@ -1304,14 +1325,17 @@ describe('without a relay', { concurrency: true }, () => {
     }, 30_000)
     const row = view.view.rows.find((r) => r.label === 'first')!
     const live = await openAt(undo, lost, view, row)
+    // Whatever followed the two pairings in the background has ended.
+    const lock = join(pc.home, '.nodia', 'access', 'sync.lock')
+    for (let calm = 0; calm < 5; calm = existsSync(lock) ? 0 : calm + 1)
+      await new Promise((resolve) => setTimeout(resolve, 200))
     // The provider stops answering altogether, and one machine takes the connection and says
-    // nothing for six seconds, every time it is asked.
+    // nothing for three seconds, every time it is asked.
     cloud.settings.stall = true
     undo(() => void (cloud.settings.stall = false))
-    pc.silent('two', 6)
+    pc.silent('two', 3)
     const began = Date.now()
-    const revoking = pc.rpc({ method: 'access.devices.revoke', device: lost.me.key })
-    revoking.catch(() => {})
+    pc.rpc({ method: 'access.devices.revoke', device: lost.me.key }).catch(() => {})
     await live.channel.closed
     await assert.rejects(openAt(undo, lost, view, row), code('revoked'))
     const refused = Date.now() - began
@@ -1323,17 +1347,15 @@ describe('without a relay', { concurrency: true }, () => {
     assert.ok(started < 6000, `pairing started after ${started} ms`)
     await approve(pc, invited.invitation, shown)
     assert.equal((await pairing).view.kind, 'device')
-    cloud.settings.stall = false
-    await revoking
-    // A machine that does not answer is asked once in a pass, not once for each workspace on it.
-    await eventually(() => !existsSync(join(pc.home, '.nodia', 'access', 'sync.lock')), 60_000)
-    const before = Date.now()
-    const { enrollment } = await pc.rpc({ method: 'access.sync' })
-    const took = Date.now() - before
-    assert.ok(took < 14_000, `a pass with one machine away took ${took} ms`)
-    const away = enrollment.filter((e) => /Could not ask this workspace/.test(e.reason ?? ''))
-    assert.deepEqual(away.map((e) => e.label).sort(), ['w1', 'w2', 'w3'])
-    pc.silent('two')
+    // The machine that says nothing has three workspaces. It is asked for the port of one, does
+    // not answer, and is not asked for the other two in the same pass: that pass is still under
+    // way, eight seconds on, and would have asked by now.
+    const ports = () => pc.asked('two').match(/PortBindings/g)?.length ?? 0
+    await eventually(() => ports() > 0)
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, began + 8000 - Date.now())))
+    assert.equal(existsSync(lock), true)
+    assert.equal(ports(), 1)
+    pc.cut()
   })
 
   test('a phone whose approval was cut off never was a member', async (t) => {
@@ -1534,13 +1556,23 @@ describe('without a relay', { concurrency: true }, () => {
       return pairing
     }, 30_000)
     assert.equal(paired.view.rows.length, 1)
-    // Each invitation stays for two minutes after its phone came in. A third one within that
-    // time is told why it cannot be held there, and not to check a network that is fine.
+    // An invitation stays for two minutes after its phone came in, for a reply that got lost.
+    // Two of those make room when a third phone is paired within that time.
+    const [third, fourth] = await Promise.all([actor(), actor()])
     await pairWith(pc, second)
+    await pairWith(pc, third)
+    // Two that still wait for their phones do not. The one after them is told why, and not to
+    // check a network that is fine.
+    await pc.rpc({ method: 'access.pair.start', include: 'all' })
+    const last = await pc.rpc({ method: 'access.pair.start', include: 'all' })
     await assert.rejects(
       pc.rpc({ method: 'access.pair.start', include: 'all' }),
-      /Two invitations are still open at that workspace/
+      /Two invitations are open at that workspace/
     )
+    // One of them is cancelled, and there is room again.
+    await pc.rpc({ method: 'access.pair.cancel', invitation: last.invitation })
+    await eventually(async () => (await pairWith(pc, fourth).catch(() => undefined)) !== undefined)
+    assert.equal((await pc.rpc({ method: 'access.devices.list' })).length, 4)
   })
 
   test('a pairing that loses its process half way is undone by the next command that syncs', async (t) => {

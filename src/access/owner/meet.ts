@@ -1,7 +1,7 @@
 import { Fault } from '../../errors'
 import { tailscaleHere, tailscaleThere, type Tailscale } from '../address'
 import type { Candidate, Found } from './inventory'
-import { notReady } from './reach'
+import { notReady, patiently } from './reach'
 
 // Where a phone and this computer find each other while they are being paired.
 export type Meeting =
@@ -28,10 +28,12 @@ const ready = (reading: Promise<Tailscale>) =>
     (tailscale) => tailscale,
     (): Tailscale => ({ state: 'stopped' })
   )
-const there = (candidate: Candidate, stop?: AbortSignal) =>
-  candidate.place.kind === 'machine'
-    ? ready(tailscaleThere(candidate.place.beside(stop)))
+const there = (candidate: Candidate, stop?: AbortSignal) => {
+  const { place } = candidate
+  return place.kind === 'machine'
+    ? ready(patiently(() => tailscaleThere(place.beside(stop))))
     : Promise.resolve<Tailscale>({ state: 'missing' })
+}
 
 async function through(candidate: Candidate, shown: Wish['shown']): Promise<Meeting> {
   if (!candidate.running)

@@ -9,7 +9,7 @@ import { invitationLink, mailboxForSecret, newCode, newNonce } from '../protocol
 import { AccessFault } from '../protocol/schema'
 import { remove } from '../enroll'
 import { publishedApp } from '../site'
-import { askBroker, startBroker } from './broker'
+import { askBroker, startBroker, Unmet } from './broker'
 import { discover, type Found } from './inventory'
 import { choose } from './meet'
 import {
@@ -169,8 +169,19 @@ async function start(
         const url = await meetAt(id, workspace, again)
         return startBroker({ ...common, meet: { kind: 'workspace', url, workspace } }, unreachable)
       }
-      // What is on record may be an address that is gone. Then it is made anew, once.
-      meet = await at(false).catch(() => at(true))
+      meet = await at(false).catch(async (error) => {
+        if (!(error instanceof Unmet)) throw error
+        // What is on record may be an address that is gone. Then it is made anew, once.
+        if (error.why === 'unreached') return at(true)
+        // A workspace holds two invitations. Those whose phone came in only stay for a reply
+        // that may have got lost, and make room for one that is still waiting for its phone.
+        const stayed = (read().pairings ?? []).filter((p) => p.paired)
+        if (!stayed.length) throw error
+        for (const { invitation } of stayed)
+          await askBroker(invitation, { do: 'release' }).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        return at(false)
+      })
     }
   } catch (error) {
     await conclude(id)

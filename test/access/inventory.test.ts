@@ -179,3 +179,47 @@ test('a container that was made again is another incarnation, wherever its engin
   )
   for (const same of ['directory', 'local', 'cloud']) assert.deepEqual(after[same], before[same])
 })
+
+test('a look takes nothing for deleted that it could not have seen', async () => {
+  rmSync(join(home, '.nodia'), { recursive: true, force: true })
+  const { reconcile } = await import('../../src/access/owner/publish')
+  const id = (c: string) => 'ws-' + c.repeat(24)
+  const row = (c: string, at: number) => ({
+    workspace: id(c),
+    incarnation: 'inc-' + c.repeat(24),
+    generation: 1,
+    label: c,
+    provider: 'ssh',
+    origin: 'cli',
+    observed: { value: 'running', source: 'registry', at },
+    capabilities: { attach: false, wake: false, idle: 'none' }
+  })
+  const state = {
+    network: 'n',
+    labels: {},
+    include: 'all',
+    selected: [],
+    excluded: [],
+    failures: {},
+    direct: {},
+    bindings: [],
+    nodes: [],
+    // One workspace that was there before the look began, and one that was created after.
+    rows: [row('a', 1000), row('b', 3000)],
+    tombstones: []
+  } as unknown as Parameters<typeof reconcile>[0]
+  const nothing = { candidates: [], excluded: [], partial: false }
+  // A look that was not taken under the lock of a pass removes nothing at all.
+  reconcile(state, { ...nothing, at: 5000 }, false)
+  assert.deepEqual([state.rows.length, state.tombstones.length], [2, 0])
+  // One that was: what it had the chance to see and did not see is gone, and the rest stays.
+  reconcile(state, { ...nothing, at: 2000 })
+  assert.deepEqual(
+    state.rows.map((r) => r.label),
+    ['b']
+  )
+  assert.deepEqual(
+    state.tombstones.map((d) => [d.workspace, d.reason]),
+    [[id('a'), 'deleted']]
+  )
+})

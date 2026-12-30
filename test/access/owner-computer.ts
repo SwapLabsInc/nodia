@@ -220,7 +220,11 @@ fi
 while [ "$1" != -- ]; do shift; done
 [ -e "${root}/offline-$2" ] && exit 255
 # A machine that takes the connection and says nothing for a while, as one that is away does.
-[ -e "${root}/silent-$2" ] && exec sleep "$(cat "${root}/silent-$2")"
+# What it was asked is written down.
+if [ -e "${root}/silent-$2" ]; then
+  printf '%s\n' "$3" >> "${root}/asked-$2"
+  exec sleep "$(cat "${root}/silent-$2")"
+fi
 mkdir -p "${hosts}/$2"
 cd "${hosts}/$2"
 HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bin:${path}" exec /bin/sh -c "$3"
@@ -325,6 +329,11 @@ HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bi
     close,
     cut,
     silent,
+    // Everything a machine was asked while it said nothing.
+    asked: (host: string) =>
+      existsSync(join(root, 'asked-' + host))
+        ? readFileSync(join(root, 'asked-' + host), 'utf8')
+        : '',
     tailscale: tailscaleOn
   }
 }

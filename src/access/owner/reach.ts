@@ -149,8 +149,8 @@ function forsake(state: State, home: NonNullable<State['home']>) {
     if (instance) leave(state, { kind: 'luxor', instance, slug: home.slug, port: home.port ?? 1 })
 }
 
-// Somebody else may be using the workspace for a moment. That is no answer about its port.
-async function patiently<T>(task: () => Promise<T>): Promise<T> {
+// Somebody else may be using the workspace for a moment. That is no answer about it.
+export async function patiently<T>(task: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await task()

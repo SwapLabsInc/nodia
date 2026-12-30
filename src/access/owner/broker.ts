@@ -291,6 +291,12 @@ export async function runBroker() {
     scheduleSync()
     return { device, replication: replication(read()) }
   }
+  // Its phone came in, and it only stays for a reply that may have got lost. Somebody else needs
+  // the place it holds at the workspace, so it goes now.
+  function release() {
+    if ((state as Status['state']) === 'paired') ending.resolve()
+    return status()
+  }
   function cancel() {
     // The phone is in or it is not. A cancel that came in between could not say which.
     if (approving) throw new Fault('busy')
@@ -428,7 +434,9 @@ export async function runBroker() {
             ? await approve(String(message.verification), message.scopes as Scope[])
             : message.do === 'cancel'
               ? cancel()
-              : status()
+              : message.do === 'release'
+                ? release()
+                : status()
         peer.send({ result, re: message.id })
       } catch (error) {
         peer.send({ fault: error instanceof Fault ? error.code : 'failed', re: message.id })
@@ -488,16 +496,28 @@ export async function startBroker(input: BrokerInput, unreached?: string): Promi
   }
   if (reply.ready && reply.meet) return reply.meet
   child.kill('SIGTERM')
-  throw new Fault(
-    'access',
-    reply.full
-      ? 'Two invitations are still open at that workspace, and it holds no more at a time. Wait two minutes or cancel one, then try again.'
-      : (reply.reason ??
-        unreached ??
-        (input.meet.kind === 'relay'
-          ? 'Could not reach the relay. Check its address and try again.'
-          : 'This computer could not give itself an address for your phone to meet it at. Run nodia access status, then try again.'))
+  if (reply.full)
+    throw new Unmet(
+      'full',
+      'Two invitations are open at that workspace, and it holds no more at a time. Cancel one or wait for it to end, then try again.'
+    )
+  throw new Unmet(
+    'unreached',
+    reply.reason ??
+      unreached ??
+      (input.meet.kind === 'relay'
+        ? 'Could not reach the relay. Check its address and try again.'
+        : 'This computer could not give itself an address for your phone to meet it at. Run nodia access status, then try again.')
   )
+}
+// Why an invitation found no place to wait in: the place did not answer, or it was full.
+export class Unmet extends Fault {
+  constructor(
+    readonly why: 'full' | 'unreached',
+    message: string
+  ) {
+    super('access', message)
+  }
 }
 
 const codes = ['invitation', 'verification', 'access', 'busy', 'vault'] as const
