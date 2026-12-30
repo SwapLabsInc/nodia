@@ -10,9 +10,10 @@ import { pathToFileURL } from 'node:url'
 // and in which order, is what Claude Code 2.1.358 was seen to do: `claude-contract.test.ts` holds
 // both to the same course of events.
 //
-// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows a
-// request, `/clear` and `/resume` swap the conversation, and ← on an empty prompt is the agent view,
-// where text and Enter starts a session in the background and Esc goes back.
+// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows
+// a request, `/clear` and `/resume` swap the conversation, and ← on an empty prompt is the agent
+// view, where text and Enter starts a session in the background. From then on such a session has
+// the screen, also after Esc, and this process only passes the keys on.
 
 // What the agent does in a turn, one after the other.
 export type Step =
@@ -59,6 +60,14 @@ const finished: Step = { text: 'The command is finished.' }
 // A prompt that holds one of these words gets that script. Any other prompt is said back.
 export const scripts: Record<string, Step[]> = {
   'do-bash': [touch, finished],
+  // Another Claude Code, started by a tool: it has this one's environment, and none of its flags.
+  'do-nested': [
+    {
+      tool: 'Bash',
+      input: { command: 'claude -p hello < /dev/null > nested', description: 'Ask' }
+    },
+    finished
+  ],
   'do-ask': [{ tool: 'AskUserQuestion', input: { questions } }, finished],
   'do-plan': [{ tool: 'ExitPlanMode', input: plan }, finished],
   'do-slow': [{ wait: 30_000 }, finished],
@@ -453,9 +462,11 @@ async function main() {
   }
   const prompted = (prompt: Prompt) => (running ? waiting.push(prompt) : void turn(prompt))
 
-  // The agent view starts a session of its own for a task: another process on another terminal,
-  // with everything that this one was started with, and a folder for its job.
-  function background(task: string) {
+  // The agent view runs sessions in the background: each another process on another terminal, with
+  // everything that this one was started with, and a folder for its job. One is kept ready from the
+  // moment the view opens, and has the screen from then on. The others are given a task.
+  let screen: ChildProcess | undefined
+  function background(task?: string) {
     const quoted = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
     const env = {
       ...process.env,
@@ -465,10 +476,12 @@ async function main() {
     const command = 'exec ' + process.argv.map(quoted).join(' ')
     const child = spawn('script', ['-qfec', command, '/dev/null'], {
       env,
-      stdio: ['pipe', 'ignore', 'ignore']
+      stdio: ['pipe', task ? 'ignore' : 'pipe', 'ignore']
     })
     children.add(child)
-    say('1 working ' + task)
+    if (task) say('1 working ' + task)
+    else child.stdout!.pipe(process.stdout)
+    return child
   }
 
   // `/clear` binds a new session, and `/resume` the one before.
@@ -488,12 +501,15 @@ async function main() {
     if (char === '\u0003') return void bye()
     if (view || (char === '←' && !draft && !dialog)) {
       const text = draft
-      if (char === '←') view = true
-      else if (char === '\u001b') view = false
+      if (char === '←') {
+        view = true
+        screen ??= background()
+      } else if (char === '\u001b') view = false
       else if (char === '\r') draft = ''
       else if (char >= ' ') draft += char
       if (char === '\r' && text.trim()) background(text)
-    } else if (dialog) {
+    } else if (screen) screen.stdin!.write(char)
+    else if (dialog) {
       if (char === '\r') dialog(true)
       else if (char === '\u001b') dialog(false)
     } else if (char === '\u001b') {
@@ -523,6 +539,10 @@ async function main() {
 
   await raise('session.start', $, { cwd: process.cwd(), surface: 'terminal' }, (e) => e)
   hooked('SessionStart')
+  if (args.includes('-p')) {
+    say('You said: ' + args.at(-1))
+    return bye()
+  }
   say(`Claude Code v${version} (a stand-in)`)
   process.stdin.on('data', (text: string) => [...text.replaceAll('\u001b[D', '←')].forEach(key))
   if (fake.task) prompted({ text: fake.task, origin: { kind: 'composer' } })

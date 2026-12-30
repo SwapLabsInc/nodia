@@ -61,6 +61,9 @@ export const fromAdapter = z.discriminatedUnion('do', [
     how: z.enum(['done', 'aborted', 'failed']),
     text: z.string().max(200).optional()
   }),
+  // From a bridge that finds itself in a session that the agent runs in the background of this
+  // terminal, taken without a join: the screen no longer holds the conversation of the chat.
+  z.strictObject({ do: z.literal('chat.left') }),
   // What became of a message. `halted`: the agent takes none until somebody types at the computer.
   z.strictObject({
     do: z.literal('chat.sent'),

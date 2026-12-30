@@ -134,6 +134,9 @@ function chatOf(spec: Launch, typed: () => void) {
   let hooked = false
   // The conversation began before anything of it was told here.
   let late = false
+  // The agent has put another session on the screen, one that it runs in the background and that
+  // has no chat. This conversation is then as if nothing spoke for it, whatever still does.
+  let away = false
   const readers = new Set<Viewer>()
   const asks: Pending[] = []
   // What became of each message, for whoever sends it again after a lost reply.
@@ -142,7 +145,7 @@ function chatOf(spec: Launch, typed: () => void) {
   // Says only that there is something to read, and not again before it was read.
   // The request that is shown. None while the agent does not wait: then nobody is asked, whatever
   // its hook asks here, and a phone must not allow what the agent's settings are about to refuse.
-  const open = () => (status === 'waiting' ? asks[0] : undefined)
+  const open = () => (status === 'waiting' && !away ? asks[0] : undefined)
   function changed() {
     journal.ask = open()?.ask
     for (const reader of readers) {
@@ -212,7 +215,8 @@ function chatOf(spec: Launch, typed: () => void) {
   }
   // The agent would run a message that it queued itself right after a stop. So a message goes out
   // only to an agent that is idle, asks nothing, and has said what became of the one before.
-  const free = () => status === 'idle' && !halted && !out && !asks.length && adapter !== undefined
+  const free = () =>
+    status === 'idle' && !halted && !out && !asks.length && adapter !== undefined && !away
   const calm = () => idleAt + within(calmMs) - Date.now()
   function flush() {
     const waiting = journal.waiting
@@ -268,13 +272,24 @@ function chatOf(spec: Launch, typed: () => void) {
   function hears(viewer: Viewer, { id: _id, ...message }: Message) {
     const parsed = fromAdapter.safeParse(message)
     const said = planned && status !== 'ended' && parsed.success ? parsed.data : undefined
-    if (!said || (said.do !== 'chat.join' && viewer !== adapter)) {
+    const anybody = said?.do === 'chat.join' || said?.do === 'chat.left'
+    if (!said || (!anybody && viewer !== adapter)) {
       // Whoever keeps saying what does not fit is not the adapter of this terminal's agent.
       if (++viewer.strikes >= mostStrikes) viewer.peer.socket.destroy()
       throw new AccessFault('invalid')
     }
     viewer.strikes = 0
-    if (said.do === 'chat.join') {
+    // It is on the screen again when somebody types into it there, or when it begins another
+    // conversation. A prompt from a phone that it still had is no sign of that.
+    const here = said.do === 'chat.entry' && said.kind === 'person' && !handed.size
+    if (here || (said.do === 'chat.join' && said.session !== session)) away = false
+    if (said.do === 'chat.left') {
+      away = true
+      // A message that the agent still has would begin where nobody sees it.
+      for (const given of handed.values()) given.doomed = true
+      settleAll()
+      giveUp()
+    } else if (said.do === 'chat.join') {
       if (viewer !== adapter) adapter?.peer.send({ chat: 'leave' } satisfies ToAdapter)
       adapter = viewer
       viewer.chat = 'adapter'
@@ -327,7 +342,8 @@ function chatOf(spec: Launch, typed: () => void) {
   function wants(viewer: Viewer, { id, ...message }: Message) {
     const parsed = request.safeParse(message)
     // Without an adapter nobody here would learn that the computer has answered.
-    if (!parsed.success || viewer.chat || !adapter || status === 'ended' || asks.length >= mostAsks)
+    const nobody = !adapter || away || status === 'ended'
+    if (!parsed.success || viewer.chat || nobody || asks.length >= mostAsks)
       return void viewer.peer.send({ answer: { is: 'none' }, re: id } satisfies Settled & Message)
     viewer.chat = 'ask'
     const pending: Pending = {
@@ -367,6 +383,7 @@ function chatOf(spec: Launch, typed: () => void) {
         readers.add(viewer)
         const page = journal.read(p)
         const lost = page.lost || late
+        if (away) return { v: 1, ...page, lost, status: 'idle', why: 'stopped' }
         return { v: 1, ...page, lost, status, why, turn, halted: halted || undefined }
       }
       case 'chat.detail': {
@@ -380,7 +397,7 @@ function chatOf(spec: Launch, typed: () => void) {
         if (before) return before.then((was) => ({ ...was, duplicate: true }))
         current(p)
         const by = sender.parse(message)
-        if (!adapter || status === 'ended')
+        if (!adapter || status === 'ended' || away)
           throw new AccessFault('unavailable', 'Nothing follows this conversation now')
         if (halted) throw unsent('halted')
         let reply: Promise<Sent>
@@ -420,7 +437,8 @@ function chatOf(spec: Launch, typed: () => void) {
       }
       case 'chat.stop': {
         const p = current(params('chat.stop', message))
-        if (!adapter) throw new AccessFault('unavailable', 'Nothing follows this conversation now')
+        if (!adapter || away)
+          throw new AccessFault('unavailable', 'Nothing follows this conversation now')
         // A turn that is over needs no stopping, and no later one was meant.
         if (p.turn !== turn) return {}
         // Whoever stops the agent does not mean to start it again: not with the message that
@@ -482,7 +500,7 @@ function chatOf(spec: Launch, typed: () => void) {
       changed()
     },
     end() {
-      ;[status, why, turn, halted] = ['ended', undefined, undefined, false]
+      ;[status, why, turn, halted, away] = ['ended', undefined, undefined, false, false]
       take(takenBack())
       settleAll()
       giveUp()

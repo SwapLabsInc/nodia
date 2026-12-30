@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { createWriteStream, readFileSync, writeFileSync } from 'node:fs'
+import { createWriteStream, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -363,6 +363,8 @@ async function hooked(
     }
   })
   if (reply) await new Promise<void>((done) => server.listen(join(home, 'host.sock'), done))
+  // The same host under a name that no terminal was written down for.
+  symlinkSync('host.sock', join(home, 'elsewhere.sock'))
   t.after(() => server.close())
   writeFileSync(join(home, 'in'), typeof event === 'string' ? event : JSON.stringify(event))
   const began = Date.now()
@@ -416,12 +418,15 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
   const none = ['', 0, []]
   const outcome = (hook: Awaited<ReturnType<typeof hooked>>) => [hook.out, hook.code, hook.asked]
   // A session that Claude Code runs in the background has a terminal of its own, and a folder for
-  // its job. Either says that it is not the one that a phone sees.
+  // its job. Either says that it is not the one that a phone sees. Nor is one that cannot tell.
+  const unknown = { NODIA_TERMINAL: 'elsewhere.sock' }
   assert.deepEqual(outcome(await hooked(t, event, allow, {}, true)), none)
   assert.deepEqual(outcome(await hooked(t, event, allow, { CLAUDE_JOB_DIR: '/jobs/1' })), none)
+  assert.deepEqual(outcome(await hooked(t, event, allow, unknown)), none)
   assert.equal((await hooked(t, event, allow)).asked.length, 1)
 
-  // The bridge likewise: it joins from the host's terminal, and from nowhere else.
+  // The bridge likewise: it joins from the host's terminal, and from nowhere else. In a background
+  // session it says the one thing that it knows, that such a session has the screen now, and goes.
   const bridged = async (env: Record<string, string>, behind?: boolean) => {
     const home = scratch()
     t.after(() => sweep(home))
@@ -432,6 +437,7 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
       new LocalPeer(socket).onmessage = (message) => joined.push(message.do)
     })
     await new Promise<void>((done) => server.listen(join(home, 'host.sock'), done))
+    symlinkSync('host.sock', join(home, 'elsewhere.sock'))
     t.after(() => (sockets.forEach((socket) => socket.destroy()), server.close()))
     execFileSync('mkfifo', [join(home, 'in')])
     const sock = join(home, 'host.sock')
@@ -443,13 +449,16 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
     pipe.write(JSON.stringify({ is: 'start', session: 's1' }) + '\n')
     return { joined, ended, pipe, sockets }
   }
-  for (const [env, behind] of [
-    [{}, true],
-    [{ CLAUDE_JOB_DIR: '/jobs/1' }, false]
+  for (const [env, behind, says] of [
+    [{}, true, ['chat.left']],
+    [{ CLAUDE_JOB_DIR: '/jobs/1' }, false, ['chat.left']],
+    [unknown, false, []]
   ] as const) {
     const apart = await bridged(env, behind)
     await apart.ended
-    assert.deepEqual(apart.joined, [])
+    await eventually(() => apart.joined.length === says.length)
+    await pause(100)
+    assert.deepEqual(apart.joined, says)
   }
   const own = await bridged({})
   await eventually(() => own.joined.length === 2)

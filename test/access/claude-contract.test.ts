@@ -148,8 +148,8 @@ const brief = (said: FromAdapter) =>
     ? `${said.kind} ${said.name ? said.name + ' ' : ''}${said.state ?? said.text}`
     : said.do === 'chat.state'
       ? said.status
-      : said.do === 'chat.join'
-        ? 'join'
+      : said.do === 'chat.join' || said.do === 'chat.left'
+        ? said.do.slice(5)
         : `${said.do.slice(5)} ${said.how}`
 type Ask = { request: Request; gone: boolean; answer: (answer: object) => void }
 // Of what was told, only what is read in a chat.
@@ -291,7 +291,10 @@ test('a message from a phone is the prompt of its person, whole and as plain tex
   c.type('a draft')
   c.order({ chat: 'submit', send: id(1), text: 'two\nlines' })
   const first = await c.turned()
-  assert.ok(first.includes('sent started'), String(first))
+  // Its prompt is told before it is said to have begun. By that the host knows it from one that
+  // somebody typed at the computer.
+  const begun = first.indexOf('sent started')
+  assert.ok(first.indexOf('person two\nlines') < begun && begun > 0, String(first))
   assert.equal(spoken(first), 'person two\nlines,agent You said: lines')
   assert.ok(c.shows('Prompt from the nodia plugin'))
   // It would run a command as the person. Claude Code refuses that, and the mod has to live with
@@ -466,24 +469,40 @@ test('what is typed while a tool runs is in the chat where the agent is handed i
   assert.equal(said, `person do-long,tool Bash running,tool done,person and the tests?,${finished}`)
 })
 
-test('a session in the background has no part in the chat of the one on the screen', async (t) => {
+test('a session in the background has no part in the chat, and says that it has the screen', async (t) => {
   const c = await open(t)
   const hooks = c.acts.length
-  // Claude Code's agent view, and a task for a session of its own: another process on another
-  // terminal, started with this terminal's settings, its mod and its socket.
+  // Claude Code's agent view. From here on it runs sessions in the background: each another process
+  // on another terminal, started with this terminal's settings, its mod and its socket.
   c.type('\u001b[D')
+  await c.until(() => c.heard().includes('left'), 30_000)
+  // A task for a session of its own. Its hooks say that it works, and then it has to be allowed.
+  // No phone is asked for that.
   await sleep(real ? 2500 : 100)
   await c.say('do-bash')
-  // Its hooks say that it works, and then it has to be allowed. No phone is asked for that.
   const worked = () => c.acts.slice(hooks).filter((state) => state === 'active').length >= 2
   await c.until(worked, 30_000)
-  await sleep(real ? 4000 : 1000)
-  assert.deepEqual([c.heard(), c.asks], [['join', 'idle'], []])
-  // The session on the screen still has its chat.
+  // Back from the view the screen holds such a session too, and not the one that has the chat.
   c.type('\u001b')
   await sleep(real ? 1500 : 50)
   await c.say('still here')
-  assert.equal(spoken(await c.turned()), 'person still here,agent You said: still here')
+  await c.until(() => c.shows('You said: still here'), 30_000)
+  await sleep(real ? 3000 : 500)
+  assert.deepEqual(
+    [[...new Set(c.heard())], c.asks, c.left()],
+    [['join', 'idle', 'left'], [], false]
+  )
+})
+
+test('a claude that a tool of the session starts has no part in the chat', async (t) => {
+  const c = await open(t)
+  await c.say('do-nested')
+  ;(await c.asked()).answer({ is: 'allow' })
+  await c.turned()
+  // It ran, with this terminal's socket in its environment, and without the mod and the hooks.
+  assert.match(readFileSync(join(c.work, 'nested'), 'utf8'), /You said: hello/)
+  const others = c.heard().filter((said) => said === 'join' || said === 'left')
+  assert.deepEqual([others, c.asks.length], [['join'], 1])
 })
 
 test('a stop during a request ends the request with it', async (t) => {
