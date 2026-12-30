@@ -2284,6 +2284,70 @@ describe('without a relay', { concurrency: 4 }, () => {
     }
   )
   test(
+    'a row that a search or a turned screen brings up is asked whether it answers',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api'])
+      // Three screens of workspaces that answer where they are asked and stay where they are listed.
+      // One address names sixteen at most.
+      const far = await Promise.all(Array.from({ length: 30 }, () => actor()))
+      const duds = [await impostor(t), await impostor(t)]
+      duds.forEach((dud, half) => {
+        dud.say.open = 'unavailable'
+        dud.say.peers = far.filter((_, i) => i % 2 === half).map((who) => who.me.key)
+      })
+      const rows = far.map(
+        (who, i): Row => ({
+          ...targetOf(100 + i),
+          label: `far-${String(i).padStart(2, '0')}`,
+          provider: 'luxor',
+          origin: 'cli',
+          node: who.me.key,
+          direct: [duds[i % 2].url],
+          observed: { value: 'running', source: 'provider', at: Date.now() },
+          capabilities: { attach: false, wake: false, idle: 'none' }
+        })
+      )
+      const { page } = await w.phone()
+      const [real] = w.hosts
+      // The one that really answers is asked for the list every time, so the list is up to date
+      // and nothing is asked again for half a minute, unless something else comes on screen.
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1, { rows, home: real.url })
+        await deliver(real.guest, real.target, one)
+        return one
+      })
+      await says(page, 'checkout-api', /No sessions/)
+      // Nothing is under way any more: no address has been dialled for half a second.
+      const dialled = () => duds[0].seen.connections + duds[1].seen.connections
+      const quiet = () =>
+        eventually(async () => {
+          const before = dialled()
+          await settle(500)
+          return dialled() === before
+        })
+      // The last row that nobody has asked. Each round asks a few of them for the list.
+      const unasked = async () => {
+        await quiet()
+        const waiting = row(page, 'Checking').last()
+        return (await waiting.count()) ? waiting.locator('h2').textContent() : undefined
+      }
+      const answers = (label: string) =>
+        row(page, label).getByText('Online').waitFor({ timeout: 10_000 })
+      const found = await unasked()
+      assert.ok(found)
+      await page.getByRole('button', { name: 'Search' }).click()
+      await page.getByRole('searchbox').fill(found)
+      await answers(found)
+      // A search asks only what it shows, so afterwards there is still one that waits below.
+      const below = await unasked()
+      assert.ok(below)
+      await page.getByRole('button', { name: 'Close search' }).click()
+      await page.setViewportSize({ width: 390, height: 3000 })
+      await answers(below)
+    }
+  )
+  test(
     'the start sheet keeps the workspace that was chosen, whoever answers first, and says when it is gone',
     { skip },
     async (t) => {

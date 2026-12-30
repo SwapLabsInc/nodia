@@ -452,11 +452,12 @@ function standDown() {
   network.rest()
 }
 // Rows on screen are the only ones asked whether they answer, each at its own address. A group
-// that is folded stands for its rows while its heading is on screen.
+// that is folded stands for its rows while its heading is on screen. A search stands for none.
 function watch() {
   if (!watching()) return
   const rows = new Map(directory.view.rows.map((row) => [row.workspace, row]))
-  const seen = [...root.querySelectorAll<HTMLElement>('li[data-workspace]')].flatMap((element) => {
+  const listed = root.querySelectorAll<HTMLElement>('li[data-workspace]:not([hidden])')
+  const seen = [...listed].flatMap((element) => {
     const shown = element.offsetParent ? element : element.closest('section')!
     const { top, bottom } = shown.getBoundingClientRect()
     const row = rows.get(element.dataset.workspace!)
@@ -865,13 +866,13 @@ function list(from?: Row) {
     const search = (on: boolean) => {
       finding.hidden = !on
       if (!on) find.value = query = ''
-      render()
+      current?.()
       if (on) find.focus()
       else searching.focus({ preventScroll: true })
     }
     find.addEventListener('input', () => {
       query = find.value.trim().toLowerCase()
-      render()
+      current?.()
     })
     find.addEventListener('keydown', (event) => event.key === 'Escape' && search(false))
     const searching = press('Search', icon('search'), () => search(finding.hidden))
@@ -1010,14 +1011,13 @@ function list(from?: Row) {
     }
     onOptions(() => current?.(), signal)
     let settle: ReturnType<typeof setTimeout> | undefined
-    addEventListener(
-      'scroll',
-      () => {
-        clearTimeout(settle)
-        settle = setTimeout(watch, 150)
-      },
-      { passive: true, signal }
-    )
+    // Other rows are on screen after scrolling, and after the phone was turned.
+    const moved = () => {
+      clearTimeout(settle)
+      settle = setTimeout(watch, 150)
+    }
+    addEventListener('scroll', moved, { passive: true, signal })
+    addEventListener('resize', moved, { signal })
     signal.addEventListener('abort', () => {
       listAt = scrollY
       clearTimeout(settle)
