@@ -1100,6 +1100,21 @@ test('typing at the computer takes a terminal back with its first word, and remo
     ['first', 'second', 'third']
   )
 
+  // What is no message ends that connection, and not the terminal behind it.
+  // Said from inside that directory, because a socket's path has to be short.
+  const say = `const body = Buffer.from(process.argv[2])
+    const host = require('node:net').connect(process.argv[1])
+    host.write(Buffer.concat([Buffer.from([0, 0, 0, body.length, 0]), body]))
+    host.on('close', () => process.exit(0))`
+  const cwd = join(node.home, '.nodia-runtime', workspace, 't')
+  for (const nonsense of ['null', '{', '7'])
+    execFileSync(process.execPath, ['-e', say, terminal.slice(3) + '.sock', nonsense], {
+      cwd,
+      timeout: 5000
+    })
+  desk.stdin.write('fourth\n')
+  await eventually(() => said.includes('fourth'))
+
   // One program is running, one has ended, and a daemon hangs. None of them outlives the workspace.
   await p.channel.call('terminal.create', { kind: 'shell', ...size }).then(async (shell) => {
     await p.attach(shell)

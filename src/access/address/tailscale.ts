@@ -36,7 +36,7 @@ const messages = {
 }
 const blocked = (tailscale: Exclude<Tailscale, { state: 'ready' }>, at: Where) =>
   new TailscaleBlocked(tailscale, messages[tailscale.state](at))
-const fault = (kind: 'silent' | 'unknown' | 'operator' | 'approval', at: Where) =>
+const fault = (kind: 'silent' | 'unknown' | 'operator', at: Where) =>
   new AccessFault('unavailable', messages[kind](at))
 
 const statusMs = 8_000
@@ -163,8 +163,7 @@ async function inspect(
   const name = (Self?.DNSName ?? '').replace(/\.$/, '').toLowerCase()
   const host = hostName.test(name) ? name : undefined
   if (BackendState === 'Stopped') return { tailscale: { state: 'stopped' }, host }
-  // Signed in already. Only somebody who runs that network can do the rest.
-  if (BackendState === 'NeedsMachineAuth') throw fault('approval', at)
+  if (BackendState === 'NeedsMachineAuth') return { tailscale: { state: 'approval' }, host }
   if (BackendState === 'NeedsLogin')
     return { tailscale: { state: 'login', url: trusted(AuthURL) }, host }
   if (BackendState !== 'Running' || !host) throw fault('unknown', at)
