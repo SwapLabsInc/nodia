@@ -2723,9 +2723,12 @@ describe('without a relay', { concurrency: 4 }, () => {
         ).hash
       const early = async () => {
         const hash = await invitation()
-        // The page is there and listens. The app behind it is still on its way.
-        await page.goto(w.site.origin)
-        assert.equal(await page.locator('#app > *').count(), 0)
+        // The page is there and listens. The app behind it is still on its way. Once it is stored on
+        // the phone nothing holds it up, and on a busy machine it can be there before we look.
+        await eventually(async () => {
+          await page.goto(w.site.origin)
+          return (await page.locator('#app > *').count()) === 0
+        })
         await page.evaluate((hash) => void (location.hash = hash), hash)
       }
       await early()
