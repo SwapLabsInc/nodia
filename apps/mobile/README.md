@@ -106,7 +106,8 @@ pnpm build                       # writes dist/mobile
 
 `connect-src` allows any `https:` and `wss:` address, because every workspace has an address of its own
 and each owner may pick a relay. xterm writes one `<style>` element, so inline style elements are
-allowed. Inline scripts, `eval` and style attributes are not.
+allowed. It paints 24-bit colours by style attributes, so those are allowed too: the app never makes
+elements out of text, so no text can bring one. Inline scripts and `eval` are not allowed.
 
 ## How it connects
 

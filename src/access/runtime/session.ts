@@ -158,7 +158,12 @@ export class Session {
           this.channel?.emit({ event: 'terminal.detached', terminal, life, reason: 'ended' })
         }
         const { info: before } = await askHost<{ info: HostInfo }>(peer, { do: 'info' })
-        const reply = await askHost<{ cursor: number; gap: boolean; info: HostInfo }>(peer, {
+        const reply = await askHost<{
+          cursor: number
+          gap: boolean
+          shown: number
+          info: HostInfo
+        }>(peer, {
           do: 'attach',
           name: key,
           cursor,
@@ -168,6 +173,7 @@ export class Session {
         return {
           cursor: reply.cursor,
           gap: reply.gap,
+          shown: reply.shown,
           info: viewed(reply.info, key),
           leaseUntil: this.leaseUntil()
         }

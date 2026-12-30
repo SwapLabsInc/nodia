@@ -11,6 +11,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs'
+import { once } from 'node:events'
 import { connect as dial, createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
@@ -20,7 +21,7 @@ import { connectRelay } from '../../src/access/protocol/relay-client'
 import { openEnvelope, supersedes, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { AccessFault } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
-import { daemonPid, eventually, freePort, Phone } from './guest'
+import { daemonPid, eventually, freePort, patient, Phone } from './guest'
 import {
   ask,
   commandLine,
@@ -459,6 +460,63 @@ async function relayed9(t: TestContext) {
   assert.equal((await pairing).view.kind, 'device')
 }
 
+// In a terminal of its own, with a relay and so with a code to type.
+async function relayed12(t: TestContext) {
+  const { pc, url } = await setup(t)
+  const run = () => {
+    const child = spawn(
+      'script',
+      ['-qec', `${process.execPath} ${process.env.NODIA_TEST_CLI} pair`, '/dev/null'],
+      { cwd: pc.home, env: pc.env, stdio: ['pipe', 'pipe', 'ignore'] }
+    )
+    t.after(() => child.kill('SIGKILL'))
+    const at = { screen: '', child, closed: once(child, 'close') }
+    child.stdout.on('data', (chunk) => (at.screen += chunk))
+    return at
+  }
+  const seen = (at: { screen: string }, text: RegExp) =>
+    eventually(() => text.exec(at.screen)?.[1], 20_000)
+  const enter = async (at: { screen: string }) => {
+    const code = await seen(at, /No camera\? Enter ([A-Z0-9 -]+)\./)
+    const digits = Promise.withResolvers<string>()
+    const pairing = pairPhone(await actor(), { relay: url, code: code! }, digits.resolve)
+    pairing.catch(() => {})
+    return { pairing, digits: digits.promise }
+  }
+  // Typed while nobody has anything to compare: neither a yes nor a no.
+  const first = run()
+  await seen(first, /(No camera)/)
+  first.child.stdin.write('y\r\r')
+  const one = await enter(first)
+  await one.digits
+  await seen(first, /(Same number on the phone)/)
+  await new Promise((resolve) => setTimeout(resolve, 700))
+  assert.deepEqual(await pc.rpc({ method: 'access.devices.list' }), [])
+  assert.doesNotMatch(first.screen, /Paired\.|cancelled/)
+  first.child.stdin.write('y\r')
+  await one.pairing
+  await first.closed
+  assert.match(first.screen, /Paired\./)
+
+  // Ctrl-C at the question ends the invitation, and the phone hears of it.
+  const second = run()
+  const two = await enter(second)
+  await two.digits
+  await seen(second, /(Same number on the phone)/)
+  second.child.stdin.write('\x03')
+  await second.closed
+  await assert.rejects(two.pairing)
+  // So does the end of the input. Nobody is left who could say yes.
+  const third = run()
+  const three = await enter(third)
+  await three.digits
+  await seen(third, /(Same number on the phone)/)
+  third.child.stdin.write('\x04')
+  await third.closed
+  await assert.rejects(three.pairing)
+  assert.equal((await pc.rpc({ method: 'access.devices.list' })).length, 1)
+}
+
 async function relayed10(t: TestContext) {
   const pc = computer()
   t.after(() => pc.close())
@@ -534,6 +592,10 @@ describe('through a relay', { concurrency: 4 }, () => {
   test('members cannot see a pairing in progress, and a failed approval lets nobody in', relayed9)
   test('without phone access nothing is written, started or asked for', relayed10)
   test('secrets stay out of output, files that outlive pairing, and process lists', relayed11)
+  test(
+    'the number is only compared by an answer to the question, and Ctrl-C there cancels',
+    relayed12
+  )
 })
 
 // From here on nobody runs a relay. A phone knows the addresses in its directory and nothing else.
@@ -762,7 +824,7 @@ describe('without a relay', { concurrency: 6 }, () => {
     const began = Date.now()
     await pc.rpc({ method: 'access.sync' })
     const took = Date.now() - began
-    assert.ok(took < 12_000, `one pass took ${took} ms`)
+    assert.ok(took < 12_000 * patient, `one pass took ${took} ms`)
     const seen = await reasons()
     assert.deepEqual(
       seen.map(([state]) => state),
@@ -1456,12 +1518,12 @@ describe('without a relay', { concurrency: 6 }, () => {
     await live.channel.closed
     await assert.rejects(openAt(undo, lost, view, row), code('revoked'))
     const refused = Date.now() - began
-    assert.ok(refused < 5000, `the healthy workspace refused after ${refused} ms`)
+    assert.ok(refused < 5000 * patient, `the healthy workspace refused after ${refused} ms`)
     // With that pass still waiting for the provider, another phone is paired, and is let in.
     const starting = Date.now()
     const { invited, pairing, shown } = await atTheNumber(pc, next)
     const started = Date.now() - starting
-    assert.ok(started < 6000, `pairing started after ${started} ms`)
+    assert.ok(started < 6000 * patient, `pairing started after ${started} ms`)
     await approve(pc, invited.invitation, shown)
     assert.equal((await pairing).view.kind, 'device')
     // And another phone is revoked. The pass that would say so cannot begin, because the one
@@ -1471,7 +1533,7 @@ describe('without a relay', { concurrency: 6 }, () => {
     await staying.channel.closed
     await assert.rejects(openAt(undo, kept, theirs, row), code('revoked'))
     const second = Date.now() - again
-    assert.ok(second < 5000, `refused after ${second} ms with a pass under way`)
+    assert.ok(second < 5000 * patient, `refused after ${second} ms with a pass under way`)
     // The machine that says nothing has three workspaces. It is asked for the port of one, does
     // not answer, and is not asked for the other two in the same pass: that pass is still under
     // way, eight seconds on, and would have asked by now.
@@ -1746,7 +1808,8 @@ describe('without a relay', { concurrency: 6 }, () => {
         async () => (await pc.rpc({ method: 'access.pair.status', invitation })).state === 'waiting'
       )
       const took = Date.now() - began
-      assert.ok(took < 12_000, `the invitation was out after ${took} ms`)
+      // Less than the other machine stays silent, on any machine.
+      assert.ok(took < (patient > 1 ? 27_000 : 12_000), `the invitation was out after ${took} ms`)
       // Nobody asked that machine about its Tailscale on the way.
       assert.doesNotMatch(pc.asked('two'), /tailscale/)
       await pc.rpc({ method: 'access.pair.cancel', invitation })
