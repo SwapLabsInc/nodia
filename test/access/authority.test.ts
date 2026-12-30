@@ -1,6 +1,7 @@
 import { relayed } from '../../src/access/protocol/schema'
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
@@ -211,7 +212,12 @@ test('a task started from a phone finishes with nobody connected, and only then 
       stdio: ['pipe', 'ignore', 'ignore']
     }
   )
-  await wait(1500)
+  // Started, however long this machine takes for it, and then its starter is gone.
+  const terminals = join(home, '.nodia-runtime', w.target.workspace, 't')
+  await eventually(
+    () => existsSync(terminals) && readdirSync(terminals).some((f) => /json$/.test(f))
+  )
+  await wait(700)
   task.kill('SIGKILL')
   // Well past the idle interval, with every client gone.
   await wait(5500)
