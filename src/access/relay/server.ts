@@ -68,12 +68,12 @@ export async function startRelay(options: ServerOptions) {
     if (response.destroyed || response.writableEnded) return
     response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
   }
-  async function body(request: IncomingMessage) {
+  async function body(request: IncomingMessage, most = 2 * batchBytes) {
     const chunks: Buffer[] = []
     let size = 0
     for await (const chunk of request) {
       size += chunk.length
-      if (size > 2 * batchBytes) throw new Error('Too large')
+      if (size > most) throw new Error('Too large')
       chunks.push(chunk)
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
@@ -153,14 +153,16 @@ export async function startRelay(options: ServerOptions) {
   }
 
   async function post(path: string, request: IncomingMessage, response: ServerResponse) {
-    const data = await body(request)
     if (path === 'session') {
+      await body(request, 1024)
       if (!admitted(address(request))) return reply(response, 429)
       const session = begin(request)
       return session ? reply(response, 200, { session }) : reply(response, 503)
     }
+    // Before anything is read: only somebody with a session may send more than a few bytes.
     const session = sessions.get(request.headers.authorization?.replace(/^Bearer /, '') ?? '')
     if (!session) return reply(response, 401)
+    const data = await body(request)
     session.heard = core.now()
     if (path === 'poll') {
       const { cursor } = data
@@ -222,7 +224,11 @@ export async function startRelay(options: ServerOptions) {
     handleProtocols: (offered) => (offered.has('nodia.relay.1') ? 'nodia.relay.1' : false)
   })
   server.on('upgrade', (request, socket, head) => {
-    const refuse = (status: string) => socket.end(`HTTP/1.1 ${status}\r\nconnection: close\r\n\r\n`)
+    // Node has let go of this socket by now. Without these two, a visitor who is turned away could
+    // end the process by hanging up, or keep it from stopping by never closing its own side.
+    socket.on('error', () => socket.destroy())
+    const refuse = (status: string) =>
+      socket.end(`HTTP/1.1 ${status}\r\nconnection: close\r\n\r\n`, () => socket.destroy())
     if (options.websocket === false) return refuse('426 Upgrade Required')
     if (request.url !== '/v1/connect') return refuse('404 Not Found')
     if (!allowed(request.headers.origin)) return refuse('403 Forbidden')
@@ -230,13 +236,16 @@ export async function startRelay(options: ServerOptions) {
     sockets.handleUpgrade(request, socket, head, (ws) => serve(ws, request))
   })
   function serve(ws: WebSocket, request: IncomingMessage) {
-    const connection = core.accept({
+    // First, because a socket that was turned away can still fail.
+    ws.on('error', () => connection?.end('disconnected'))
+    const connection: Connection | undefined = core.accept({
       send: (frame) => ws.send(frame),
       close: (reason) => {
         ws.close(4000, reason)
-        // A peer that ignores the close handshake does not keep its socket. A stranger who had to
-        // make room at an embedded server is not waited for at all.
-        setTimeout(() => ws.terminate(), options.only && reason === 'busy' ? 0 : 2000).unref()
+        // A peer that ignores the close handshake does not keep its socket. At an embedded server,
+        // where nothing limits how fast strangers arrive, one that proved nothing hardly at all.
+        const stranger = options.only && !connection?.role
+        setTimeout(() => ws.terminate(), stranger ? 250 : 2000).unref()
       },
       buffered: () => ws.bufferedAmount,
       pause: (paused) => (paused ? ws.pause() : ws.resume()),
@@ -248,7 +257,6 @@ export async function startRelay(options: ServerOptions) {
       connection.receive(binary ? new Uint8Array(data as Buffer) : data.toString())
     )
     ws.on('close', () => connection.end('disconnected'))
-    ws.on('error', () => connection.end('disconnected'))
   }
 
   const sweep = setInterval(() => {

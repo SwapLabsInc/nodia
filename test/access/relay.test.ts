@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { connect as dial } from 'node:net'
 import { test } from 'node:test'
 import { accept, connect } from '../../src/access/protocol/channel'
 import { random, text, toBase64, utf8 } from '../../src/access/protocol/bytes'
@@ -419,22 +420,46 @@ test("a workspace's own relay holds two pairing mailboxes on the owner's word, a
   const steady = await lodging()
   const first = await join(steady)
   await assert.rejects(connectRelay(await lodging()), code('unavailable'))
-  // The same computer coming back takes the place of the socket it left behind.
+  // Not even the owner's own ticket gets a mailbox in without a pass.
+  const own = { url: url(relay), identity: net.owner.me }
+  const ticket = await net.ticket(net.owner.me.key, 'owner')
+  await join({ ...own, ticket })
+  await assert.rejects(
+    connectRelay({ ...own, ticket, mailbox: 'mb-' + toBase64(random(16)) }),
+    code('unavailable')
+  )
+
+  const candidate = await actor()
+  const waiting = { url: url(relay), identity: candidate.me, mailbox: steady.mailbox }
+  const phone = await join(waiting)
+  for (let i = 0; i < 5; i++) await phone.open()
+  // The same computer coming back takes the place of the socket it left behind, and what the
+  // candidate has used up of that mailbox stays used up.
   const left = closing(first)
   await join(steady)
   assert.equal(await left, 'replaced')
   await assert.rejects(connectRelay(await lodging()), code('unavailable'))
+  let opened = 5
+  while (
+    await phone.open().then(
+      () => true,
+      () => false
+    )
+  )
+    opened++
+  assert.equal(opened, 12)
+  // Only so many may wait at one mailbox, over either transport, and none of them loses its place
+  // to one that comes later.
+  for (let i = 0; i < 7; i++) await join({ ...waiting, transport: i % 2 ? 'http' : 'websocket' })
+  await assert.rejects(connectRelay(waiting), code('unavailable'))
+  await assert.rejects(phone.open(candidate.me.key), code('unavailable'))
 
-  // A phone that keeps trying leaves its oldest attempt behind, not a growing pile.
-  const candidate = await actor()
-  const waiting = { url: url(relay), identity: candidate.me, mailbox: steady.mailbox }
-  const oldest = closing(await join(waiting))
-  for (let i = 0; i < 8; i++) await join(waiting)
-  assert.equal(await oldest, 'replaced')
-
-  // The mailbox goes when the pass ends, although its ticket would have lasted, and makes room.
+  // A mailbox goes when its pass ends, although the ticket would have lasted. Whoever waited there
+  // goes with it, and there is room for another.
+  const waited = closing(await join({ ...waiting, mailbox: short.mailbox }))
   later(31_000)
   assert.equal(await brief, 'expired')
+  assert.equal(await waited, 'expired')
   await assert.rejects(connectRelay({ ...waiting, mailbox: short.mailbox }), code('unavailable'))
   await join(await lodging())
 
@@ -446,32 +471,95 @@ test("a workspace's own relay holds two pairing mailboxes on the owner's word, a
     await join({ ...(await lodging(600_000, stranger)), url: url(anywhere) })
 })
 
-test("a crowd at a workspace's own relay makes room among itself, not by pushing out a visitor from elsewhere", async (t) => {
+test("a crowd at a workspace's own relay makes room among itself, and singles nobody else out", async (t) => {
   const sockets: ReturnType<typeof socketTo>[] = []
   t.after(() => sockets.forEach((ws) => ws.terminate()))
+  type Relay = Awaited<ReturnType<typeof embedded>>['relay']
   // Resolves once the relay has taken the connection in, so that arrivals keep their order.
-  const visit = (relay: { port: number }, from?: string) =>
+  const visit = (relay: Relay, from?: string) =>
     new Promise<ReturnType<typeof socketTo>>((resolve) => {
       const ws = socketTo(url(relay), from ? { 'x-forwarded-for': from } : {})
       sockets.push(ws)
       ws.on('error', () => {})
       ws.on('message', () => resolve(ws))
     })
-  const still = (list: ReturnType<typeof socketTo>[]) => list.map((ws) => ws.readyState === ws.OPEN)
-  // The first `gone` of them have had to go, and nobody else.
-  const leaves = (list: ReturnType<typeof socketTo>[], gone: number) =>
-    eventually(() => still(list).join() === list.map((_, i) => i >= gone).join())
+  // Those that had to make room are the ones that had waited longest, and nobody else has gone.
+  const oldestLeft = (relay: Relay, list: ReturnType<typeof socketTo>[]) =>
+    eventually(() => {
+      const gone = relay.core.stats.closed.busy ?? 0
+      const open = list.map((ws) => ws.readyState === ws.OPEN)
+      return gone > 0 && open.join() === list.map((_, i) => i >= gone).join()
+    })
 
-  // Told nothing about its visitors, it lets the one that has waited longest go.
+  // Told nothing about its visitors, the relay lets the one that has waited longest go.
   const { relay: bare } = await embedded(t)
   const unknown: ReturnType<typeof socketTo>[] = []
-  for (let i = 0; i < 33; i++) unknown.push(await visit(bare))
-  await leaves(unknown, 1)
-  // What a proxy says about them is enough to keep the one who came first, and alone.
+  for (let i = 0; i < 80; i++) unknown.push(await visit(bare))
+  await oldestLeft(bare, unknown)
+
+  // What a proxy says about them keeps the one who came first, and alone, in front of a crowd.
   const { relay } = await embedded(t)
   const lone = await visit(relay, '203.0.113.7')
   const crowd: ReturnType<typeof socketTo>[] = []
-  for (let i = 0; i < 40; i++) crowd.push(await visit(relay, '198.51.100.9'))
-  await leaves(crowd, 9)
-  assert.deepEqual(still([lone]), [true])
+  for (let i = 0; i < 80; i++) crowd.push(await visit(relay, '198.51.100.9'))
+  await oldestLeft(relay, crowd)
+  assert.equal(lone.readyState, lone.OPEN)
+
+  // Two visitors behind one address are no crowd. Nobody can aim that at the newer of them.
+  const { relay: mixed } = await embedded(t)
+  const all: ReturnType<typeof socketTo>[] = []
+  const from = (i: number) => (i === 70 || i === 71 ? '192.0.2.1' : `198.51.100.${i}`)
+  for (let i = 0; i < 82; i++) all.push(await visit(mixed, from(i)))
+  await oldestLeft(mixed, all)
+})
+
+test('a visitor that is turned away costs the relay nothing, whatever it does next', async (t) => {
+  let ahead = 0
+  const relay = await startRelay({ origins: [app], now: () => Date.now() + ahead })
+  let closed = false
+  t.after(() => closed || relay.close())
+  const knock = (allowHalfOpen: boolean) =>
+    new Promise<ReturnType<typeof dial>>((resolve) => {
+      const socket = dial({ port: relay.port, host: '127.0.0.1', allowHalfOpen }, () =>
+        socket.write(
+          'GET /nowhere HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+          () => resolve(socket)
+        )
+      )
+      socket.on('error', () => {})
+    })
+  // One hangs up without reading the answer. Another reads it and never closes its own side.
+  for (let i = 0; i < 20; i++) (await knock(false)).resetAndDestroy()
+  const idle = await knock(true)
+  t.after(() => idle.destroy())
+  await new Promise((resolve) => idle.resume().once('end', resolve))
+  // A third is one too many from its address, and answers that with nonsense.
+  const many: ReturnType<typeof socketTo>[] = []
+  t.after(() => many.forEach((ws) => ws.terminate()))
+  const arrive = () =>
+    new Promise<string>((resolve) => {
+      const ws = socketTo(url(relay))
+      many.push(ws)
+      ws.on('error', () => {})
+      ws.on('close', (_code, reason) => resolve(String(reason)))
+      ws.on('open', () => {
+        const raw = (ws as unknown as { _socket: { write: (bytes: Buffer) => void } })._socket
+        if (many.length > 64) raw.write(Buffer.from([0xff, 0xff, 0xff, 0xff]))
+        else resolve('open')
+      })
+    })
+  for (let i = 0; i < 64; i++) {
+    // Arriving this fast is itself limited, so time passes for the relay.
+    if (i === 50) ahead += 30_000
+    assert.equal(await arrive(), 'open')
+  }
+  assert.equal(await arrive(), 'busy')
+  assert.equal((await fetch(url(relay) + 'healthz')).status, 200)
+  // Nothing they left behind keeps the relay from stopping.
+  const stopped = await Promise.race([
+    relay.close().then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000))
+  ])
+  closed = true
+  assert.equal(stopped, true)
 })

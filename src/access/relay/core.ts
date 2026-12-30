@@ -32,7 +32,7 @@ const budget = {
   perAddress: 64,
   // An embedded server sits behind somebody's proxy, where every visitor may share one address. There
   // the connections that have proven nothing wait in a small pool of their own, and not for long.
-  unproven: 32,
+  unproven: 64,
   proveMs: 3000,
   circuits: 128,
   // One phone cannot use up what a workspace can carry.
@@ -214,13 +214,15 @@ export class RelayCore {
     timer.unref?.()
     return connection
   }
-  // Who makes room in a full pool: the oldest connection of whichever address holds most of it. When
-  // nothing tells visitors apart, that is simply the oldest.
+  // Who makes room in a full pool. An address that holds more than half of it gives up its oldest
+  // connection. Otherwise the oldest of all goes, as it does when nothing tells visitors apart: a
+  // smaller share must single nobody out, or a stranger could aim it at the address of a phone.
   private crowding(): Connection {
     const held = new Map<string, number>()
     for (const { link } of this.unproven) held.set(link.address, (held.get(link.address) ?? 0) + 1)
-    const most = Math.max(...held.values())
-    return [...this.unproven].find((c) => held.get(c.link.address) === most)!
+    for (const waiting of this.unproven)
+      if (held.get(waiting.link.address)! > this.unproven.size / 2) return waiting
+    return this.unproven.values().next().value!
   }
 
   // `lodging` is a ticket that came with the owner's pass. Only that may name a foreign route.
@@ -257,7 +259,8 @@ export class RelayCore {
     const before = this.mailboxes.get(pass.mailbox)
     if (before && (before.host.route !== undefined || before.host.key !== ticket.peer))
       throw new AccessFault('limit')
-    // The same computer coming back replaces the socket it left behind, and gets no new attempts.
+    // The same computer coming back replaces the socket it left behind. What candidates have used
+    // up of that mailbox stays used up.
     before?.host.end('replaced')
     const lodged = [...this.mailboxes.values()].filter((m) => m.host.route === undefined)
     if (lodged.length >= budget.lodged) throw new AccessFault('limit')
@@ -290,14 +293,15 @@ export class RelayCore {
       const mailbox = hello.mailbox && this.mailboxes.get(hello.mailbox)
       // The same answer for an unknown, used up and expired mailbox gives a guesser nothing.
       if (!mailbox || hello.proof || hello.denials) throw new AccessFault('unavailable')
+      // Nothing else limits how many may wait at an embedded relay. Whoever is already waiting
+      // stays: the phone that is being approved must not lose its place to a later arrival.
+      const waiting = (c: Connection) => c.role === 'candidate' && c.mailbox === hello.mailbox
+      if (only && [...this.connections].filter(waiting).length >= budget.mailboxCandidates)
+        throw new AccessFault('unavailable')
       connection.role = 'candidate'
       connection.mailbox = hello.mailbox
-      // A candidate has nobody to talk to once its host has gone.
+      // A candidate has nobody to talk to once its host's time is up.
       connection.expiresAt = Math.min(this.now() + limits.invitationMs, mailbox.host.expiresAt)
-      const same = [...this.connections].filter(
-        (c) => c.role === 'candidate' && c.mailbox === hello.mailbox
-      )
-      if (same.length > budget.mailboxCandidates) same[0].end('replaced')
     } else {
       // A standalone relay serves any route, so a pass means nothing to it.
       const pass =
@@ -344,7 +348,9 @@ export class RelayCore {
         before?.end('replaced')
       }
       if (hello.mailbox) {
+        // An embedded relay holds a mailbox on the owner's pass, and in no other way.
         if (
+          only ||
           ticket.role !== 'owner' ||
           this.mailboxes.size >= budget.mailboxes ||
           this.mailboxes.has(hello.mailbox)
