@@ -386,8 +386,9 @@ export type Stage = {
   env: NodeJS.ProcessEnv
   close: () => Promise<void>
 }
-export async function stage(): Promise<Stage> {
-  if (!engine) {
+// `real` is whether the engine is: without one, or when a test asks, containers are the stand-in's.
+export async function stage(real = !!engine): Promise<Stage> {
+  if (!engine || !real) {
     const relay = await startRelay({ origins: ['https://app.example'] })
     return {
       relay: `http://127.0.0.1:${relay.port}/`,
@@ -578,8 +579,10 @@ const direct =
     }).trim()
 const real = () => `#!/bin/sh\nexec ${process.env.NODIA_TEST_DOCKER} "$@"\n`
 
-export function local(pc: Computer): Place {
+// With the real engine, or with the stand-in that every computer of a test starts out with.
+export function local(pc: Computer, pretend = !engine): Place {
   const bin = join(pc.root, 'bin')
+  if (pretend) return { pc, where: [], bin, docker: direct(bin, { ...process.env, HOME: pc.home }) }
   executable(join(bin, 'docker'), real())
   return { pc, where: [], bin, docker: direct(bin) }
 }
@@ -605,11 +608,11 @@ function withoutDocker(pc: Computer) {
 }
 // The engine on the far side is the real one where there is one, and the stand-in where not.
 // `outside` keeps docker out of the session's PATH, in the place where Docker Desktop puts it.
-export async function remote(pc: Computer, options: { outside?: boolean } = {}) {
+export async function remote(pc: Computer, options: { outside?: boolean; pretend?: boolean } = {}) {
   const outside = options.outside && !shadowed
   const host = await sshHost(pc, outside ? { path: withoutDocker(pc) } : {})
   const bin = outside ? join(host.home, '.docker', 'bin') : host.bin
-  if (engine) {
+  if (engine && !options.pretend) {
     mkdirSync(bin, { recursive: true })
     executable(join(bin, 'docker'), real())
   } else standIn(bin)
@@ -863,7 +866,7 @@ const recorded = (pc: Computer, name: string) =>
   JSON.parse(readFileSync(join(pc.home, '.nodia', 'workspaces', name + '.json'), 'utf8')) as {
     workspaceId: string
   }
-const listening = (port: number) =>
+export const listening = (port: number) =>
   new Promise<ReturnType<typeof createServer>>((resolve) => {
     const server = createServer().listen(port, '127.0.0.1', () => resolve(server))
   })
