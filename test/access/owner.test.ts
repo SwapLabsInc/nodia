@@ -670,7 +670,8 @@ describe('without a relay', { concurrency: 6 }, () => {
   async function nothingLeft(pc: Computer, ts: ReturnType<Computer['tailscale']>, port: number) {
     assert.deepEqual(ts.served(), [])
     assert.deepEqual(runtimes(pc, 'one'), [])
-    assert.equal(await listening(port), false)
+    // Its files are gone first, and its process a moment later.
+    await eventually(async () => !(await listening(port)))
     const { devices, nodes, addresses, leaving, pairings, enabled } = stateOf(pc)
     assert.deepEqual(
       [devices, nodes, addresses ?? {}, leaving ?? [], pairings ?? [], enabled],
