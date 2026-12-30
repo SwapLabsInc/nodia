@@ -179,10 +179,16 @@ for (const websocket of [true, false])
     )
     await eventually(() => second.infos.some((i) => i.writer === 'other'))
     await assert.rejects(second.write(listed, 'echo no\n'), code('not_writer'))
-    await back.write(listed, 'echo home=$$; exit 3\n')
-    assert.equal((await back.sees(/home=(\d+)/))[1], pid)
-    assert.equal((await eventually(() => back.infos.find((i) => i.state === 'exited'))).exitCode, 3)
-    await assert.rejects(back.write(listed, 'x'), code('stale_target'))
+    // Whoever typed leaves. The only one still there is told that it may type, and does.
+    back.close()
+    await eventually(() => second.infos.at(-1)?.writer === 'you')
+    await second.write(listed, 'echo home=$$; exit 3\n')
+    assert.equal((await second.sees(/home=(\d+)/))[1], pid)
+    assert.equal(
+      (await eventually(() => second.infos.find((i) => i.state === 'exited'))).exitCode,
+      3
+    )
+    await assert.rejects(second.write(listed, 'x'), code('stale_target'))
   })
 
 test('killing the network process loses neither the program nor a byte of its output', async (t) => {

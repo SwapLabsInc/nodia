@@ -246,7 +246,14 @@ export async function hostTerminal(dir: string, spec: Launch) {
   const server = createServer((socket) => {
     const viewer: Viewer = { peer: new LocalPeer(socket), sent: 0, acked: 0, attached: false }
     viewers.add(viewer)
-    viewer.peer.onclose = () => viewers.delete(viewer)
+    viewer.peer.onclose = () => {
+      viewers.delete(viewer)
+      // Whoever typed has gone. A device that is left alone with the terminal need not ask for it.
+      const here = new Set([...viewers].flatMap((v) => (v.attached && v.name ? [v.name] : [])))
+      if (present(writer) || here.size !== 1) return
+      ;[writer] = here
+      announce()
+    }
     viewer.peer.onmessage = (message) => {
       try {
         const reply = answer(viewer, message)
