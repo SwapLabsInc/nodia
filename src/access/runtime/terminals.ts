@@ -44,7 +44,9 @@ function argvFor(kind: Exclude<Kind, 'task'>, program: string) {
   if (kind === 'shell') return [shell, '-l']
   // Through a login shell, because that is where people put these programs on PATH.
   if (kind === 'codex') return [shell, '-lc', 'exec codex']
-  return [shell, '-lc', 'exec claude --settings "$0"', claudeSettings(program)]
+  // Its settings come by a variable: shells such as fish have another name for an argument.
+  const settings = 'NODIA_CLAUDE_SETTINGS=' + claudeSettings(program)
+  return ['/usr/bin/env', settings, shell, '-lc', 'exec claude --settings "$NODIA_CLAUDE_SETTINGS"']
 }
 
 export class Terminals {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttp } from 'node:http'
 import { createServer, type AddressInfo, type Socket as Tcp } from 'node:net'
 import { join } from 'node:path'
@@ -1063,6 +1063,41 @@ test('a program at the computer is shown to its last line, however slowly that i
   await over
   assert.ok(shown.length < 3_000_000 && shown.endsWith('END\r\n'))
   assert.match(warned, /missing here/)
+})
+
+test('Claude starts with its settings from a login shell that is not like the others', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const bin = join(node.home, 'bin')
+  mkdirSync(bin)
+  const put = (name: string, text: string) => {
+    writeFileSync(join(bin, name), text, { mode: 0o755 })
+    return join(bin, name)
+  }
+  put(
+    'claude',
+    `#!${process.execPath}
+    const settings = JSON.parse(process.argv[process.argv.indexOf('--settings') + 1])
+    console.log('told of', Object.keys(settings.hooks).length > 3 ? 'its turns' : 'nothing')`
+  )
+  // As fish: it takes a command, and knows neither $0 nor $1 in it.
+  const SHELL = put(
+    'fish',
+    `#!/bin/sh
+    [ "$1" = -lc ] || exit 2
+    case "$2" in *'$0'*|*'$1'*|*'$@'*) echo 'fish: not supported' >&2; exit 127;; esac
+    exec /bin/sh -c "$2"`
+  )
+  const program = join(node.home, '.nodia-runtime', node.target.workspace, 'runtime.cjs')
+  const agent = spawn(process.execPath, [program, 'agent', node.target.workspace, 'claude'], {
+    env: { ...envs.get(node.home), SHELL, PATH: `${bin}:${process.env.PATH}` },
+    stdio: ['pipe', 'pipe', 'ignore']
+  })
+  t.after(() => agent.kill('SIGKILL'))
+  let said = ''
+  agent.stdout.on('data', (chunk) => (said += chunk))
+  const [code] = await once(agent, 'close')
+  assert.deepEqual([code, said.trim()], [0, 'told of its turns'])
 })
 
 test('typing at the computer takes a terminal back with its first word, and removing leaves nothing', async (t) => {
