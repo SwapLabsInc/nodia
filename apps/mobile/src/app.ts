@@ -834,7 +834,7 @@ function list(from?: Row) {
       'div',
       { class: 'newer' },
       h('span', {}, 'A new version of this app is ready.'),
-      button('Update', () => update?.postMessage('activate'), 'quiet')
+      button('Update', activate, 'quiet')
     )
     const section = (id: string, label: string) => {
       const rows = h('ul', { class: 'rows', attrs: { id: 'group-' + id } })
@@ -1876,10 +1876,18 @@ async function checkForUpdate() {
       setTimeout(resolve, 20_000)
       settled()
     })
-  return update || registration.waiting
-    ? { ready: true, text: 'A new version is ready.' }
+  if (update || registration.waiting) return { ready: true, text: 'A new version is ready.' }
+  // Half of a release on the host, or one that is still being fetched, is not the newest version.
+  return arriving?.state === 'redundant' || arriving?.state === 'installing'
+    ? { ready: false, text: 'A new version is on its way. Try again in a few minutes.' }
     : { ready: false, text: 'This is the newest version.' }
 }
+// A later release may have taken the place of the one that was offered, which then hears nothing.
+const activate = () =>
+  void navigator.serviceWorker
+    ?.getRegistration()
+    .catch(() => undefined)
+    .then((registration) => (registration?.waiting ?? update)?.postMessage('activate'))
 function settings() {
   screen(() => {
     const { scopes, until } = directory.view
@@ -1900,7 +1908,7 @@ function settings() {
         version: VERSION,
         disconnect: disconnecting,
         check: checkForUpdate,
-        update: () => update?.postMessage('activate'),
+        update: activate,
         say: (text) => announce(text, true)
       })
     )
