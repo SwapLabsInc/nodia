@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
@@ -9,7 +11,17 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, describe, test, type TestContext } from 'node:test'
-import { imageOf, local, remote, sshd, stage, up, type Stage } from './container-host'
+import {
+  engine,
+  imageOf,
+  listening,
+  local,
+  remote,
+  sshd,
+  stage,
+  up,
+  type Stage
+} from './container-host'
 import { sweep } from './guest'
 import { computer, type Computer } from './owner-computer'
 
@@ -142,4 +154,76 @@ describe('workspaces', { concurrency: true }, () => {
       assert.equal((await run()).stdout, 'inside\n')
     }
   )
+
+  for (const real of engine ? [false, true] : [false])
+    test(`a workspace returns to the networks that a failed start took it off, and to no other, with ${real ? 'a real engine' : 'the stand-in'}`, async (t) => {
+      const { pc, undo } = owner(t)
+      const actual = real ? await stage(true) : world
+      if (real) undo.push(() => actual.close())
+      Object.assign(pc.env, actual.env)
+      const place = local(pc, !real)
+      const { docker } = place
+      const second = 'nodia-test-' + randomBytes(6).toString('hex')
+      if (real) {
+        docker('network', 'create', second)
+        undo.push(() => spawnSync(engine![0], [...engine!.slice(1), 'network', 'rm', second]))
+      }
+      const { container } = await up(place, 'shop', imageOf(actual))
+      undo.push(() => pc.nodia(['destroy', '--name', 'shop', '--confirm']))
+      const port = Number(
+        docker(
+          'inspect',
+          '--format',
+          '{{index .Config.Labels "io.swaplabs.nodia.access-port"}}',
+          container
+        )
+      )
+      const networks = () =>
+        Object.keys(
+          JSON.parse(docker('inspect', '--format', '{{json .NetworkSettings.Networks}}', container))
+        ).sort()
+      const out = () => docker('port', container)
+      const resume = () => pc.nodia(['resume', '--name', 'shop'])
+      // Stopped, and started while somebody else has its port.
+      const blocked = async (start: () => Promise<unknown> | unknown) => {
+        docker('stop', '-t', '1', container)
+        const squatter = await listening(port)
+        try {
+          await start()
+        } finally {
+          await new Promise((resolve) => squatter.close(resolve))
+        }
+      }
+
+      // The engine takes it off one of its networks then. Which one is the engine's own affair.
+      docker('network', 'connect', second, container)
+      const both = ['bridge', second].sort()
+      await blocked(async () => assert.notEqual((await resume()).code, 0))
+      assert.deepEqual(networks(), both)
+      assert.equal((await resume()).code, 0)
+      assert.deepEqual(networks(), both)
+      assert.equal(out(), `${port}/tcp -> 127.0.0.1:${port}`)
+
+      // A start that somebody else made, and that nobody repaired: its failure is on record, and
+      // the container goes back on the network it was made on.
+      docker('network', 'disconnect', second, container)
+      await blocked(() => assert.throws(() => docker('start', container)))
+      assert.deepEqual(networks(), [])
+      assert.equal((await resume()).code, 0)
+      assert.deepEqual(networks(), ['bridge'])
+      assert.equal(out(), `${port}/tcp -> 127.0.0.1:${port}`)
+
+      // Taken off every network on purpose, it stays that way: paused and resumed, or stopped and
+      // started. The resume says that its ports are not out, and how to change that.
+      docker('network', 'disconnect', 'bridge', container)
+      assert.equal((await pc.nodia(['pause', '--name', 'shop'])).code, 0)
+      for (const round of ['paused', 'stopped']) {
+        if (round === 'stopped') docker('stop', '-t', '1', container)
+        const alone = await resume()
+        assert.notEqual(alone.code, 0, round)
+        assert.match(alone.stderr, /network connect/, round)
+        assert.equal(docker('inspect', '--format', '{{.State.Status}}', container), 'running')
+        assert.deepEqual(networks(), [], round)
+      }
+    })
 })

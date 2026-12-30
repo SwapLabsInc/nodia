@@ -72,13 +72,13 @@ function pretend() {
       Cmd: string[]
       WorkingDir: string
     }
-    State: { Status: string; Pid: number; Unpublished?: boolean }
+    State: { Status: string; Pid: number; Error: string }
     HostConfig: {
       PortBindings: Record<string, Binding[]>
       RestartPolicy: { Name: string }
       NetworkMode: string
     } & Record<string, unknown>
-    NetworkSettings: { Ports: Record<string, Binding[]> }
+    NetworkSettings: { Ports: Record<string, Binding[]>; Networks: Record<string, object> }
   }
   const root = join(process.env.HOME!, '.docker-stand-in')
   const socket = `unix://${root}/engine.sock`
@@ -167,20 +167,21 @@ function pretend() {
         server.close(() => resolve(got))
       })
     })
-  // Docker 29 never publishes a container's ports again once a start failed on one of them,
-  // until the container joins its network anew.
-  const publish = async (box: Box) => {
-    for (const [inner, [at]] of box.State.Unpublished
-      ? []
-      : Object.entries(box.HostConfig.PortBindings)) {
+  // Ports are out for a container that is on a network, and on none without. Docker 29 takes a
+  // container off the network on which a port could not be had: the one it joined last, here.
+  const publish = async (box: Box, starting = false) => {
+    box.NetworkSettings.Ports = {}
+    const joined = Object.keys(box.NetworkSettings.Networks)
+    for (const [inner, [at]] of joined.length ? Object.entries(box.HostConfig.PortBindings) : []) {
       // Without a number Docker picks one, and a different one every time.
       const port = await listen(at.HostIp, Number(at.HostPort))
       if (!port) {
+        const problem = `failed to set up container networking: failed to bind host port ${at.HostIp}:${at.HostPort}/tcp: address already in use`
         box.NetworkSettings.Ports = {}
-        save({ ...box, State: { ...box.State, Unpublished: true } })
-        refuse(
-          `Error response from daemon: Bind for ${at.HostIp}:${at.HostPort} failed: port is already allocated`
-        )
+        delete box.NetworkSettings.Networks[joined.at(-1)!]
+        if (starting) box.State.Error = problem
+        save(box)
+        refuse('Error response from daemon: ' + problem)
       }
       box.NetworkSettings.Ports[inner] = [{ HostIp: at.HostIp, HostPort: String(port) }]
     }
@@ -198,14 +199,14 @@ function pretend() {
   }
 
   const launch = async (box: Box) => {
-    await publish(box)
+    await publish(box, true)
     const main = spawn(box.Config.Entrypoint[0], box.Config.Cmd, {
       ...world(box),
       detached: true,
       stdio: 'ignore'
     })
     main.unref()
-    box.State = { ...box.State, Status: 'running', Pid: main.pid ?? 0 }
+    box.State = { Status: 'running', Pid: main.pid ?? 0, Error: '' }
     save(box)
   }
 
@@ -267,7 +268,7 @@ function pretend() {
             Cmd: command,
             WorkingDir: one['--workdir'] ?? '/'
           },
-          State: { Status: 'created', Pid: 0 },
+          State: { Status: 'created', Pid: 0, Error: '' },
           HostConfig: {
             PortBindings: bindings,
             NanoCpus: Number(one['--cpus'] ?? 0) * 1e9,
@@ -278,7 +279,7 @@ function pretend() {
             RestartPolicy: { Name: one['--restart'] ?? 'no' },
             NetworkMode: 'bridge'
           },
-          NetworkSettings: { Ports: {} }
+          NetworkSettings: { Ports: {}, Networks: { bridge: {} } }
         })
         return console.log(id)
       }
@@ -321,10 +322,18 @@ function pretend() {
         return save(box)
       }
       case 'network': {
+        const [change, network] = args
         const box = find(args.at(-1))
-        box.NetworkSettings.Ports = {}
-        box.State.Unpublished = args[0] !== 'connect'
-        if (!box.State.Unpublished && box.State.Status !== 'exited') await publish(box)
+        const joined = network in box.NetworkSettings.Networks
+        if (joined === (change === 'connect'))
+          refuse(
+            joined
+              ? `Error response from daemon: endpoint with name ${box.Name.slice(1)} already exists in network ${network}`
+              : `Error response from daemon: container ${box.Id} is not connected to network ${network}`
+          )
+        if (joined) delete box.NetworkSettings.Networks[network]
+        else box.NetworkSettings.Networks[network] = {}
+        if (['running', 'paused'].includes(box.State.Status)) await publish(box)
         return save(box)
       }
       // Not a Docker command. What a restart of the machine does to one container: every process
@@ -971,27 +980,28 @@ export async function reservesPort(place: Place, world: Stage) {
     assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
 
     // Stopped, with somebody else on its port: it keeps the number and says which one is in the
-    // way. Docker 29 would then never publish that container's ports again by itself. A resume
-    // makes it, and says so when it cannot, without ever pointing away from work that is intact.
+    // way. Docker 29 takes a container off its network when a start fails there, and would start
+    // it on none from then on, with no port out. It is put back at once. While the engine does not
+    // let it back, nothing is started on no network: a resume says so and points away from no work
+    // that is intact, and the next one tries again.
     docker('stop', '-t', '1', container)
     assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
     const squatter = await listening(port)
+    busy.severed(true)
     const blocked = await resume()
     await new Promise((resolve) => squatter.close(resolve))
     assert.notEqual(blocked.code, 0)
     assert.match(blocked.stderr, new RegExp(`\\b${port}\\b`))
-    busy.severed(true)
     const unrepaired = await resume()
     busy.severed(false)
     assert.notEqual(unrepaired.code, 0)
-    assert.match(unrepaired.stderr, /nodia shell/)
+    assert.match(unrepaired.stderr, /nodia resume/)
     assert.doesNotMatch(unrepaired.stderr, /destroy/)
-    assert.equal((await pc.nodia(['run', '--name', 'shop', '--', 'cat', 'a'])).stdout, 'hi\n')
-    assert.equal(JSON.parse((await pc.nodia(['ls', '--json'])).stdout)[0].state, 'running')
-    assert.throws(() => service(pc, 'accessPort', 'shop', workspaceId), /nodia resume/)
+    assert.equal(docker('inspect', '--format', '{{.State.Status}}', container), 'exited')
     assert.equal(JSON.parse((await resume()).stdout).state, 'running')
     assert.equal(docker('port', container), `${port}/tcp -> 127.0.0.1:${port}`)
     assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
+    assert.equal((await pc.nodia(['run', '--name', 'shop', '--', 'cat', 'a'])).stdout, 'hi\n')
     assert.equal(await reached(), 'reached')
 
     // Five tries, then it gives up and still leaves no container.
