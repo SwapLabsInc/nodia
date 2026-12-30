@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { chatLimits, clipped, legible } from '../../protocol/chat'
+import { chatLimits, clipped, legible, uncoloured } from '../../protocol/chat'
 import type { Upsert } from './seam'
 
 // Claude Code's rows, as its `session.append` hands them to a mod, as entries of the chat. The shapes
@@ -99,6 +99,9 @@ export function entries(input: unknown): Upsert[] {
     const fit = clipped(legible(text), max)
     return { text: fit.text, ...(fit.cut || cut ? { cut: true } : {}) }
   }
+  // Only what somebody said or a program printed loses its colours. What was run is shown as it is:
+  // a shell reads on where a terminal sees an order.
+  const said = (text: string, max: number) => shown(uncoloured(text), max)
   const out: Upsert[] = []
   content.forEach((raw, index) => {
     const block = loose(raw)
@@ -109,7 +112,7 @@ export function entries(input: unknown): Upsert[] {
     if (block.type === 'text' && text !== undefined) {
       if (door === 'tool-result' || !text.trim()) return
       const kind = door === 'prompt' ? 'person' : 'agent'
-      out.push({ do: 'chat.entry', key, kind, ...shown(text, chatLimits.text) })
+      out.push({ do: 'chat.entry', key, kind, ...said(text, chatLimits.text) })
     } else if (block.type === 'tool_use' && door === 'response' && tool && words(block.name)) {
       const name = words(block.name)!
       const { title, body } = described(name, block.input)
@@ -125,10 +128,10 @@ export function entries(input: unknown): Upsert[] {
         ...rest
       })
     } else if (block.type === 'tool_result' && door === 'tool-result' && tool) {
-      const said = output(block.content)
-      const refused = refusals.some((start) => said.startsWith(start))
+      const printed = output(block.content)
+      const refused = refusals.some((start) => printed.startsWith(start))
       const state = block.is_error !== true ? 'done' : refused ? 'refused' : 'failed'
-      const { text: result, ...rest } = shown(said, chatLimits.detail.output)
+      const { text: result, ...rest } = said(printed, chatLimits.detail.output)
       out.push({ do: 'chat.entry', key: id, kind: 'tool', state, output: result, ...rest })
     } else if (block.type !== 'thinking' && block.type !== 'redacted_thinking') out.push(note(key))
   })

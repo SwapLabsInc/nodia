@@ -54,7 +54,8 @@ export function asking(tool: string, input: unknown): Asking {
   const questions = parsed?.success ? shown(parsed.data.questions) : undefined
   if (parsed?.success && questions)
     return { request: { ...base, body: '', questions }, questions: parsed.data.questions }
-  const whole = clipped(legible(body), chatLimits.text)
+  // Never an empty one: then the input itself is what there is to see.
+  const whole = clipped(legible(body || JSON.stringify(input ?? {}, null, 2)), chatLimits.text)
   const cut =
     whole.cut ||
     name !== tool ||
