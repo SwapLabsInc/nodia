@@ -1809,7 +1809,7 @@ describe('without a relay', { concurrency: 6 }, () => {
   })
 
   test('a reset waits for an address that pairing is making, and takes it along', async (t) => {
-    const { pc, cloud, machines, undo } = await withCloud(t)
+    const { pc, cloud, machines } = await withCloud(t)
     machines.add('cloud', 'a')
     // The provider takes the request for an address and does not begin with it yet.
     cloud.settings.hold = 'expose'
