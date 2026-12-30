@@ -22,8 +22,9 @@ import {
   up,
   type Stage
 } from './container-host'
-import { sweep } from './guest'
-import { computer, type Computer } from './owner-computer'
+import { eventually, sweep } from './guest'
+import { actor } from './network'
+import { computer, pairPhone, type Computer } from './owner-computer'
 
 // Undone in reverse, so that what a step needs is still there when it is undone.
 function undoing(t: TestContext) {
@@ -97,6 +98,37 @@ describe('workspaces', { concurrency: true }, () => {
     const script = `printf %s "${"'".repeat(90_000)}" | wc -c`
     const ran = await pc.nodia(['run', '--name', 'shop', '--', script])
     assert.deepEqual([ran.code, ran.stdout.trim()], [0, '90000'], ran.stderr)
+  })
+
+  test('phones hear that a workspace runs when a resume could not put its ports out', async (t) => {
+    const { pc } = owner(t, world.relay)
+    const place = local(pc, true)
+    const { container } = await up(place, 'shop', imageOf(world))
+    const phone = await actor()
+    const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+    const digits = Promise.withResolvers<string>()
+    const pairing = pairPhone(phone, invited, digits.resolve)
+    pairing.catch(digits.reject)
+    await pc.rpc({
+      method: 'access.pair.approve',
+      invitation: invited.invitation,
+      verification: await digits.promise,
+      scopes: ['inventory'],
+      acceptShellAccess: true
+    })
+    await pairing
+    await pc.rpc({ method: 'access.sync' })
+    // What the phones were last told. Asking for it tells them nothing new.
+    const told = async () => (await pc.rpc({ method: 'access.list' })).rows[0]?.observed.value
+    assert.equal(await told(), 'running')
+    assert.equal((await pc.nodia(['pause', '--name', 'shop'])).code, 0)
+    await eventually(async () => (await told()) === 'paused', 40_000)
+    // Off its network, it can run and its ports cannot be out.
+    place.docker('network', 'disconnect', 'bridge', container)
+    const resumed = await pc.nodia(['resume', '--name', 'shop'])
+    assert.notEqual(resumed.code, 0)
+    assert.match(resumed.stderr, /nodia shell/)
+    await eventually(async () => (await told()) === 'running', 40_000)
   })
 
   test(

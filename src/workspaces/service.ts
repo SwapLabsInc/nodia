@@ -132,9 +132,13 @@ export function selected(name: string, expected?: string) {
 export async function portable(request: PortableRequest) {
   if (request.method === 'providers.list') return providers
   if (request.method === 'portable.list') return inventory().map(summary)
-  const result = await act(request)
-  scheduleSync()
-  return result
+  try {
+    return await act(request)
+  } finally {
+    // Also after a failure. A resume that could not put the ports out again has started the
+    // workspace all the same, and phones would go on seeing it paused.
+    scheduleSync()
+  }
 }
 
 async function act(request: PortableRequest) {
