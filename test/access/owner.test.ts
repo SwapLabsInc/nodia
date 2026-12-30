@@ -450,15 +450,21 @@ test('without phone access nothing is written, started or asked for', async (t) 
   await pc.nodia(['destroy', '--name', 'plain', '--confirm'])
   assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
   assert.equal(existsSync(join(pc.hosts, 'one', '.nodia-runtime')), false)
-  assert.deepEqual(await pc.rpc({ method: 'access.capabilities' }), {
-    protocol: 1,
-    enabled: false,
-    pairing: 'needs_app',
-    wake: false,
-    idle: false
-  })
+  // Whether an app address is published with this build or not, there is nothing to pair with:
+  // no relay and no workspace.
+  const { app, pairing, ...rest } = await pc.rpc({ method: 'access.capabilities' })
+  assert.deepEqual(rest, { protocol: 1, enabled: false, wake: false, idle: false })
+  assert.equal(pairing, app ? 'needs_workspace' : 'needs_app')
   assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
-  await assert.rejects(start(pc), code('needs_app'))
+  await assert.rejects(start(pc), code(app ? 'needs_workspace' : 'needs_app'))
+  assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
+  // With an address given and nothing published, the answer is the same one.
+  const given = { NODIA_APP_URL: 'https://app.example/' }
+  const asked = await pc.nodia(['rpc'], {
+    input: JSON.stringify({ version: 1, method: 'access.pair.start', include: 'all' }),
+    env: given
+  })
+  assert.equal(JSON.parse(asked.stdout).error.code, 'needs_workspace')
   assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
 })
 
@@ -938,12 +944,13 @@ describe('without a relay', { concurrency: true }, () => {
       const [port] = ts.served()
       assert.equal(await meetOf(invited.link), `https://127.0.0.1:${port}/`)
       assert.ok(!cloud.calls.includes('expose'))
-      // What cannot be opened yet is said with the invitation.
+      // Nothing is a reader of the directory before a phone is let in, the workspace they meet
+      // in included.
       const reasons = invited.preview.map((p) => [p.label, p.state])
       assert.deepEqual(reasons, [
         ['cloud', 'deferred'],
         ['first', 'deferred'],
-        ['second', 'enrolled']
+        ['second', 'deferred']
       ])
       await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
     }
@@ -1052,8 +1059,9 @@ describe('without a relay', { concurrency: true }, () => {
         pc.rpc({ method: 'access.pair.start', include: 'all' }),
         code('needs_workspace')
       )
+      // And nothing was written for an invitation that never came to be.
       assert.deepEqual(runtimes(pc, 'one'), [])
-      assert.deepEqual(stateOf(pc).pairings ?? [], [])
+      assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
     }
     await Promise.all([here(true), here(false), nowhere()])
   })

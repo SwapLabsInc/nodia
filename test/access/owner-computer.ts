@@ -144,6 +144,7 @@ if (args[0] === 'status' && args.includes('--json')) {
     delete (s.serve.TCP || {})[port]
     delete (s.serve.Web || {})['127.0.0.1:' + port]
     save()
+    if (s.hang === 'after') wait()
   } else if (s.consent) {
     console.log('Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         ' + s.consent + '\n')
     wait()
@@ -218,6 +219,8 @@ fi
 # The provider's own arguments end in: -- HOST SCRIPT
 while [ "$1" != -- ]; do shift; done
 [ -e "${root}/offline-$2" ] && exit 255
+# A machine that takes the connection and says nothing for a while, as one that is away does.
+[ -e "${root}/silent-$2" ] && exec sleep "$(cat "${root}/silent-$2")"
 mkdir -p "${hosts}/$2"
 cd "${hosts}/$2"
 HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bin:${path}" exec /bin/sh -c "$3"
@@ -246,6 +249,11 @@ HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bi
       '-c',
       `for p in $(grep -lzx "HOME=${home}" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do kill -9 $p 2>/dev/null; done; true`
     ])
+  // From now on that machine answers nothing for this many seconds each time it is asked.
+  const silent = (host: string, seconds?: number) =>
+    seconds === undefined
+      ? rmSync(join(root, 'silent-' + host), { force: true })
+      : writeFileSync(join(root, 'silent-' + host), String(seconds))
   // Tailscale on this computer, or on one of the pretend hosts. Without it there is none at all.
   const tailscaleOn = (host?: string, change?: Partial<TailscaleState>) =>
     installTailscale(host ? join(hosts, host, 'bin') : here, change)
@@ -316,6 +324,7 @@ HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bi
     transcript,
     close,
     cut,
+    silent,
     tailscale: tailscaleOn
   }
 }
@@ -390,7 +399,11 @@ export async function luxorCloud() {
     // An address that is bound to another machine comes back under another name.
     rehost: false,
     // Such calls fail, until this is cleared.
-    refuse: undefined as string | undefined
+    refuse: undefined as string | undefined,
+    // While this holds, nothing is answered at all.
+    stall: false,
+    // Such calls do their work and are not answered until this is cleared.
+    lose: undefined as string | undefined
   }
   let made = 0
   const refuse = (error: string, message: string) => {
@@ -482,9 +495,15 @@ export async function luxorCloud() {
     for await (const chunk of request) text += chunk
     const { call, args } = JSON.parse(text) as { call: string; args: never[] }
     calls.push(call)
+    const held = async (when: () => boolean) => {
+      while (when()) await new Promise((resolve) => setTimeout(resolve, 50))
+    }
     try {
+      await held(() => settings.stall)
       if (settings.refuse === call) refuse('UnavailableError', 'try later')
-      response.end(JSON.stringify({ value: (await api[call](...args)) ?? null }))
+      const value = (await api[call](...args)) ?? null
+      await held(() => settings.lose === call)
+      response.end(JSON.stringify({ value }))
     } catch (error) {
       const { luxor = 'UnavailableError', message } = error as Error & { luxor?: string }
       response.end(JSON.stringify({ error: luxor, message }))
@@ -585,6 +604,33 @@ export async function luxorMachines(pc: Computer, cloud: Cloud) {
     remove(name: string, letter: string) {
       rmSync(join(pc.home, '.nodia', 'workspaces', name + '.json'))
       cloud.machines.delete('sb' + letter)
+    },
+    // The same workspace on another machine, as after a restore. The one it had is gone.
+    replace(name: string, letter: string, fresh: string, state: 'running' | 'paused' = 'running') {
+      const [boxId, sandboxId] = ['box' + fresh, 'sb' + fresh]
+      const record = join(pc.home, '.nodia', 'workspaces', name + '.json')
+      const entry = JSON.parse(readFileSync(record, 'utf8'))
+      writeFileSync(
+        record,
+        JSON.stringify({
+          ...entry,
+          state,
+          target: { provider: 'luxor', instance: `${boxId}.${sandboxId}` }
+        })
+      )
+      const at = Date.now() + 3_600_000
+      writeFileSync(
+        join(pc.home, '.nodia', 'nodia-' + letter.repeat(24), 'state.json'),
+        JSON.stringify({ boxId, sandboxId, limitAt: at, idleAt: at })
+      )
+      known.splice(0, known.length, ...known.filter(([l]) => l !== letter), [
+        letter,
+        boxId,
+        sandboxId
+      ])
+      cloud.machines.delete('sb' + letter)
+      cloud.machines.set(sandboxId, state)
+      return { sandboxId, home: join(pc.hosts, sandboxId) }
     }
   }
 }
