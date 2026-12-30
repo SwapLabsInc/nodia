@@ -531,6 +531,9 @@ export async function luxorMachines(pc: Computer, cloud: Cloud) {
   })
   await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve))
   pc.env.AGENTBOX_RELAY_PORT = String((hub.address() as AddressInfo).port)
+  // What the test file needs in order to be the command line: the provider, the program for a
+  // workspace and the real command line for everything that is not phone access.
+  for (const name of ['NODIA_TEST_RUNTIME', 'NODIA_TEST_CLI']) pc.env[name] = process.env[name]
   pc.env.NODIA_TEST_LUXOR = cloud.url
   mkdirSync(join(pc.home, '.agentbox', 'hub'), { recursive: true })
   writeFileSync(join(pc.home, '.agentbox', 'hub', 'token'), 'local')

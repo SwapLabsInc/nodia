@@ -865,6 +865,177 @@ describe('without a relay', { concurrency: true }, () => {
     assert.equal(stateOf(pc).version, 2)
   })
 
+  const meetOf = async (link: string) => {
+    const { readInvitation } = await import('../../src/access/protocol/pairing')
+    return readInvitation(link, defaultApp).meet
+  }
+  // A computer with machines at Luxor, whose provider is the stand-in.
+  async function withCloud(t: TestContext, relay?: string) {
+    const pc = computer(relay, defaultApp)
+    const cloud = await luxorCloud()
+    const machines = await luxorMachines(pc, cloud)
+    const undo: (() => unknown)[] = [() => pc.close(), () => cloud.close(), () => machines.close()]
+    t.after(async () => {
+      for (const step of undo.reverse()) await step()
+    })
+    return { pc, cloud, machines, undo: (step: () => unknown) => void undo.push(step) }
+  }
+
+  test('the phone meets this computer at a relay first, then in a workspace with an address of its own', async (t) => {
+    const configured = async () => {
+      const relay = await startRelay({ origins: ['https://app.example'] })
+      t.after(() => relay.close())
+      const url = `http://127.0.0.1:${relay.port}/`
+      const { pc, cloud, machines } = await withCloud(t, url)
+      const ts = pc.tailscale('one')
+      machines.add('cloud', 'a')
+      await pc.up('first', 'one')
+      const phone = await actor()
+      const { invited } = await pairWith(pc, phone)
+      assert.equal(await meetOf(invited.link), url)
+      assert.match(invited.code!, /^\w{4}-\w{4}$/)
+      // A relay reaches every workspace. Nobody is asked for an address, there or anywhere.
+      await settled(pc, 2)
+      assert.deepEqual([ts.calls(), cloud.calls], [[], []])
+      assert.deepEqual((await pc.nodia(['access', 'status'])).stdout.match(/\trelay\t/g)?.length, 2)
+    }
+    const ownAddress = async () => {
+      const { pc, cloud, machines, undo } = await withCloud(t)
+      const ts = pc.tailscale('one')
+      const { workspaceId, sandboxId } = machines.add('cloud', 'a')
+      await pc.up('first', 'one')
+      const phone = await actor()
+      const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+      // Before the first phone only the workspace it will meet us in has an address.
+      assert.deepEqual(
+        cloud.addresses().map((a) => a.session),
+        [sandboxId]
+      )
+      assert.deepEqual(ts.served(), [])
+      assert.equal(stateOf(pc).pairings[0].workspace, workspaceId)
+      const digits = Promise.withResolvers<string>()
+      const pairing = pairPhone(phone, invited, digits.resolve)
+      pairing.catch(digits.reject)
+      await approve(pc, invited.invitation, await digits.promise)
+      const paired = await pairing
+      const row = paired.view.rows.find((r) => r.workspace === workspaceId)!
+      assert.deepEqual(row.direct, [await meetOf(invited.link)])
+      await typed(await openAt(undo, phone, paired, row), 'echo "at $(pwd)"\n', /at \S*sba/)
+      await settled(pc, 2)
+      assert.equal(ts.served().length, 1)
+    }
+    const machineWithTailscale = async () => {
+      const { pc, cloud, machines } = await withCloud(t)
+      // The Luxor machine is paused, one SSH machine has no Tailscale and the other one has.
+      machines.add('cloud', 'a', 'paused')
+      const ts = pc.tailscale('two')
+      await pc.up('first', 'one')
+      await pc.up('second', 'two')
+      const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+      const [port] = ts.served()
+      assert.equal(await meetOf(invited.link), `https://127.0.0.1:${port}/`)
+      assert.ok(!cloud.calls.includes('expose'))
+      // What cannot be opened yet is said with the invitation.
+      const reasons = invited.preview.map((p) => [p.label, p.state])
+      assert.deepEqual(reasons, [
+        ['cloud', 'deferred'],
+        ['first', 'deferred'],
+        ['second', 'enrolled']
+      ])
+      await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
+    }
+    await Promise.all([configured(), ownAddress(), machineWithTailscale()])
+  })
+
+  test('with nothing else, they meet at this computer, or the person is told to start a workspace', async (t) => {
+    const here = async (withContainer: boolean) => {
+      const { pc, undo } = alone(t)
+      const ts = pc.tailscale()
+      const cwd = pc.project('box')
+      const made = withContainer
+        ? JSON.parse((await pc.nodia(['up', '--name', 'box', '--json'], { cwd })).stdout)
+        : undefined
+      const phone = await actor()
+      const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+      // One port is served: a server of the invitation's own, which is not the container's.
+      const [port] = ts.served()
+      assert.deepEqual(ts.served(), [stateOf(pc).pairings[0].here])
+      assert.equal(await meetOf(invited.link), `https://127.0.0.1:${port}/`)
+      // Nobody but a phone with this invitation gets anywhere there.
+      const digits = Promise.withResolvers<string>()
+      const pairing = pairPhone(phone, invited, digits.resolve)
+      pairing.catch(digits.reject)
+      await approve(pc, invited.invitation, await digits.promise)
+      const paired = await pairing
+      if (!made) return assert.deepEqual(paired.view.rows, [])
+      await settled(pc, 1)
+      const [row] = (await eventually(async () => {
+        const { rows } = await pc.rpc({ method: 'access.list' })
+        return rows[0]?.direct && rows
+      }))!
+      assert.match(row.note!, /only while that computer is on/)
+      assert.notEqual(row.direct![0], await meetOf(invited.link))
+      assert.equal(ts.served().length, 2)
+      const view = { ...paired, view: { ...paired.view, rows: [row] } }
+      await typed(await openAt(undo, phone, view, row), 'cat a\n', /hi/)
+    }
+    const nowhere = async () => {
+      const { pc } = alone(t)
+      // Tailscale here is installed and not running. Asking what is possible does not even look.
+      const ts = pc.tailscale(undefined, { down: true })
+      assert.equal((await pc.rpc({ method: 'access.capabilities' })).pairing, 'needs_workspace')
+      assert.deepEqual(ts.calls(), [])
+      await assert.rejects(
+        pc.rpc({ method: 'access.pair.start', include: 'all' }),
+        code('needs_workspace')
+      )
+      // A workspace on a machine without Tailscale is something that could work, as far as the
+      // records go. Starting to pair finds out, and leaves nothing behind.
+      const { workspaceId } = await pc.up('first', 'one')
+      assert.equal((await pc.rpc({ method: 'access.capabilities' })).pairing, 'ready')
+      await assert.rejects(
+        pc.rpc({ method: 'access.pair.start', include: 'all' }),
+        code('needs_workspace')
+      )
+      assert.deepEqual(runtimes(pc, 'one'), [])
+      assert.deepEqual(stateOf(pc).pairings ?? [], [])
+      void workspaceId
+    }
+    await Promise.all([here(true), here(false), nowhere()])
+  })
+
+  test('--via names the workspace to pair through, whatever else there is', async (t) => {
+    const relay = await startRelay({ origins: ['https://app.example'] })
+    t.after(() => relay.close())
+    const pc = computer(`http://127.0.0.1:${relay.port}/`)
+    t.after(() => pc.close())
+    const [one, two] = [pc.tailscale('one', { down: true }), pc.tailscale('two')]
+    await pc.up('first', 'one')
+    const { workspaceId } = await pc.up('second', 'two')
+    for (const [name, words] of [
+      ['third', /No workspace has that name/],
+      ['first', /Tailscale on its machine is not running/]
+    ] as const) {
+      const refused = await pc.nodia(['pair', '--via', name])
+      assert.notEqual(refused.code, 0)
+      assert.match(refused.stderr, words)
+    }
+    assert.deepEqual([one.served(), two.served()], [[], []])
+    // A relay is configured, and the person asked for this workspace all the same.
+    const pairing = pc.nodia(['pair', '--via', 'second'])
+    await eventually(() => stateOf(pc).pairings?.[0]?.workspace === workspaceId && two.served()[0])
+    await eventually(() => existsSync(join(pc.home, '.nodia', 'access', 'invitations')))
+    const { stdout } = await eventually(async () => {
+      const [id] = stateOf(pc).pairings.map((p: { invitation: string }) => p.invitation)
+      await pc.rpc({ method: 'access.pair.cancel', invitation: id })
+      return pairing
+    })
+    assert.match(stdout, /may open them/)
+    assert.match(stdout, /gives this phone its shell/)
+    assert.doesNotMatch(stdout, /No camera/)
+    await eventually(() => !two.served().length && !runtimes(pc, 'two').length, 30_000)
+  })
+
   test('a pairing that loses its process half way is undone by the next command that syncs', async (t) => {
     const { pc, ts, workspaceId } = await ready(t)
     // The address is made, and the command that made it never comes back.
