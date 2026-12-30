@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { chatChanged, chatMethods } from './chat'
 import { limits } from './limits'
 
 export const key = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
@@ -340,7 +341,11 @@ export const methods = {
       z.strictObject({ duplicate: z.boolean() })
     ),
     'terminal.resize': method(['attach', 'owner'], z.strictObject({ ...terminal, ...size }), done),
-    'terminal.detach': method(['attach', 'owner'], z.strictObject(terminal), done)
+    'terminal.detach': method(['attach', 'owner'], z.strictObject(terminal), done),
+    // An older workspace answers these with "Unsupported method", and its terminals are all there is.
+    // Nothing about chats is ever added to `terminalInfo`, `welcome` or `hello`: they are strict, and an
+    // older app or workspace would refuse everything that carries one more field.
+    ...chatMethods
   },
   authority: {
     status: method(
@@ -438,7 +443,8 @@ export const events = z.discriminatedUnion('event', [
     ...terminal,
     reason: z.string().max(80)
   }),
-  z.strictObject({ event: z.literal('directory.version'), version })
+  z.strictObject({ event: z.literal('directory.version'), version }),
+  chatChanged
 ])
 export type Event = z.infer<typeof events>
 

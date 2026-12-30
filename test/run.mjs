@@ -4,6 +4,7 @@ import { globSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildApp } from '../apps/mobile/build.mjs'
+import { claudeMod } from '../src/access/runtime/chat/claude-mod/files.mjs'
 
 // Tests make files as most systems do. Where a new file may be changed by its group, as for a new
 // account on Ubuntu, Nodia rightly mistrusts some of them.
@@ -27,8 +28,10 @@ try {
       runtime: 'src/access/runtime/main.ts',
       authority: 'src/access/authority/main.ts',
       cloud: 'test/access/fake-cloud.ts',
+      claude: 'test/access/fake-claude.ts',
       relay: 'src/access/relay/main.ts'
     },
+    define: claudeMod(),
     outdir: out,
     outExtension: { '.js': '.cjs' },
     platform: 'node',
@@ -56,6 +59,7 @@ try {
     bundle: true,
     sourcemap: 'inline',
     external: ['playwright-core'],
+    define: claudeMod(),
     banner: {
       js: "import{createRequire as __r}from'node:module';const require=__r(import.meta.url)"
     }
@@ -81,6 +85,7 @@ try {
         NODIA_TEST_AUTHORITY: join(out, 'authority.cjs'),
         NODIA_TEST_RELAY: join(out, 'relay.cjs'),
         NODIA_TEST_CLOUD: join(out, 'cloud.cjs'),
+        NODIA_TEST_FAKE_CLAUDE: join(out, 'claude.cjs'),
         NODIA_TEST_APP: join(out, 'mobile'),
         NODIA_TEST_APP_NEXT: join(out, 'mobile-next'),
         NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')

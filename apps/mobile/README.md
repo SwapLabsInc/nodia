@@ -34,6 +34,18 @@ address, and to a relay only when you run one.
   while held. Holding the keyboard key, or More keys in the menu, shows the rest: Home, End, PgUp,
   PgDn, ^C, ^D, ^Z, ^L and a few characters. Resting a finger on the output selects the word under
   it, moving it selects further, and Copy appears. Two fingers change the text size.
+- **A chat** is a second view of a Claude session, with two buttons in the header to change between
+  them. It opens first, and after that whichever view you chose last on this phone. It never attaches
+  to the terminal, so it neither takes the keyboard from the computer nor changes the terminal's size.
+  You can send plain text of up to 8,000 characters, take back a message that still waits, stop the
+  current turn, and answer a permission, a plan or a question once. What only the terminal can answer
+  says so and has a button to it. A session without a chat opens its terminal, and the chat view says
+  why there is none.
+  - A permission can be allowed only when it is shown whole and its end has been on the screen. Its
+    buttons take no tap for 400 ms after it appears or changes.
+  - A message whose reply was lost says so and is never sent again by itself.
+  - A link is shown as its words and its address. Nothing in a message is fetched or opened.
+  - Nothing of a conversation is stored on the phone. A draft lives as long as the app is open.
 - **Settings.** Light, dark or the phone's choice; a terminal that matches or is always dark; text
   size; keeping the screen on while a terminal is open, where the browser can; which keys stand
   above the keyboard; the order of the list; what this phone is called and may do; disconnecting it; the
@@ -50,8 +62,7 @@ every project of an account shares that origin.
 ## Host it on GitHub Pages
 
 `.github/workflows/pages.yml` builds, checks and publishes `dist/mobile`. It runs only when somebody
-starts it by hand on `main`. Nothing here has been run against GitHub yet: the DNS record for
-`nodia-dev.swaplabs.xyz` and the Pages settings in steps 2, 4 and 5 are still to be made.
+starts it by hand on `main`.
 
 1. Choose a subdomain that will serve only this app, such as `nodia.example.com`.
 2. At your DNS provider add a `CNAME` record from that name to `<account>.github.io`. Verify the domain

@@ -3,7 +3,9 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { hex, random } from '../protocol/bytes'
+import { chatLimits } from '../protocol/chat'
 import { AccessFault, faults, type TerminalInfo } from '../protocol/schema'
+import { claudeStart, type ClaudeStart } from './chat/launch'
 import { record, type HostInfo, type HostRecord, type Launch } from './host'
 import { dial, type LocalPeer } from '../local/peer'
 import { takeLock } from './store'
@@ -12,17 +14,19 @@ const maxTerminals = 32
 type Kind = TerminalInfo['kind']
 
 // Claude reports its own turns. The hook reaches only the terminal that started it.
-function claudeSettings(program: string) {
-  const hook = (state: string) => [
+function claudeSettings(program: string, asks?: boolean) {
+  const run = (mode: string, more?: object) => [
     {
       hooks: [
         {
           type: 'command',
-          command: `${JSON.stringify(process.execPath)} ${JSON.stringify(program)} hook ${state}`
+          command: `${JSON.stringify(process.execPath)} ${JSON.stringify(program)} ${mode}`,
+          ...more
         }
       ]
     }
   ]
+  const hook = (state: string) => run('hook ' + state)
   return JSON.stringify({
     hooks: {
       SessionStart: hook('idle'),
@@ -30,7 +34,9 @@ function claudeSettings(program: string) {
       PreToolUse: hook('active'),
       Stop: hook('idle'),
       StopFailure: hook('idle'),
-      SessionEnd: hook('idle')
+      SessionEnd: hook('idle'),
+      // Waits for an answer from a phone, and gives up by itself before Claude Code would end it.
+      ...(asks ? { PermissionRequest: run('ask', { timeout: chatLimits.askMs / 1000 + 30 }) } : {})
     }
   })
 }
@@ -40,14 +46,32 @@ function loginShell() {
     candidates.find((path) => path && /^\/[\w./-]+$/.test(path) && existsSync(path)) ?? '/bin/sh'
   )
 }
-function argvFor(kind: Exclude<Kind, 'task'>, program: string) {
+// Claude Code, with what was found out about it beforehand. What it is given comes in variables,
+// and the command holds nothing but their names: a login shell such as fish has no `$0`.
+export function claudeArgv(shell: string, program: string, start: ClaudeStart = {}) {
+  const given = ['NODIA_CLAUDE_SETTINGS=' + claudeSettings(program, start.asks)]
+  const flags = ['--settings "$NODIA_CLAUDE_SETTINGS"']
+  if (start.mod) {
+    given.push('NODIA_CLAUDE_MOD=' + start.mod)
+    flags.push('--plugin-dir "$NODIA_CLAUDE_MOD"')
+  }
+  return ['/usr/bin/env', ...given, shell, '-lc', 'exec claude ' + flags.join(' ')]
+}
+function argvFor(kind: Exclude<Kind, 'task'>, program: string, start?: ClaudeStart) {
   const shell = loginShell()
   if (kind === 'shell') return [shell, '-l']
   // Through a login shell, because that is where people put these programs on PATH.
   if (kind === 'codex') return [shell, '-lc', 'exec codex']
-  // Its settings come by a variable: shells such as fish have another name for an argument.
-  const settings = 'NODIA_CLAUDE_SETTINGS=' + claudeSettings(program)
-  return ['/usr/bin/env', settings, shell, '-lc', 'exec claude --settings "$NODIA_CLAUDE_SETTINGS"']
+  return claudeArgv(shell, program, start)
+}
+
+type Asked = {
+  kind: Kind
+  title?: string
+  argv?: string[]
+  cols: number
+  rows: number
+  cwd?: string
 }
 
 export class Terminals {
@@ -111,28 +135,28 @@ export class Terminals {
   }
   // One after the other, whoever asks: the phones through the daemon, and each command at the computer.
   // Otherwise every one of them sees the last free place, and there are more than a list can hold.
-  async create(...asked: Parameters<Terminals['begin']>): Promise<HostInfo> {
+  async create(input: Asked, allowed: () => void = () => {}): Promise<HostInfo> {
+    // Found out before it runs, because afterwards nothing can be added to what it was started
+    // with, and before the others have to wait: a login shell may take its time.
+    const start =
+      input.kind === 'claude'
+        ? await claudeStart(loginShell(), this.program, this.dir, input.cwd ?? this.cwd)
+        : undefined
     for (let tries = 0; !takeLock('create.lock'); tries++) {
       if (tries === 100) throw new AccessFault('unavailable', 'Another terminal is being started')
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     try {
-      return await this.begin(...asked)
+      return await this.begin(input, allowed, start)
     } finally {
       rmSync('create.lock', { force: true })
     }
   }
   private async begin(
-    input: {
-      kind: Kind
-      title?: string
-      argv?: string[]
-      cols: number
-      rows: number
-      cwd?: string
-    },
+    input: Asked,
     // Throws when whoever asked may not have it any more. Asked last, because the rest takes time.
-    allowed: () => void = () => {}
+    allowed: () => void,
+    start?: ClaudeStart
   ): Promise<HostInfo> {
     const existing = await this.list()
     const ended = existing.filter((t) => t.state !== 'running')
@@ -143,7 +167,7 @@ export class Terminals {
       for (const suffix of ['json', 'sock', 'tty'])
         rmSync(join('t', `${oldest.terminal.slice(3)}.${suffix}`), { force: true })
     }
-    const argv = input.kind === 'task' ? input.argv : argvFor(input.kind, this.program)
+    const argv = input.kind === 'task' ? input.argv : argvFor(input.kind, this.program, start)
     if (!argv?.length) throw new AccessFault('invalid', 'A task needs a command')
     const spec: Launch = {
       terminal: 'tm-' + hex(random(8)),
@@ -155,7 +179,8 @@ export class Terminals {
       argv,
       cwd: input.cwd ?? this.cwd,
       cols: input.cols,
-      rows: input.rows
+      rows: input.rows,
+      ...(start?.chat ? { chat: start.chat } : {})
     }
     allowed()
     const child = spawn(process.execPath, [this.program, 'host', this.dir], {

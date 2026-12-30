@@ -63,6 +63,8 @@ const defaults = {
   terminal: 'app' as 'app' | 'dark',
   textSize: 13,
   awake: false,
+  // The view of a session that was chosen last: its conversation or its terminal.
+  view: 'chat' as 'chat' | 'terminal',
   keys: keyNames.slice(0, firstGrid) as KeyName[],
   sort: 'recent' as 'recent' | 'name',
   pinned: [] as string[],
@@ -79,6 +81,7 @@ const shape: { [K in keyof Options]: z.ZodType<Options[K]> } = {
   terminal: z.enum(['app', 'dark']),
   textSize: z.number().int().min(textSizes.min).max(textSizes.max),
   awake: z.boolean(),
+  view: z.enum(['chat', 'terminal']),
   keys: z
     .array(z.enum(keyNames))
     .max(firstGrid)

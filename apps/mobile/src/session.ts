@@ -20,69 +20,52 @@ type Listener = {
 
 const pieceBytes = 32_768
 
-// One attachment to one terminal. It survives reconnects by position, and never types anything twice.
-export class TerminalSession {
-  cursor?: number
-  info: TerminalInfo
-  private channel?: Channel<'runtime'>
-  // The one that is being attached. It can end or be given up before there is an answer.
-  private attaching?: Channel<'runtime'>
-  private stream = 0
-  private outbox: Bytes[] = []
-  private unconfirmed = new Set<string>()
-  // Several pieces of one paste can be refused. That is one thing to say.
-  private told = false
-  private closed = false
+// One connection after another to the same workspace, for a terminal or for a chat. A lost one is
+// made again, ever more slowly, until somebody leaves or the workspace itself says no.
+export class Line {
+  // Set by `begin` once the connection is of use.
+  channel?: Channel<'runtime'>
+  closed = false
+  // The one that `begin` is busy with. It can end or be given up before there is an answer.
+  private beginning?: Channel<'runtime'>
   private wakeUp?: () => void
   // Somebody is looking again: the next wait is none.
   private hurry = false
-  private size?: { cols: number; rows: number }
   constructor(
-    readonly row: Row,
-    info: TerminalInfo,
     private open: () => Promise<Channel<'runtime'>>,
-    private listener: Listener
-  ) {
-    this.info = info
-  }
-  private get target() {
-    return { terminal: this.info.terminal, life: this.info.life }
-  }
-  async run() {
+    private status: (status: Status) => void
+  ) {}
+  // `lost` hears of every connection that is over, also of one that never came about.
+  async run(begin: (channel: Channel<'runtime'>) => Promise<void>, lost?: () => void) {
     for (let attempt = 0; !this.closed; attempt++) {
       let refused = false
-      this.listener.status({ kind: 'connecting' })
+      this.status({ kind: 'connecting' })
       try {
-        const channel = (this.attaching = await this.open())
+        const channel = (this.beginning = await this.open())
         try {
-          await this.attach(channel)
+          await begin(channel)
         } catch (error) {
           // Nobody else knows of this connection, and a relay allows each phone only so many.
           channel.close()
           throw error
         } finally {
-          this.attaching = undefined
+          this.beginning = undefined
         }
         attempt = 0
-        this.listener.status({ kind: 'live' })
+        this.status({ kind: 'live' })
         await channel.closed
       } catch (error) {
         const code = error instanceof AccessFault ? error.code : 'unavailable'
         if (code !== 'unavailable') {
-          if (!this.closed)
-            this.listener.status({ kind: 'ended', reason: (error as Error).message, code })
+          if (!this.closed) this.status({ kind: 'ended', reason: (error as Error).message, code })
           return
         }
         refused = error instanceof Refused
       }
       this.channel = undefined
-      if (this.unconfirmed.size || this.outbox.length) {
-        this.unconfirmed.clear()
-        this.outbox = []
-        if (!this.closed) this.listener.uncertain()
-      }
+      lost?.()
       if (this.closed) return
-      this.listener.status({ kind: refused ? 'refused' : 'waiting' })
+      this.status({ kind: refused ? 'refused' : 'waiting' })
       if (this.hurry) attempt = 0
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, this.hurry ? 0 : retryDelay(attempt))
@@ -93,6 +76,58 @@ export class TerminalSession {
         }
       })
     }
+  }
+  reconnect() {
+    this.hurry = true
+    ;(this.channel ?? this.beginning)?.close()
+    this.wakeUp?.()
+  }
+  close() {
+    this.closed = true
+    ;(this.channel ?? this.beginning)?.close()
+    this.wakeUp?.()
+  }
+}
+
+// One attachment to one terminal. It survives reconnects by position, and never types anything twice.
+export class TerminalSession {
+  cursor?: number
+  info: TerminalInfo
+  private line: Line
+  private stream = 0
+  private outbox: Bytes[] = []
+  private unconfirmed = new Set<string>()
+  // Several pieces of one paste can be refused. That is one thing to say.
+  private told = false
+  private size?: { cols: number; rows: number }
+  constructor(
+    readonly row: Row,
+    info: TerminalInfo,
+    open: () => Promise<Channel<'runtime'>>,
+    private listener: Listener
+  ) {
+    this.info = info
+    this.line = new Line(open, (status) => listener.status(status))
+  }
+  private get target() {
+    return { terminal: this.info.terminal, life: this.info.life }
+  }
+  private get channel() {
+    return this.line.channel
+  }
+  private get closed() {
+    return this.line.closed
+  }
+  run() {
+    return this.line.run(
+      (channel) => this.attach(channel),
+      () => {
+        if (!this.unconfirmed.size && !this.outbox.length) return
+        this.unconfirmed.clear()
+        this.outbox = []
+        if (!this.closed) this.listener.uncertain()
+      }
+    )
   }
   private async attach(channel: Channel<'runtime'>) {
     if (this.closed) return channel.close()
@@ -141,7 +176,7 @@ export class TerminalSession {
     if (gap && this.cursor !== undefined) this.listener.skipped()
     this.cursor = cursor
     ready = true
-    this.channel = channel
+    this.line.channel = channel
     for (const [at, bytes] of early) receive(at, bytes)
     const { size } = this
     const wasMine = this.info.writer === 'you'
@@ -211,15 +246,11 @@ export class TerminalSession {
     if (info) this.learn(info)
   }
   reconnect() {
-    this.hurry = true
-    ;(this.channel ?? this.attaching)?.close()
-    this.wakeUp?.()
+    this.line.reconnect()
   }
   close() {
-    this.closed = true
     // What was typed before leaving still goes out.
     if (this.channel) this.flush(this.channel, 31)
-    ;(this.channel ?? this.attaching)?.close()
-    this.wakeUp?.()
+    this.line.close()
   }
 }

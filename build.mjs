@@ -4,6 +4,7 @@ import { chmod, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { buildApp } from './apps/mobile/build.mjs'
+import { claudeMod } from './src/access/runtime/chat/claude-mod/files.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
 const outdir = resolve(process.argv[2] || resolve(root, 'dist'))
@@ -42,6 +43,8 @@ const program = {
 }
 const runtime = await build({
   ...program,
+  // The mod travels inside the guest program, which writes it out where Claude Code is started.
+  define: claudeMod(),
   entryPoints: [resolve(root, 'src/access/runtime/main.ts')],
   write: false
 })

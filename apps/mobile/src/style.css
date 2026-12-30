@@ -56,7 +56,7 @@ body {
 h1, h2, h3, p, ul, dl, dd, fieldset, legend { margin: 0; padding: 0; border: 0; min-width: 0; }
 ul { list-style: none; }
 h1, h2, h3 { font-size: 1rem; font-weight: 500; overflow-wrap: anywhere; outline: none; }
-button, input { font: inherit; color: inherit; }
+button, input, textarea { font: inherit; color: inherit; }
 button { margin: 0; padding: 0; border: 0; background: none; cursor: pointer; touch-action: manipulation; }
 code, pre { font: 0.9375em ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, 'Roboto Mono', monospace; }
 .small, .sub, .line { font-size: 0.875rem; color: var(--soft); }
@@ -96,6 +96,12 @@ code, pre { font: 0.9375em ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, 'Rob
 .title h1, .title .name, .title .sub, .what h2, .what h3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .title h1, .title .name { font-size: min(1.0625rem, 7vw); font-weight: 500; }
 .title .sub { font-size: min(0.875rem, 6vw); }
+/* A session has two views and little room. Where its name would not fit beside them, they go under it. */
+.views { flex-wrap: wrap; row-gap: 0.25rem; }
+.views .title { flex-basis: 4.5rem; }
+.views .capsule { margin-left: auto; }
+.capsule [aria-pressed='false'] { color: var(--faint); }
+.capsule [aria-pressed='true'] { background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); }
 .count .tabs { min-width: 1.5em; padding: 0 0.25em; border: 1.5px solid currentColor; border-radius: 0.375em; font: 500 0.8125rem/1.5 system-ui, sans-serif; text-align: center; }
 
 .page { width: 100%; max-width: 36rem; margin: 0 auto; padding: 1rem min(1rem, 5vw) calc(2rem + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 1rem; }
@@ -182,7 +188,7 @@ input[type='text'], input[type='search'] {
 .room { min-height: 2.8em; }
 .choice.off { color: var(--faint); }
 .choices { display: flex; flex-direction: column; max-height: 40dvh; margin: 0 -0.5rem; overflow-y: auto; }
-input[type='radio'] { width: 1.25rem; height: 1.25rem; margin: 0; flex: none; accent-color: var(--accent); }
+input[type='radio'], input[type='checkbox'] { width: 1.25rem; height: 1.25rem; margin: 0; flex: none; accent-color: var(--accent); }
 input[role='switch'] { appearance: none; position: relative; width: 2.75rem; height: 1.625rem; margin: 0; flex: none; border-radius: 999px; background: var(--faint); }
 input[role='switch']::before { content: ''; position: absolute; top: 0.1875rem; left: 0.1875rem; width: 1.25rem; height: 1.25rem; border-radius: 50%; background: var(--back); }
 input[role='switch']:checked { background: var(--accent); }
@@ -235,13 +241,88 @@ dd { overflow-wrap: anywhere; }
 }
 .key:active { background: var(--fill); }
 .key[aria-pressed='true'], .key[aria-expanded='true'] { background: var(--text); border-color: var(--text); color: var(--back); }
+/* The chat, the other view of a session: what was said, with nothing around it. The person's words
+   in a bubble at the right, the agent's plain, a tool as one quiet line. No text can widen it. */
+.chat { background: var(--back); }
+.talk { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 0.875rem; padding: 0.5rem min(1rem, 4vw); overflow: hidden auto; overscroll-behavior: contain; overflow-wrap: anywhere; outline-offset: -2px; }
+.talk > div:empty { display: none; }
+/* With nothing said yet, what there is to say stands in the middle. */
+.entries:empty + .entries { margin: auto 0; align-items: center; text-align: center; }
+.entries, .said { display: flex; flex-direction: column; gap: 0.875rem; }
+.said { gap: 0.5rem; line-height: 1.5; }
+.said p, .ask-body p, .mine { white-space: pre-wrap; }
+.mine { align-self: flex-end; max-width: 86%; margin-top: 0.25rem; padding: 0.5625rem 0.875rem; border-radius: 1.125rem 1.125rem 0.3125rem 1.125rem; background: var(--fill); }
+.pending, .aside { color: var(--soft); }
+.aside { font-size: 0.875rem; }
+.after { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0 0.5rem; margin-top: -0.5rem; text-align: right; }
+.after + .said { margin-top: 0.875rem; }
+.said h3, .said h4, .ask h2 { font-weight: 600; }
+.said ul, .said ol, .ask-body ul, .ask-body ol { display: flex; flex-direction: column; gap: 0.25rem; margin: 0; padding-left: 1.375rem; list-style: revert; }
+.said hr { width: 100%; margin: 0.25rem 0; border: 0; border-top: 1px solid var(--line); }
+.said code, .ask-body code { padding: 0.0625rem 0.25rem; border-radius: 0.3125rem; background: var(--fill); }
+.talk pre, .ask pre { margin: 0; padding: 0.625rem 0.75rem; border-radius: 0.625rem; background: var(--raised); line-height: 1.45; white-space: pre-wrap; }
+.said pre code, .ask-body pre code { padding: 0; background: none; font-size: 1em; }
+mark { padding: 0 0.1875rem; border-radius: 0.25rem; background: var(--warn); color: var(--back); font: 600 0.8125em ui-monospace, 'SF Mono', Menlo, 'Roboto Mono', monospace; }
+/* What is out of sight is not laid out before it comes near, and keeps the room it last took. */
+.past > * { content-visibility: auto; contain-intrinsic-size: auto 3rem; }
+.tool-row { display: flex; flex-direction: column; }
+.tool-row + .tool-row { margin-top: -0.875rem; }
+.tool { display: flex; align-items: center; gap: 0.5rem; width: 100%; min-height: var(--tap); margin: 0; padding: 0 0.25rem; outline-offset: -2px; border-radius: 0.625rem; color: var(--soft); font-size: 0.875rem; text-align: left; }
+.tool > span:first-of-type { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool .value::before { content: '· '; }
+.tool[data-state='failed'] .value { color: var(--bad); }
+.tool .small { color: var(--faint); }
+.tool[aria-expanded='true'] .small { rotate: 180deg; }
+button.tool:active { background: var(--fill); }
+.detail { display: flex; flex-direction: column; gap: 0.375rem; padding: 0 0 0.75rem 1.875rem; }
+.talk .quiet { padding: 0.25rem 0; }
+.talk .empty { padding: 4rem 0.5rem; }
+/* What waits for an answer is docked over where the next message is written. */
+.dock { position: relative; flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 0.5rem; padding: 0.25rem min(0.75rem, 3vw) calc(env(safe-area-inset-bottom) + 0.5rem); }
+.dock > :empty { display: none; }
+/* Where room is short a request gives way and scrolls, and what is written under it stays in sight. */
+.dock > *, .ask > * { flex: none; }
+.dock > .request, .ask { flex: 0 1 auto; min-height: 0; }
+.request { display: flex; flex-direction: column; }
+.dock > p { padding: 0 0.5rem; }
+.to-end { position: absolute; right: min(0.75rem, 3vw); bottom: calc(100% + 0.5rem); box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.18); }
+.banner, .ask { display: flex; flex-direction: column; align-items: flex-start; gap: 0.5rem; padding: 0.875rem; border: 1px solid var(--line); border-radius: 1.125rem; background: var(--raised); overflow-wrap: anywhere; }
+.ask { align-items: stretch; }
+.ask > .button { align-self: flex-start; }
+/* All of it can be read by scrolling, and an edge that hides more of it is drawn darker. */
+.ask, .ask-body {
+  --under: var(--raised); overflow: hidden auto; overscroll-behavior: contain;
+  background: linear-gradient(var(--under) 30%, transparent) top / 100% 2rem local no-repeat, linear-gradient(transparent, var(--under) 70%) bottom / 100% 2rem local no-repeat,
+    linear-gradient(rgb(128 128 128 / 0.45), transparent) top / 100% 0.625rem scroll no-repeat, linear-gradient(transparent, rgb(128 128 128 / 0.45)) bottom / 100% 0.625rem scroll no-repeat, var(--under);
+}
+.ask-body { --under: var(--back); display: flex; flex-direction: column; gap: 0.5rem; max-height: calc(var(--visible, 100dvh) * 0.28); padding: 0.625rem 0.75rem; border: 1px solid var(--line); border-radius: 0.625rem; }
+.ask-body pre { padding: 0; background: none; }
+.ask fieldset { display: flex; flex-direction: column; }
+.ask legend { padding-bottom: 0.25rem; font-weight: 500; }
+.ask .label, .choice small, pre .label { display: block; }
+.choice small { color: var(--soft); font-size: 0.875rem; }
+/* The buttons of a request stay in sight however little room there is, and stand under each other
+   where they do not fit side by side. */
+.answers { position: sticky; bottom: -0.875rem; flex-wrap: wrap; margin: 0 -0.875rem -0.875rem; padding: 0.5rem 0.875rem 0.875rem; background: var(--raised); }
+.answers.after { position: static; }
+.answers .button { flex: 1 1 auto; white-space: nowrap; }
+.answers .primary { flex-grow: 3; }
+.composer { display: flex; align-items: flex-end; gap: 0.5rem; padding: 0.25rem 0.25rem 0.25rem 1rem; border: 1px solid var(--line); border-radius: 1.5rem; background: var(--raised); }
+.composer:has(textarea:focus-visible) { outline: 2px solid var(--link); outline-offset: 2px; }
+.composer textarea { flex: 1; min-width: 0; max-height: 9rem; margin: 0; padding: 0.625rem 0; border: 0; outline: 0; background: none; font-size: max(1rem, 16px); line-height: 1.4; resize: none; }
+.composer ::placeholder { color: var(--faint); opacity: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.send { --ground: var(--accent); background: var(--ground); color: var(--on-accent); }
+.send.stop { --ground: var(--text); color: var(--back); }
+.stop .icon { fill: currentColor; }
+.send:active { background: var(--ground); opacity: 0.85; }
 @media (orientation: landscape) and (max-height: 500px) {
   .keys .grid { grid-template-columns: repeat(12, minmax(0, 1fr)); }
   .key { font-size: clamp(12px, 0.8125rem, 2.2vw); }
   .sheet { max-height: 96dvh; overflow-y: auto; }
 }
 @media (forced-colors: active) {
-  .button, .key, .tap, .segments input:checked + span { border: 1px solid ButtonText; }
+  .button, .key, .tap, .segments input:checked + span, mark { border: 1px solid ButtonText; }
+  .capsule [aria-pressed='true'] { border-width: 3px; }
   .dot, .ring { forced-color-adjust: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
