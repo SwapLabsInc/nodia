@@ -665,8 +665,12 @@ describe('without a relay', { concurrency: 6 }, () => {
     const second = await pc.up('second', 'two')
     const third = await pc.up('third', 'three')
     const [lost, kept] = await Promise.all([actor(), actor()])
+    // Whichever machine is ready first is where a phone is paired. The third is not ready yet:
+    // its address is about to be replaced, and a phone that knew no other would be left with it.
+    three.set({ down: true })
     const { paired } = await pairWith(pc, lost)
     await pairWith(pc, kept)
+    three.set({ down: false })
     // And the third workspace has an address that a person set by hand.
     const manual = await freePort()
     const set = await pc.nodia([
