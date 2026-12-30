@@ -1,19 +1,20 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { deliver, install } from '../enroll'
+import { deliver, install, remove } from '../enroll'
 import { writeCold } from '../cold/client'
 import { durable } from '../local/files'
 import { connect, type Channel } from '../protocol/channel'
 import { limits } from '../protocol/limits'
-import { connectRelay } from '../protocol/relay-client'
+import { connectRelay, type RelayLink } from '../protocol/relay-client'
 import {
   AccessFault,
+  directly,
   relayed,
   snapshot as snapshotSchema,
   type Binding,
+  type Endpoint,
   type Payloads,
-  type Route,
   type Row,
   type Snapshot
 } from '../protocol/schema'
@@ -23,15 +24,18 @@ import { changeDelegations, delegations } from '../fence'
 import { refreshLocal, wantedDelegations } from './authority'
 import { ticketsFor } from './tickets'
 import { discover, targetFor, type Candidate, type FleetReader, type Found } from './inventory'
+import { endPairing, homeOf, reach, serving, within } from './reach'
 import {
   change,
+  included,
   locked,
   ownerKeys,
+  pairingsOf,
   read,
   rotateRoute,
   root,
   type Node,
-  type Routing,
+  type Served,
   type State
 } from './state'
 
@@ -42,9 +46,12 @@ export const windowMs = limits.offlineWindowMs
 const renewMs = 24 * 60 * 60_000
 const directoryPath = join(root, 'directory.json')
 
-const included = (state: State, workspace: string) =>
-  !state.excluded.includes(workspace) &&
-  (state.include === 'all' || state.selected.includes(workspace))
+// One runtime may take this long to answer at its own address, and this long to be told.
+const dialMs = 6000
+const visitMs = 20_000
+// How long everybody else waits for a runtime that is given its first directory.
+const newcomerMs = 5000
+
 const nodeFor = (state: State, row: { workspace: string; incarnation: string }) =>
   state.nodes.find((n) => n.workspace === row.workspace && n.incarnation === row.incarnation)
 // Runtimes the directory names. `state.nodes` also holds those that were left out and do not know yet.
@@ -111,7 +118,7 @@ export function reconcile(state: State, found: Found) {
     const node = nodeFor(state, target)
     const held = delegated.has(target.incarnation)
     const policy = held && state.authority?.policies.find((p) => p.workspace === workspace)
-    const direct = state.direct[workspace]
+    const direct = serving(state, workspace)
     rows.push({
       ...target,
       label: candidate.label,
@@ -164,7 +171,8 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
   return locked('publish', async () => {
     const now = Date.now()
     const before = read()
-    if (!before.enabled) return
+    // Before the first phone, the workspace it will be paired through needs a directory to start.
+    if (!before.enabled && !before.pairings?.length) return
     const { nodes, rows, tombstones, authority, revoked, relay, cold } = before
     const people = before.devices.map(({ until: _until, ...d }) => d)
     const { owner, routing } = await ownerKeys()
@@ -178,7 +186,8 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
       revoked,
       relay,
       cold,
-      routing.map((r) => r.route)
+      routing.map((r) => r.route),
+      homeOf(before)
     ]
     const digest = createHash('sha256').update(JSON.stringify(visible)).digest('hex')
     const current = latest()
@@ -213,6 +222,7 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
           rows: state.rows,
           tombstones: state.tombstones,
           routes: await route(d.key, 'device'),
+          home: homeOf(state),
           authority: state.authority && { key: state.authority.key },
           cold: state.cold ? { url: state.cold, token: d.coldToken } : undefined
         }
@@ -319,11 +329,15 @@ async function acknowledge(node: string, revision: number) {
   })
 }
 
-// Returns the runtimes that are registered with the relay right now.
-async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
+// A place where runtimes are told: a relay that many are registered with, or the address of one.
+type Stop = { ways: Endpoint[]; only?: string }
+
+// Tells those who are waiting, wherever they can be reached right now, and returns who was there.
+// With a relay that is the relay. Without one it is every runtime's own address, side by side.
+export async function tell(snapshot: Snapshot, waiting: Set<string>) {
   const online = new Set<string>()
   const state = read()
-  if (!state.relay || (!state.nodes.length && !waiting.size)) return online
+  if (!state.nodes.length && !waiting.size) return online
   const { owner, routing } = await ownerKeys()
   const routes = await ticketsFor(
     owner.key,
@@ -333,17 +347,47 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
     state,
     Date.now() + 10 * 60_000
   )
-  for (const { relay, ticket, denials } of relayed(routes)) {
-    const link = await connectRelay({ url: relay, identity: owner, ticket, denials }).catch(
-      () => undefined
-    )
-    if (!link) continue
+  // Runtimes register on every route of a relay, so those are asked in turn. An address of its own
+  // is one runtime, and a runtime that has not heard of the newest route still takes an older one.
+  const lanes: Stop[][] = state.relay
+    ? [relayed(routes).map((route) => ({ ways: [route] }))]
+    : state.nodes.flatMap((n) =>
+        waiting.has(n.key) && n.direct
+          ? [[{ ways: routes.flatMap((r) => directly([r], n.direct!.url)), only: n.key }]]
+          : []
+      )
+  async function reached({ ways, only }: Stop) {
+    const giveUp = new AbortController()
+    const dialling = only ? setTimeout(() => giveUp.abort(), dialMs) : undefined
     try {
-      const all = await link.peers()
-      for (const { peer } of all) online.add(peer)
+      for (const { relay, ticket, denials } of ways)
+        try {
+          return await connectRelay({
+            url: relay,
+            identity: owner,
+            ticket,
+            denials,
+            signal: only ? giveUp.signal : undefined
+          })
+        } catch (error) {
+          const code = error instanceof AccessFault ? error.code : undefined
+          if (!only || (code !== 'unauthorized' && code !== 'expired')) return
+        }
+    } finally {
+      clearTimeout(dialling)
+    }
+  }
+  async function visit(stop: Stop) {
+    const link: RelayLink | undefined = await reached(stop)
+    if (!link) return
+    // One that stops answering half way gives up its turn too.
+    const slow = stop.only ? setTimeout(() => link.close('slow'), visitMs) : undefined
+    try {
+      const all = stop.only ? [{ peer: stop.only, role: 'node' as const }] : await link.peers()
+      if (!stop.only) for (const { peer } of all) online.add(peer)
       const peers = all.filter((p) => waiting.has(p.peer))
       // Side by side, so that one that hangs does not keep a revocation from the others.
-      const tell = async ({ peer, role }: (typeof peers)[number]) => {
+      const hand = async ({ peer, role }: (typeof peers)[number]) => {
         const hello = { audience: peer, network: state.network }
         try {
           const pipe = await link.open(peer)
@@ -363,6 +407,7 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
             }
             await acknowledge(peer, revision)
             waiting.delete(peer)
+            online.add(peer)
           } finally {
             channel.close()
           }
@@ -371,12 +416,19 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
           if (error instanceof AccessFault && error.code === 'rollback') throw error
         }
       }
-      const told = await Promise.allSettled(peers.map(tell))
+      const told = await Promise.allSettled(peers.map(hand))
       for (const result of told) if (result.status === 'rejected') throw result.reason
     } finally {
+      clearTimeout(slow)
       link.close()
     }
   }
+  const visited = await Promise.allSettled(
+    lanes.map(async (lane) => {
+      for (const stop of lane) await visit(stop)
+    })
+  )
+  for (const result of visited) if (result.status === 'rejected') throw result.reason
   return online
 }
 
@@ -394,62 +446,112 @@ const problem = (error: unknown) =>
     200
   )
 
-export type SyncOptions = { fleet?: FleetReader; workspaces?: string[]; force?: boolean }
-// One full pass: look, set up what is running, publish, deliver, and note who confirmed it.
+const alike = (a?: Served, b?: Served) => {
+  const plain = (d?: Served) => d && [d.listen.host, d.listen.port, d.url, d.also ?? [], d.origins]
+  return JSON.stringify(plain(a)) === JSON.stringify(plain(b))
+}
+// Installs the runtime of one workspace, or installs it again where it is to serve another address
+// than the one it was last told. Open terminals are processes of their own and stay.
+async function settle(candidate: Candidate, again: boolean) {
+  const state = read()
+  const { workspace } = candidate
+  // Without a phone only the workspace that one is being paired through is set up.
+  const wanted = state.enabled || state.pairings?.some((p) => p.workspace === workspace)
+  if (!wanted || !included(state, workspace)) return
+  const target = targetFor(state, candidate)
+  const known = nodeFor(state, target)
+  const direct = serving(state, workspace)
+  if (known && !again && alike(known.direct, direct)) return
+  try {
+    const { owner } = await ownerKeys()
+    const installed = await install(candidate.guest(), {
+      network: state.network,
+      owner: owner.key,
+      target,
+      direct
+    })
+    await checkSealKey(installed.seal)
+    await change((s) => {
+      const others = s.nodes.filter((n) => n.workspace !== workspace)
+      if (isTaken({ ...s, nodes: others }, installed.node, owner.key))
+        throw new AccessFault('conflict', 'This workspace answered with a key that is not its own.')
+      s.nodes = [
+        ...others,
+        {
+          ...target,
+          key: installed.node,
+          seal: installed.seal,
+          software: installed.software,
+          acknowledged: known?.key === installed.node ? known.acknowledged : 0,
+          direct
+        }
+      ]
+      delete s.failures[workspace]
+    })
+  } catch (error) {
+    // The workspace itself is fine. Only phone access to it is missing, and says why.
+    await change((s) => void (s.failures[workspace] = problem(error)))
+  }
+}
+// Where no phone is paired and none is being paired, no runtime stays behind: an invitation that
+// came to nothing, or a workspace that could not be reached when phone access was turned off.
+async function vacate(found: Found) {
+  const state = read()
+  if (state.enabled || state.pairings?.length || !state.nodes.length) return
+  const gone: string[] = []
+  await Promise.all(
+    state.nodes.map(async (node) => {
+      const candidate = found.candidates.find((c) => c.workspace === node.workspace)
+      const { workspace, incarnation, generation, key } = node
+      // One that is paused is asked when it runs again. One that no longer exists has nothing left.
+      if (!candidate) return void (found.partial || gone.push(key))
+      if (!candidate.running) return
+      await remove(candidate.guest(), { workspace, incarnation, generation }).then(
+        () => gone.push(key),
+        () => {}
+      )
+    })
+  )
+  if (gone.length)
+    await change((s) => void (s.nodes = s.nodes.filter((n) => !gone.includes(n.key))))
+}
+
+export type SyncOptions = {
+  fleet?: FleetReader
+  workspaces?: string[]
+  force?: boolean
+  // What was found a moment ago, for a caller that has just looked.
+  found?: Found
+}
+// One full pass: look, set up what is running, give it an address, publish, deliver, and note who
+// confirmed it.
 export async function sync(options: SyncOptions = {}) {
   return locked(
     'sync',
     async () => {
-      const found = await discover(read(), options.fleet)
-      await change((s) => reconcile(s, found))
-      const wanted = (c: Candidate) =>
+      const found = options.found ?? (await discover(read(), options.fleet))
+      await change((s) => {
+        // The process of an invitation is gone. Nobody will be paired through what it set up.
+        const live = pairingsOf(s)
+        for (const p of s.pairings ?? []) if (!live.includes(p)) endPairing(s, p.invitation)
+        reconcile(s, found)
+      })
+      const asked = (c: Candidate) =>
         c.running && (!options.workspaces || options.workspaces.includes(c.workspace))
+      const installed = (c: Candidate) => nodeFor(read(), targetFor(read(), c)) !== undefined
       const guests = new Map(found.candidates.map((c) => [c.workspace, c]))
-      if (read().enabled)
-        for (const candidate of found.candidates.filter(wanted)) {
-          const state = read()
-          const target = targetFor(state, candidate)
-          if (!included(state, candidate.workspace)) continue
-          const known = nodeFor(state, target)
-          const direct = state.direct[candidate.workspace]
-          if (known && !options.workspaces) continue
-          try {
-            const { owner } = await ownerKeys()
-            const installed = await install(candidate.guest(), {
-              network: state.network,
-              owner: owner.key,
-              target,
-              direct: direct && { ...direct, origins: state.app ? [state.app] : [] }
-            })
-            await checkSealKey(installed.seal)
-            await change((s) => {
-              const others = s.nodes.filter((n) => n.workspace !== candidate.workspace)
-              if (isTaken({ ...s, nodes: others }, installed.node, owner.key))
-                throw new AccessFault(
-                  'conflict',
-                  'This workspace answered with a key that is not its own.'
-                )
-              s.nodes = [
-                ...others,
-                {
-                  ...target,
-                  key: installed.node,
-                  seal: installed.seal,
-                  software: installed.software,
-                  acknowledged: known?.key === installed.node ? known.acknowledged : 0
-                }
-              ]
-              delete s.failures[candidate.workspace]
-            })
-          } catch (error) {
-            // The workspace itself is fine. Only phone access to it is missing, and says why.
-            await change((s) => void (s.failures[candidate.workspace] = problem(error)))
-          }
-        }
+      for (const candidate of found.candidates.filter(asked))
+        await settle(candidate, options.workspaces !== undefined)
+      await reach(found, installed)
+      // A runtime listens where it was last told to. An address that is new, moved or gone is told
+      // to it the same way.
+      for (const candidate of found.candidates.filter((c) => c.running && installed(c)))
+        await settle(candidate, false)
       await change((s) => reconcile(s, found))
       const snapshot = await publish(options.force)
       if (snapshot) await distribute(snapshot, guests)
       if (snapshot) await delegate(found, guests)
+      await vacate(found)
       const state = await change((s) => settleRevocations(s))
       return { enrollment: enrollmentOf(state, found), replication: replication(state) }
     },
@@ -483,7 +585,7 @@ async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
   )
   if (authority && authority.acknowledged < published) waiting.add(authority.key)
   for (const key of retiring) waiting.add(key)
-  const online = await overRelay(snapshot, waiting)
+  let online = new Set<string>()
   const hand = async (node: Node) => {
     const candidate = guests.get(node.workspace)
     // A restarted container or machine has lost its runtime process. Delivering starts it again.
@@ -501,7 +603,14 @@ async function distribute(snapshot: Snapshot, guests: Map<string, Candidate>) {
         await change((s) => void (s.failures[workspace] = problem(error)))
     }
   }
-  await Promise.all(read().nodes.map(hand))
+  // A runtime without any directory turns everybody away, and nobody can tell it one over the
+  // network. So it hears first, before a sibling tells a phone that it exists. It gets a moment
+  // for that and no more: the others may be waiting for a revocation.
+  const all = read().nodes
+  const first = Promise.all(all.filter((n) => n.acknowledged === 0).map(hand))
+  await within(newcomerMs, first)
+  online = await tell(snapshot, waiting)
+  await Promise.all([first, ...all.filter((n) => n.acknowledged > 0).map(hand)])
   const { coldWriteToken } = (await ownerKeys()).secrets
   if (cold && coldWriteToken)
     await Promise.allSettled(
@@ -550,4 +659,10 @@ export async function revoke(device: string) {
     await writeCold({ url: cold, writeToken: coldWriteToken }, network, device, undefined).catch(
       () => {}
     )
+}
+
+// An invitation is over. Whatever was set up for it alone is undone, unless a phone is paired by now.
+export async function conclude(invitation: string) {
+  await change((s) => endPairing(s, invitation))
+  await sync().catch(() => {})
 }
