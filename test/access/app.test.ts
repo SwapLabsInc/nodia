@@ -3,15 +3,16 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { createServer as createSite } from 'node:http'
-import { createServer, type AddressInfo, type Socket } from 'node:net'
+import { connect as dial, createServer, type AddressInfo, type Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { test, type TestContext } from 'node:test'
+import { describe, test, type TestContext } from 'node:test'
 import type { Page } from 'playwright-core'
+import { WebSocketServer } from 'ws'
 import { deliver, install } from '../../src/access/enroll'
-import { accept } from '../../src/access/protocol/channel'
-import { hex, random } from '../../src/access/protocol/bytes'
-import { identity, generateKeys } from '../../src/access/protocol/keys'
+import { accept, type Handlers } from '../../src/access/protocol/channel'
+import { hex, random, type Bytes } from '../../src/access/protocol/bytes'
+import { identity, generateKeys, routeId } from '../../src/access/protocol/keys'
 import {
   commitmentTo,
   invitationLink,
@@ -19,15 +20,20 @@ import {
   newNonce,
   verificationDigits
 } from '../../src/access/protocol/pairing'
+import { Pipe } from '../../src/access/protocol/pipe'
 import { connectRelay } from '../../src/access/protocol/relay-client'
-import type {
-  OperationView,
-  Payloads,
-  Row,
-  Scope,
-  Snapshot,
-  Target
+import { pack, unpack, type FromRelay } from '../../src/access/protocol/relay-wire'
+import {
+  AccessFault,
+  type FaultCode,
+  type OperationView,
+  type Payloads,
+  type Row,
+  type Scope,
+  type Snapshot,
+  type Target
 } from '../../src/access/protocol/schema'
+import { sign } from '../../src/access/protocol/signed'
 import { createSnapshot, forReader } from '../../src/access/protocol/snapshot'
 import { startRelay, type Relay } from '../../src/access/relay/server'
 import { chromiumPath, openPhone, serveApp } from './browser'
@@ -38,8 +44,12 @@ import { actor, day, network, targetOf, type Actor } from './network'
 const skip = chromiumPath() ? false : 'Headless Chromium is not installed'
 const shots = join(homedir(), '.cache', 'nodia-direct', 'shots')
 mkdirSync(shots, { recursive: true })
-const shot = (page: Page, name: string, fullPage = false) =>
-  page.screenshot({ path: join(shots, name + '.png'), fullPage })
+// A button caught halfway through a change of colour is not a state anybody sees for long.
+async function shot(page: Page, name: string, fullPage = false) {
+  for (const frame of page.frames())
+    await frame.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)).then())
+  await page.screenshot({ path: join(shots, name + '.png'), fullPage })
+}
 // The same screen in both colour schemes, without opening the phone twice.
 async function shotBoth(page: Page, name: string, fullPage = false) {
   await shot(page, name + '-light', fullPage)
@@ -271,10 +281,12 @@ test(
     const w = await world(t, { hosts: ['checkout-api', 'billing-worker'] })
     const [a, b] = w.hosts
     const { page } = await w.phone()
-    // Every row also names an address of its own where nothing listens, so opening falls back.
-    const dead = `http://127.0.0.1:${await freePort()}/`
+    // Every row also names an address of its own, where something that proves no key turns the phone
+    // away. That is not the workspace speaking, so opening goes on to the relay.
+    const other = await impostor(t)
+    other.say.hello = 'revoked'
     await w.pair(page, async (r) => {
-      const s = await w.snapshot(r, w.hosts, { change: (row) => ({ ...row, direct: [dead] }) })
+      const s = await w.snapshot(r, w.hosts, { change: (row) => ({ ...row, direct: [other.url] }) })
       for (const host of w.hosts) await deliver(host.guest, host.target, s)
       return s
     })
@@ -646,7 +658,10 @@ test('a real owner and a real phone: typed code, then the workspace', { skip }, 
   // Removed on the computer: the open terminal ends and says why.
   const [{ device }] = await pc.rpc({ method: 'access.devices.list' })
   await pc.rpc({ method: 'access.devices.revoke', device })
-  await page.getByText('This phone was removed').waitFor()
+  // The relay turns the phone away before any workspace has proven its key, so the app can only say
+  // what that suggests. It keeps what it has stored, and says how to connect again.
+  await page.getByText(/refused this phone/).waitFor()
+  await page.getByRole('button', { name: 'Connect again' }).waitFor()
   await shot(page, 'revoked-light')
   await page.getByRole('button', { name: 'Back' }).click()
 })
@@ -661,21 +676,108 @@ async function freePort() {
   await new Promise((resolve) => probe.close(resolve))
   return port
 }
+// Something that answers at an address and is not what the directory says is there. It speaks the
+// relay's language, holds a key of its own that no directory names, and says whatever a test tells
+// it to. Nothing it has is signed by the owner, except a copy that a test hands it.
+async function impostor(t: TestContext, port?: number) {
+  const who = await actor()
+  const say: {
+    hello?: string
+    peers?: string[]
+    open?: string
+    greet?: FaultCode
+    snapshot?: Snapshot
+  } = {}
+  const seen = { connections: 0, greeted: 0, fetched: 0 }
+  const server = await eventually(async () => {
+    const listening = new WebSocketServer({ host: '127.0.0.1', port: port ?? 0 })
+    await Promise.race([
+      once(listening, 'listening'),
+      once(listening, 'error').then(() => Promise.reject(new Error('Port in use')))
+    ])
+    return listening
+  })
+  t.after(() => {
+    for (const socket of server.clients) socket.terminate()
+    server.close()
+  })
+  server.on('connection', (socket) => {
+    seen.connections++
+    const tell = (message: FromRelay) => socket.send(JSON.stringify(message))
+    let pipe: Pipe | undefined
+    tell({ t: 'challenge', nonce: newNonce() })
+    socket.on('message', (data, binary) => {
+      if (binary)
+        return pipe?.receive(unpack(new Uint8Array(data as Buffer)).bytes.slice() as Bytes)
+      const message = JSON.parse(data.toString()) as { t: string; ref: number }
+      if (message.t === 'hello')
+        return say.hello
+          ? tell({ t: 'refused', reason: say.hello })
+          : tell({ t: 'welcome', expiresAt: Date.now() + 60_000 })
+      if (message.t === 'list')
+        return tell({
+          t: 'peers',
+          ref: message.ref,
+          peers: (say.peers ?? [who.me.key]).map((peer) => ({ peer, role: 'node' as const }))
+        })
+      if (message.t !== 'open') return
+      if (say.open) return tell({ t: 'refused', ref: message.ref, reason: say.open })
+      pipe = new Pipe({ send: (bytes) => socket.send(pack(1, bytes)), close: () => {} })
+      tell({ t: 'opened', ref: message.ref, circuit: 1 })
+      void accept<'runtime'>(pipe, who.me, () => {
+        seen.greeted++
+        if (say.greet) throw new AccessFault(say.greet)
+        return {
+          welcome: { software: 'impostor' },
+          callers: () => ['inventory'],
+          handlers: {
+            'directory.fetch': () => {
+              seen.fetched++
+              return { snapshot: say.snapshot }
+            }
+          } as unknown as Handlers<'runtime'>
+        }
+      }).catch(() => {})
+    })
+  })
+  const address = server.address() as AddressInfo
+  return { url: `http://127.0.0.1:${address.port}/`, say, seen }
+}
 // Workspaces that each answer at an address of their own, as behind a public address or Tailscale
-// Serve, and an app served the way GitHub Pages serves it. Nothing in the directory names a relay.
+// Serve, and an app served the way GitHub Pages serves it. Nothing in the directory names a relay
+// unless a test puts one there.
 async function directWorld(t: TestContext, labels: string[]) {
   bundle()
   const site = await serveApp({ relay: null }, { pages: true })
   t.after(site.close)
   const net = await network([])
   const hosts: Direct[] = []
-  async function create(label: string) {
+  // `slowMs` puts the workspace behind something that takes that long to let a connection through.
+  async function create(label: string, slowMs?: number) {
     const home = scratch()
     t.after(() => sweep(home))
     const guest = localGuest(home, { PS1: '$ ' })
     const target = targetOf(hosts.length + 1)
     const port = await freePort()
-    const url = `http://127.0.0.1:${port}/`
+    let url = `http://127.0.0.1:${port}/`
+    if (slowMs) {
+      const open = new Set<Socket>()
+      const front = createServer((socket) => {
+        const far = dial(port, '127.0.0.1')
+        for (const end of [socket, far]) {
+          open.add(end)
+          end.on('error', () => {})
+          end.on('close', () => (socket.destroy(), far.destroy()))
+        }
+        setTimeout(() => (socket.pipe(far), far.pipe(socket)), slowMs)
+      }).listen(0, '127.0.0.1')
+      await once(front, 'listening')
+      t.after(() => {
+        for (const end of open) end.destroy()
+        front.close()
+      })
+      url = `http://127.0.0.1:${(front.address() as AddressInfo).port}/`
+    }
     const { node, seal } = await install(guest, {
       network: net.id,
       owner: net.owner.me.key,
@@ -690,8 +792,22 @@ async function directWorld(t: TestContext, labels: string[]) {
   const profile = join(scratch(), 'profile')
   t.after(() => sweep(join(profile, '..')))
   let device: Actor | undefined
-  // Every route is a ticket alone, and every row carries the address of its own workspace.
-  async function snapshot(revision: number, extra: { home?: string; rows?: Row[] } = {}) {
+  // A route that the owner made after this one, with a key of its own.
+  const later = await actor()
+  // Every route is a ticket alone, unless `relay` names one, and every row carries the address of its
+  // own workspace. `removed` takes the phone out again: with `refuse` every workspace's own server
+  // also learns to turn it away, with `say` only the workspace itself knows. `rerouted` puts the
+  // later route first in the phone's copy, which is what no workspace has heard of yet.
+  async function snapshot(
+    revision: number,
+    extra: {
+      home?: string
+      rows?: Row[]
+      relay?: string
+      removed?: 'refuse' | 'say'
+      rerouted?: boolean
+    } = {}
+  ) {
     const issuedAt = Date.now()
     const until = issuedAt + day
     const common = { network: net.id, epoch: 1, revision, issuedAt }
@@ -711,11 +827,12 @@ async function directWorld(t: TestContext, labels: string[]) {
       ),
       ...(extra.rows ?? [])
     ]
+    const member = extra.removed ? undefined : device
     const audience: Parameters<typeof createSnapshot>[2] = []
-    if (device)
+    if (member)
       audience.push({
-        to: device.me.key,
-        seal: device.seal,
+        to: member.me.key,
+        seal: member.seal,
         payload: {
           kind: 'device',
           ...common,
@@ -724,7 +841,29 @@ async function directWorld(t: TestContext, labels: string[]) {
           until,
           rows,
           tombstones: [],
-          routes: [{ ticket: await net.ticket(device.me.key, 'device') }],
+          routes: [
+            ...(extra.rerouted
+              ? [
+                  {
+                    ticket: await sign(
+                      'route-ticket',
+                      {
+                        route: await routeId(later.me.key),
+                        peer: member.me.key,
+                        role: 'device' as const,
+                        issuedAt,
+                        expiresAt: until
+                      },
+                      later.me
+                    )
+                  }
+                ]
+              : []),
+            {
+              ticket: await net.ticket(member.me.key, 'device'),
+              ...(extra.relay ? { relay: extra.relay } : {})
+            }
+          ],
           ...(extra.home ? { home: extra.home } : {})
         }
       })
@@ -736,7 +875,14 @@ async function directWorld(t: TestContext, labels: string[]) {
           kind: 'node',
           ...common,
           target: host.target,
-          routes: [{ ticket: await net.ticket(host.me.key, 'node') }],
+          routes: [
+            {
+              ticket: await net.ticket(host.me.key, 'node'),
+              ...(extra.removed === 'refuse'
+                ? { denials: await net.denials(revision, [device!.me.key]) }
+                : {})
+            }
+          ],
           siblings: []
         }
       })
@@ -745,9 +891,9 @@ async function directWorld(t: TestContext, labels: string[]) {
       {
         ...common,
         expiresAt: until,
-        devices: device ? [{ key: device.me.key, scopes, until }] : [],
+        devices: member ? [{ key: member.me.key, scopes, until }] : [],
         nodes: hosts.map((host) => host.me.key),
-        revoked: []
+        revoked: extra.removed ? [device!.me.key] : []
       },
       audience
     )
@@ -775,138 +921,369 @@ async function directWorld(t: TestContext, labels: string[]) {
     host.guest.run(
       `node "$HOME/.nodia-runtime/${host.target.workspace}/runtime.cjs" stop ${host.target.workspace}`
     )
-  return { site, net, hosts, create, snapshot, pair, phone, stop }
+  const reader = () => device!.me.key
+  return { site, net, hosts, create, snapshot, pair, phone, stop, reader }
 }
 const line = (page: Page, label: string) => page.locator('li', { hasText: label }).innerText()
 const ws = (url: string) => url.replace('http', 'ws')
+const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const refresh = (page: Page) => page.getByRole('button', { name: 'Refresh' }).click()
 
-test(
-  'with no relay anywhere, a phone pairs, comes back later and opens a workspace at its own address',
-  { skip },
-  async (t) => {
-    const w = await directWorld(t, ['checkout-api', 'billing-worker'])
-    const [a, b] = w.hosts
-    const first = await w.phone()
-    // No relay is named, so there is no code to type. The link is the way in without a camera.
-    await first.page.goto(w.site.origin)
-    await first.page.getByText(/camera app/).waitFor()
-    assert.equal(await first.page.getByRole('button', { name: 'Enter a code instead' }).count(), 0)
-    await shotBoth(first.page, 'welcome-direct')
-    // Nor does a camera that cannot be used lead to a code form. It leads back to the link.
-    await first.page.getByRole('button', { name: 'Scan the code' }).click()
-    await first.page.getByRole('alert').waitFor()
-    await first.page.getByText(/camera app/).waitFor()
-    assert.equal(await first.page.getByLabel('Code').count(), 0)
-    await shotBoth(first.page, 'welcome-no-camera')
-    await w.pair(first.page, async () => {
-      const one = await w.snapshot(1, { home: a.url })
-      for (const host of w.hosts) await deliver(host.guest, host.target, one)
-      return one
-    })
-    await first.page.getByRole('heading', { name: 'billing-worker' }).waitFor()
-    // The link arrived while the app was already open, and its secret is gone from the address too.
-    assert.equal(first.page.url(), w.site.origin + '/')
-    await first.context.close()
-
-    // The server they met at is closed. From here on only the two workspaces listen anywhere.
-    const again = await w.phone()
-    await again.page.goto(w.site.origin)
-    for (const { label } of w.hosts)
-      await eventually(async () => /Online/.test(await line(again.page, label)))
-    await again.page.getByText('Up to date').waitFor()
-    await shotBoth(again.page, 'list-direct')
-    await again.page.getByRole('button', { name: 'Open billing-worker' }).click()
-    await again.page.getByRole('button', { name: 'Shell' }).click()
-    await sees(again.page, '$')
-    await typeLine(again.page, 'echo "direct $((6*7))"')
-    await sees(again.page, 'direct 42')
-    assert.deepEqual(again.problems, [])
-    const allowed = [w.site.origin + '/', ...w.hosts.flatMap((h) => [h.url, ws(h.url)])]
-    assert.deepEqual(
-      again.requests.filter((r) => !allowed.some((address) => r.startsWith(address))),
-      []
-    )
-    assert.ok(again.requests.includes(ws(b.url) + 'v1/connect'))
-    assert.ok(again.requests.every((r) => !r.includes('#') && !r.includes('?')))
-  }
-)
-
-test(
-  'one workspace gone and one silent: the third answers at once, and names one created meanwhile',
-  { skip },
-  async (t) => {
-    const w = await directWorld(t, ['checkout-api', 'billing-worker', 'storefront'])
-    const [gone, silent, alive] = w.hosts
-    // A machine in somebody's private network, which this phone is not connected to.
-    const private_: Row = {
-      ...targetOf(9),
-      label: 'build-box',
-      provider: 'ssh',
-      origin: 'cli',
-      node: (await actor()).me.key,
-      direct: ['https://build-box.tail0a1b2c.ts.net/'],
-      observed: { value: 'running', source: 'registry', at: Date.now() - 3_600_000 },
-      capabilities: { attach: true, wake: false, idle: 'none' }
-    }
-    const first = await w.phone()
-    await w.pair(first.page, async () => {
-      const one = await w.snapshot(1, { rows: [private_] })
-      for (const host of w.hosts) await deliver(host.guest, host.target, one)
-      return one
-    })
-    await first.context.close()
-
-    // While the phone is closed: one stops for good, one accepts connections and never says a word,
-    // and a new workspace is created. Only the third still answers.
-    await w.stop(gone)
-    await w.stop(silent)
-    const held: Socket[] = []
-    let askedAt = 0
-    const hole = await eventually(async () => {
-      const server = createServer((socket) => {
-        askedAt ||= Date.now()
-        held.push(socket)
-        socket.on('error', () => {})
+// Each has a world of its own, so they may run side by side.
+describe('without a relay', { concurrency: 3 }, () => {
+  test(
+    'a phone pairs, comes back later and opens a workspace at its own address',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api', 'billing-worker'])
+      const [a, b] = w.hosts
+      const first = await w.phone()
+      // No relay is named, so there is no code to type. The link is the way in without a camera.
+      await first.page.goto(w.site.origin)
+      await first.page.getByText(/camera app/).waitFor()
+      assert.equal(
+        await first.page.getByRole('button', { name: 'Enter a code instead' }).count(),
+        0
+      )
+      await shotBoth(first.page, 'welcome-direct')
+      // Nor does a camera that cannot be used lead to a code form. It leads back to the link.
+      await first.page.getByRole('button', { name: 'Scan the code' }).click()
+      await first.page.getByRole('alert').waitFor()
+      await first.page.getByText(/camera app/).waitFor()
+      assert.equal(await first.page.getByLabel('Code').count(), 0)
+      await shotBoth(first.page, 'welcome-no-camera')
+      await w.pair(first.page, async () => {
+        const one = await w.snapshot(1, { home: a.url })
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return one
       })
-      server.listen(Number(new URL(silent.url).port), '127.0.0.1')
+      await first.page.getByRole('heading', { name: 'billing-worker' }).waitFor()
+      // The link arrived while the app was already open, and its secret is gone from the address too.
+      assert.equal(first.page.url(), w.site.origin + '/')
+      await first.context.close()
+
+      // The server they met at is closed. From here on only the two workspaces listen anywhere.
+      const again = await w.phone()
+      await again.page.goto(w.site.origin)
+      for (const { label } of w.hosts)
+        await eventually(async () => /Online/.test(await line(again.page, label)))
+      await again.page.getByText('Up to date').waitFor()
+      await shotBoth(again.page, 'list-direct')
+
+      // New answers change the rows that are there. The focus stays, and so does what a finger is on.
+      await again.page.evaluate(() => {
+        const open = document.querySelector<HTMLElement>('[aria-label="Open billing-worker"]')!
+        const state = open.closest('li')!.querySelector('.state')!
+        const kept = { open, row: open.closest('li')!, said: [state.textContent] }
+        new MutationObserver(() => kept.said.push(state.textContent)).observe(state, {
+          childList: true,
+          characterData: true,
+          subtree: true
+        })
+        open.focus()
+        Object.assign(window, { kept })
+        // As when the phone is picked up again: everything is asked afresh.
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      type Kept = { open: HTMLElement; row: HTMLElement; said: (string | null)[] }
+      await again.page.waitForFunction(() => {
+        const said = (window as unknown as { kept: Kept }).kept.said.join()
+        return said.includes('Checking') && said.endsWith('Online')
+      })
+      assert.deepEqual(
+        await again.page.evaluate(() => {
+          const { open, row } = (window as unknown as { kept: Kept }).kept
+          return [open.isConnected, row.isConnected, document.activeElement === open]
+        }),
+        [true, true, true]
+      )
+
+      await again.page.getByRole('button', { name: 'Open billing-worker' }).click()
+      await again.page.getByRole('button', { name: 'Shell' }).click()
+      await sees(again.page, '$')
+      await typeLine(again.page, 'echo "direct $((6*7))"')
+      await sees(again.page, 'direct 42')
+      assert.deepEqual(again.problems, [])
+      const allowed = [w.site.origin + '/', ...w.hosts.flatMap((h) => [h.url, ws(h.url)])]
+      assert.deepEqual(
+        again.requests.filter((r) => !allowed.some((address) => r.startsWith(address))),
+        []
+      )
+      assert.ok(again.requests.includes(ws(b.url) + 'v1/connect'))
+      assert.ok(again.requests.every((r) => !r.includes('#') && !r.includes('?')))
+    }
+  )
+
+  test(
+    'one workspace gone and one silent: the third answers at once, and names one created meanwhile',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api', 'billing-worker', 'storefront'])
+      const [gone, silent, alive] = w.hosts
+      // A machine in somebody's private network, which this phone is not connected to.
+      const private_: Row = {
+        ...targetOf(9),
+        label: 'build-box',
+        provider: 'ssh',
+        origin: 'cli',
+        node: (await actor()).me.key,
+        direct: ['https://build-box.tail0a1b2c.ts.net/'],
+        observed: { value: 'running', source: 'registry', at: Date.now() - 3_600_000 },
+        capabilities: { attach: true, wake: false, idle: 'none' }
+      }
+      const first = await w.phone()
+      await w.pair(first.page, async () => {
+        const one = await w.snapshot(1, { rows: [private_] })
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return one
+      })
+      await first.context.close()
+
+      // While the phone is closed: one stops for good, one accepts connections and never says a word,
+      // and a new workspace is created. Only the third still answers.
+      await w.stop(gone)
+      await w.stop(silent)
+      const held: Socket[] = []
+      let askedAt = 0
+      const hole = await eventually(async () => {
+        const server = createServer((socket) => {
+          askedAt ||= Date.now()
+          held.push(socket)
+          socket.on('error', () => {})
+        })
+        server.listen(Number(new URL(silent.url).port), '127.0.0.1')
+        await once(server, 'listening')
+        return server
+      })
+      t.after(() => {
+        for (const socket of held) socket.destroy()
+        hole.close()
+      })
+      const created = await w.create('reports')
+      const two = await w.snapshot(2, { rows: [private_] })
+      for (const host of [alive, created]) await deliver(host.guest, host.target, two)
+
+      const again = await w.phone()
+      await again.page.goto(w.site.origin)
+      await again.page.getByRole('heading', { name: 'reports' }).waitFor()
+      const shownAt = Date.now()
+      // The silent one had been asked and nobody had given up on it yet. It held nothing up.
+      await eventually(() => askedAt)
+      assert.ok(shownAt - askedAt < 4000, `shown ${shownAt - askedAt} ms after asking`)
+      assert.ok(held.some((socket) => !socket.destroyed))
+      await eventually(async () =>
+        /Can't reach it right now/.test(await line(again.page, 'checkout'))
+      )
+      await eventually(async () => /Online/.test(await line(again.page, 'reports')))
+      // Nodia cannot know whether Tailscale is running. It only says what to check.
+      await eventually(async () =>
+        /Check that Tailscale is on/.test(await line(again.page, 'build'))
+      )
+      await shotBoth(again.page, 'list-partial', true)
+
+      await again.page.getByRole('button', { name: 'Open reports' }).click()
+      await again.page.getByRole('button', { name: 'Shell' }).click()
+      await sees(again.page, '$')
+      await typeLine(again.page, 'echo "new $((6*7))"')
+      await sees(again.page, 'new 42')
+      for (let i = 0; i < 2; i++) await again.page.getByRole('button', { name: 'Back' }).click()
+      // Waiting for the silent one ends too, and it is the only row that waited.
+      await eventually(async () =>
+        /Can't reach it right now/.test(await line(again.page, 'billing'))
+      )
+      assert.deepEqual(again.problems, [])
+    }
+  )
+
+  test(
+    'only a workspace that has proven its key can say that the phone was removed',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api', 'billing-worker'])
+      const [a, b] = w.hosts
+      // What the owner's well-known address points at is not one of the owner's workspaces any more.
+      const stranger = await impostor(t)
+      const { page } = await w.phone()
+      let old: Snapshot | undefined
+      await w.pair(page, async () => {
+        old = await w.snapshot(1, { home: stranger.url })
+        for (const host of w.hosts) await deliver(host.guest, host.target, old)
+        return old
+      })
+      // Another stranger answers at one workspace's own address. It lists that workspace as present
+      // and turns the phone away as soon as it asks for it.
+      await w.stop(b)
+      const squatter = await impostor(t, Number(new URL(b.url).port))
+      squatter.say.peers = [b.me.key]
+      squatter.say.open = 'revoked'
+      const created = await w.create('reports')
+      const two = await w.snapshot(2, { home: stranger.url })
+      for (const host of [a, created]) await deliver(host.guest, host.target, two)
+      await refresh(page)
+      await page.getByRole('heading', { name: 'reports' }).waitFor()
+
+      // The stranger hands out the older list. It carries the owner's signature, and is still not taken.
+      stranger.say.snapshot = forReader(old!, w.reader())
+      let before = stranger.seen.fetched
+      await refresh(page)
+      await eventually(() => stranger.seen.fetched > before)
+      await settle(400)
+      assert.equal(await page.getByRole('heading', { name: 'reports' }).count(), 1)
+
+      // Then it hands out another list under the number of the one the phone has. Both carry the
+      // owner's signature, so neither can be believed, and the app says so until that stops.
+      stranger.say.snapshot = forReader(await w.snapshot(2, { home: a.url }), w.reader())
+      await refresh(page)
+      await page.getByText('This list cannot be trusted').waitFor()
+      stranger.say.snapshot = undefined
+      await refresh(page)
+      await eventually(async () => !(await page.getByText('This list cannot be trusted').count()))
+
+      // Now it proves a key that no list names and says that this phone was removed. Nothing follows
+      // from that: a real workspace answered, and every other one can still be opened.
+      stranger.say.snapshot = undefined
+      stranger.say.greet = 'revoked'
+      before = stranger.seen.greeted
+      await refresh(page)
+      await eventually(() => stranger.seen.greeted > before)
+      await eventually(async () => /refused this phone/.test(await line(page, 'billing-worker')))
+      await settle(400)
+      assert.equal(await page.getByText('This phone was removed').count(), 0)
+      assert.equal(await page.getByText('This phone may have been removed').count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Open checkout-api' }).isEnabled(), true)
+      await shotBoth(page, 'list-refused-row', true)
+
+      // A workspace of the owner's, named in the signed list, says the same. That is a fact.
+      const three = await w.snapshot(3, { removed: 'say' })
+      await deliver(a.guest, a.target, three)
+      await refresh(page)
+      await page.getByText('This phone was removed').waitFor()
+      assert.equal(await page.getByRole('button', { name: /^Open/ }).count(), 0)
+    }
+  )
+
+  test(
+    'a phone that was removed is told so as a hint, keeps what it stored and goes on asking',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api', 'billing-worker'])
+      const [a] = w.hosts
+      const { page } = await w.phone()
+      // The phone's list is newer than what the workspaces hold, and names a newer route first.
+      // They refuse the ticket for that one, and let the phone in with the older one it also has.
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return w.snapshot(2, { rerouted: true })
+      })
+      await page.getByRole('button', { name: 'Open checkout-api' }).click()
+      await page.getByRole('button', { name: 'Shell' }).click()
+      await sees(page, '$')
+      // Removed on the computer. Each workspace's own server now turns the phone away at the door,
+      // before the workspace behind it has said or proven anything.
+      const three = await w.snapshot(3, { removed: 'refuse' })
+      for (const host of w.hosts) await deliver(host.guest, host.target, three)
+      await page
+        .locator('.status')
+        .getByText(/refused this phone/)
+        .waitFor()
+      await page.locator('.status').getByRole('button', { name: 'Connect again' }).waitFor()
+      await shotBoth(page, 'terminal-refused')
+      for (let i = 0; i < 2; i++) await page.getByRole('button', { name: 'Back' }).click()
+      await refresh(page)
+      await page.getByText('This phone may have been removed').waitFor()
+      for (const { label } of w.hosts)
+        await eventually(async () => /refused this phone/.test(await line(page, label)))
+      await shotBoth(page, 'list-refused', true)
+      // Nobody has proven it, so nothing is thrown away. A stranger who fakes this costs a sentence.
+      await page.reload()
+      await page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      await page.getByText('This phone may have been removed').waitFor()
+      void a
+    }
+  )
+
+  test(
+    'a relay that refuses does not end a slow connection to the workspace itself',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, [])
+      // Slower than the moment at which the app starts the relay beside the workspace's own address.
+      await w.create('checkout-api', 1800)
+      const relay = await impostor(t)
+      relay.say.hello = 'unauthorized'
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1, { relay: relay.url })
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return one
+      })
+      await page.getByRole('button', { name: 'Open checkout-api' }).click()
+      await page.getByText('Nothing is running here yet.').waitFor()
+      assert.ok(relay.seen.connections > 0)
+    }
+  )
+
+  test('hiding the app or leaving the list ends every check at once', { skip }, async (t) => {
+    const w = await directWorld(t, [])
+    // Two dozen workspaces that take a connection and say nothing for a second, then drop it.
+    const asked: { row: number; at: number }[] = []
+    const rows: Row[] = []
+    for (let row = 0; row < 24; row++) {
+      const server = createServer((socket) => {
+        asked.push({ row, at: Date.now() })
+        socket.on('error', () => {})
+        setTimeout(() => socket.destroy(), 1000)
+      }).listen(0, '127.0.0.1')
       await once(server, 'listening')
-      return server
-    })
-    t.after(() => {
-      for (const socket of held) socket.destroy()
-      hole.close()
-    })
-    const created = await w.create('reports')
-    const two = await w.snapshot(2, { rows: [private_] })
-    for (const host of [alive, created]) await deliver(host.guest, host.target, two)
-
-    const again = await w.phone()
-    await again.page.goto(w.site.origin)
-    await again.page.getByRole('heading', { name: 'reports' }).waitFor()
-    const shownAt = Date.now()
-    // The silent one had been asked and nobody had given up on it yet. It held nothing up.
-    await eventually(() => askedAt)
-    assert.ok(shownAt - askedAt < 4000, `shown ${shownAt - askedAt} ms after asking`)
-    assert.ok(held.some((socket) => !socket.destroyed))
-    await eventually(async () =>
-      /Can't reach it right now/.test(await line(again.page, 'checkout'))
+      t.after(() => server.close())
+      rows.push({
+        ...targetOf(100 + row),
+        label: `sleeper-${String(row).padStart(2, '0')}`,
+        provider: 'luxor',
+        origin: 'cli',
+        node: (await actor()).me.key,
+        direct: [`http://127.0.0.1:${(server.address() as AddressInfo).port}/`],
+        observed: { value: 'paused', source: 'provider', at: Date.now() - 3_600_000 },
+        capabilities: { attach: true, wake: false, idle: 'provider-deadline' }
+      })
+    }
+    const { page } = await w.phone()
+    await w.pair(page, () => w.snapshot(1, { rows }))
+    const scrollThrough = async () => {
+      for (let step = 1; step <= 6; step++) {
+        await page.evaluate((part) => scrollTo(0, (document.body.scrollHeight * part) / 6), step)
+        await settle(220)
+      }
+    }
+    // Nothing new starts once the checks have been called off, however many rows were waiting.
+    const quiet = async () => {
+      await settle(300)
+      const before = asked.length
+      await settle(1500)
+      assert.equal(asked.length, before)
+    }
+    await scrollThrough()
+    // The rows at the bottom are on screen now. They are asked before those that were scrolled past.
+    const last = await eventually(() => asked.find((ask) => ask.row === 23))
+    const middle = new Set(
+      asked.filter((ask) => ask.row > 7 && ask.row < 19 && ask.at < last.at).map((ask) => ask.row)
     )
-    await eventually(async () => /Online/.test(await line(again.page, 'reports')))
-    // Nodia cannot know whether Tailscale is running. It only says what to check.
-    await eventually(async () => /Check that Tailscale is on/.test(await line(again.page, 'build')))
-    await shotBoth(again.page, 'list-partial', true)
+    assert.ok(middle.size < 6, `${middle.size} rows in the middle were asked first`)
 
-    await again.page.getByRole('button', { name: 'Open reports' }).click()
-    await again.page.getByRole('button', { name: 'Shell' }).click()
-    await sees(again.page, '$')
-    await typeLine(again.page, 'echo "new $((6*7))"')
-    await sees(again.page, 'new 42')
-    for (let i = 0; i < 2; i++) await again.page.getByRole('button', { name: 'Back' }).click()
-    // Waiting for the silent one ends too, and it is the only row that waited.
-    await eventually(async () => /Can't reach it right now/.test(await line(again.page, 'billing')))
-    assert.deepEqual(again.problems, [])
-  }
-)
+    await page.getByRole('button', { name: 'Settings' }).click()
+    await quiet()
+    await page.getByRole('button', { name: 'Back' }).click()
+    const returned = asked.length
+    await eventually(() => asked.length > returned)
+    await scrollThrough()
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await quiet()
+  })
+})
 
 test(
   'inside another page the app says so, and touches neither its storage nor the network',
