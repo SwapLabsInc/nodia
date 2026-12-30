@@ -47,31 +47,41 @@ async function model(t: TestContext) {
       if (!req.url!.includes('/v1/messages')) return void res.writeHead(404).end('{}')
       if (req.url!.includes('count_tokens')) return void res.end('{"input_tokens":10}')
       const asked = JSON.parse(body)
-      const tail: any[] = []
-      for (const message of [...asked.messages].reverse()) {
-        if (message.role === 'assistant') break
-        if (message.role === 'user') tail.unshift(message)
-      }
-      const parts = tail.flatMap(({ content }) =>
-        typeof content === 'string' ? [{ type: 'text', text: content }] : content
-      )
-      const mine = (p: any) => p.type === 'text' && !/^\[|<system-/.test(p.text)
-      const said: string = parts.findLast(mine)?.text ?? ''
+      // The script of the prompt that began this turn, and how far the agent has come in it.
+      const texts = ({ content }: any): string[] =>
+        typeof content === 'string'
+          ? [content]
+          : content.flatMap((part: any) => (part.type === 'text' ? [part.text] : []))
+      const mine = (m: any) =>
+        m.role === 'user' && texts(m).some((text) => !/^\[|<system-/.test(text))
+      const from = asked.messages.findLastIndex(mine)
+      const said =
+        from < 0 ? '' : texts(asked.messages[from]).findLast((text) => !/^\[|<system-/.test(text))!
+      const done = asked.messages.slice(from + 1).filter((m: any) => m.role === 'assistant').length
+      const script = Object.entries(scripts).find(([word]) => said.includes(word))?.[1]
+      const step = script?.filter((step) => !('wait' in step))[done]
+      const wait = done
+        ? undefined
+        : script?.flatMap((step) => ('wait' in step ? [step.wait] : []))[0]
       const text = (text: string) => [{ type: 'text', text }]
-      const use = (name: string, input: object) => [
-        { type: 'tool_use', id: 'toolu_' + ++calls, name, input }
-      ]
+      const use = ({ tool, input }: { tool: string; input: object }) => ({
+        type: 'tool_use',
+        id: 'toolu_' + ++calls,
+        name: tool,
+        input
+      })
       const helper = { description: 'Help', prompt: 'do-bash', subagent_type: 'general-purpose' }
-      const step = Object.entries(scripts).find(([word]) => said.includes(word))?.[1][0]
       const out: any[] = !asked.tools?.length
         ? text('{"title":"Test"}')
-        : parts.at(-1)?.type === 'tool_result'
-          ? text('The command is finished.')
+        : !script
+          ? text('You said: ' + said.trim().split('\n').at(-1))
           : step && 'helper' in step
-            ? use('Agent', helper)
-            : step && 'tool' in step
-              ? use(step.tool, step.input)
-              : text('You said: ' + said.trim().split('\n').at(-1))
+            ? [use({ tool: 'Agent', input: helper })]
+            : step && 'all' in step
+              ? step.all.map(use)
+              : step && 'tool' in step
+                ? [use(step)]
+                : text(step && 'text' in step ? step.text : 'The command is finished.')
       const stop_reason = out[0].type === 'tool_use' ? 'tool_use' : 'end_turn'
       const usage = { input_tokens: 10, output_tokens: 5 }
       const { model } = asked
@@ -82,18 +92,17 @@ async function model(t: TestContext) {
       const send = (type: string, more: object) =>
         res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...more })}\n\n`)
       send('message_start', { message: { ...message, content: [], stop_reason: null, usage } })
-      await sleep(step && 'wait' in step ? step.wait : 100, undefined, { ref: false })
-      const [block] = out
-      const plain = block.type === 'text'
-      send('content_block_start', {
-        index: 0,
-        content_block: plain ? { type: 'text', text: '' } : { ...block, input: {} }
-      })
-      const delta = plain
-        ? { type: 'text_delta', text: block.text }
-        : { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
-      send('content_block_delta', { index: 0, delta })
-      send('content_block_stop', { index: 0 })
+      await sleep(wait ?? 100, undefined, { ref: false })
+      for (const [index, block] of out.entries()) {
+        const plain = block.type === 'text'
+        const content_block = plain ? { type: 'text', text: '' } : { ...block, input: {} }
+        send('content_block_start', { index, content_block })
+        const delta = plain
+          ? { type: 'text_delta', text: block.text }
+          : { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
+        send('content_block_delta', { index, delta })
+        send('content_block_stop', { index })
+      }
       send('message_delta', { delta: { stop_reason }, usage })
       send('message_stop', {})
       res.end()
@@ -390,6 +399,41 @@ test('a stop gets through while a message waits for its turn', async (t) => {
   assert.ok((await c.turned()).includes('sent started'))
 })
 
+test('requests come one at a time, and the agent works between them', async (t) => {
+  const c = await open(t)
+  const asked = 'tool Bash running,waiting,working,tool done'
+  // Two calls in two messages, then two in one: the second is asked for when the first has run.
+  for (const [word, told] of [
+    ['do-twice', `${asked},${asked}`],
+    ['do-both', `tool Bash running,${asked},waiting,working,tool done`]
+  ]) {
+    await c.say(word)
+    for (const command of ['touch made', 'touch more']) {
+      const ask = await c.asked()
+      await c.drawn()
+      assert.equal(ask.request.body, command)
+      assert.equal(c.asks.filter((other) => !other.gone).length, 1)
+      ask.answer({ is: 'allow' })
+    }
+    const said = String(await c.turned())
+    assert.ok(said.includes(told), said)
+  }
+})
+
+test('nothing runs between a turn and a prompt that waited for it at the computer', async (t) => {
+  const c = await open(t)
+  await c.say('do-wait')
+  await c.turn()
+  await sleep(real ? 300 : 50)
+  await c.say('second')
+  const ends = () => c.heard().filter((said) => said === 'ended done').length
+  await c.until(() => ends() === 2 && c.heard().at(-1) === 'idle')
+  // Idle is told in between, and the prompt is there before the agent is said to work on it.
+  const after =
+    'ended done,idle,person second,working,working,agent You said: second,ended done,idle'
+  assert.equal(String(c.heard().slice(-8)), after)
+})
+
 test('a stop during a request ends the request with it', async (t) => {
   const c = await open(t)
   await c.say('do-bash')
@@ -504,12 +548,12 @@ test('what the agent says in a way nobody knows is a note', { skip: !!real }, as
   assert.ok((await c.turned()).includes('ended failed'))
 })
 
-// As it was before there was a chat.
+// As it was before there was a chat. The settings come in a variable, which every login shell knows.
 const hooksBefore = 'SessionStart,UserPromptSubmit,PreToolUse,Stop,StopFailure,SessionEnd'
+const hooksOf = (argv: string[]) => JSON.parse(argv[1].replace('NODIA_CLAUDE_SETTINGS=', '')).hooks
 const before = ({ argv }: { argv: string[] }) => {
-  assert.deepEqual(argv.slice(1, 3), ['-lc', 'exec claude --settings "$0"'])
-  assert.equal(argv.length, 4)
-  assert.equal(String(Object.keys(JSON.parse(argv[3]).hooks)), hooksBefore)
+  assert.deepEqual(argv.slice(3), ['-lc', 'exec claude --settings "$NODIA_CLAUDE_SETTINGS"'])
+  assert.equal(String(Object.keys(hooksOf(argv))), hooksBefore)
 }
 
 test('an older or unreadable claude is started exactly as before', { skip: !!real }, async (t) => {
@@ -552,23 +596,19 @@ test('the chat is planned from the version, and no hook asks where nobody is ask
   const shell = join(home, 'bin', 'sh')
   const asking = await started('2.1.358')
   const argv = claudeArgv(shell, program, asking)
-  assert.deepEqual(argv.slice(1, 3), ['-lc', 'exec claude --settings "$0" --plugin-dir "$1"'])
-  assert.equal(argv[4], asking.mod)
-  const [
-    {
-      hooks: [hook]
-    }
-  ] = JSON.parse(argv[3]).hooks.PermissionRequest
+  const flags = '--settings "$NODIA_CLAUDE_SETTINGS" --plugin-dir "$NODIA_CLAUDE_MOD"'
+  const rest = ['NODIA_CLAUDE_MOD=' + asking.mod, shell, '-lc', 'exec claude ' + flags]
+  assert.deepEqual(argv.slice(2), rest)
   const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(program)} ask`
-  assert.deepEqual(hook, { type: 'command', command, timeout: 630 })
+  const asks = [{ hooks: [{ type: 'command', command, timeout: 630 }] }]
+  assert.deepEqual(hooksOf(argv).PermissionRequest, asks)
   // Claude Code would ask again where its person had said that it must not.
-  const skip = { CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: '1' }
-  const unasked = await started('2.1.358', skip)
+  const skipped = 'CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS'
+  const unasked = await started('2.1.358', { [skipped]: '1' })
   assert.deepEqual(unasked, { chat: {}, mod: asking.mod, asks: false })
-  assert.equal(
-    String(Object.keys(JSON.parse(claudeArgv(shell, program, unasked)[3]).hooks)),
-    hooksBefore
-  )
+  assert.equal(String(Object.keys(hooksOf(claudeArgv(shell, program, unasked)))), hooksBefore)
+  // Set to nothing, it is not set.
+  assert.equal((await started('2.1.358', { [skipped]: '' })).asks, true)
 })
 
 test('the mod is written once, whole and private, and never where the code is', async (t) => {

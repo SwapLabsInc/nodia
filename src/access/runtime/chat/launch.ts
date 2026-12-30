@@ -29,7 +29,8 @@ export type ClaudeStart = {
 // and whatever it started is gone afterwards.
 function asked(shell: string, env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve) => {
-    const script = `echo "nodia:\${${unasked}:+unasked}"; exec claude --version`
+    // Nothing that only one kind of shell understands: a login shell may be fish.
+    const script = `echo nodia-asks; printenv ${unasked}; echo nodia-version; exec claude --version`
     const child = spawn(shell, ['-lc', script], {
       env,
       detached: true,
@@ -89,7 +90,8 @@ export async function claudeStart(
   dir: string,
   env: NodeJS.ProcessEnv = process.env
 ): Promise<ClaudeStart> {
-  const found = /^nodia:(unasked)?\n(\d+)\.(\d+)\.(\d+)\b/m.exec(await asked(shell, env))
+  const said = await asked(shell, env)
+  const found = /^nodia-asks\n(?:(.*)\n)?nodia-version\n(\d+)\.(\d+)\.(\d+)\b/m.exec(said)
   if (!found) return {}
   const version = found.slice(2).map(Number)
   const differs = version.findIndex((part, index) => part !== oldest[index])

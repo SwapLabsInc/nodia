@@ -20,6 +20,8 @@ export type Step =
   | { block: object }
   // Asks for permission first.
   | { tool: string; input: any }
+  // Several calls in one message.
+  | { all: { tool: string; input: any }[] }
   | { wait: number }
   // A helper agent that does these.
   | { helper: Step[] }
@@ -44,6 +46,7 @@ const questions = [
   { question: 'Which sizes?', header: 'Size', multiSelect: true, options: pick('Small', 'Large') }
 ]
 const touch: Step = { tool: 'Bash', input: { command: 'touch made', description: 'Make a file' } }
+const more = { tool: 'Bash', input: { command: 'touch more', description: 'Make another' } }
 const plan = { plan: '1. Move the renewal\n2. Add a test\n', planFilePath: '/plans/renewal.md' }
 const finished: Step = { text: 'The command is finished.' }
 // A prompt that holds one of these words gets that script. Any other prompt is said back.
@@ -52,6 +55,9 @@ export const scripts: Record<string, Step[]> = {
   'do-ask': [{ tool: 'AskUserQuestion', input: { questions } }, finished],
   'do-plan': [{ tool: 'ExitPlanMode', input: plan }, finished],
   'do-slow': [{ wait: 30_000 }, finished],
+  'do-wait': [{ wait: 1500 }, finished],
+  'do-twice': [touch, more, finished],
+  'do-both': [{ all: [touch as typeof more, more] }, finished],
   'do-helper': [{ helper: [touch, finished] }, finished],
   'do-odd': [
     { block: { type: 'thinking', thinking: 'Nobody reads this.', signature: 's' } },
@@ -60,6 +66,13 @@ export const scripts: Record<string, Step[]> = {
   ],
   'do-fail': [{ fail: 'error' }]
 }
+
+// A shell that takes a command as fish does: nothing is `$0` or `$1` in it, and `\${…}` is an error.
+const strict = `#!/bin/sh
+[ "$1" = -lc ] || exec /bin/sh "$@"
+case "$2" in *'$'[0-9@*{]*) echo 'This shell knows no such parameter' >&2; exit 2;; esac
+exec /bin/sh -c "$2"
+`
 
 // Puts a `claude` where a terminal finds it, and returns what the workspace's environment needs for
 // that. The shell beside it is no login shell: the profile of the machine that runs the tests may put
@@ -73,8 +86,7 @@ export function fakeClaude(home: string, fake: Fake = {}): { PATH: string; SHELL
     ? quoted(fake.program)
     : `env FAKE_CLAUDE=${quoted(JSON.stringify(fake))} ${standIn}`
   writeFileSync(join(bin, 'claude'), `#!/bin/sh\nexec ${run} "$@"\n`, { mode: 0o755 })
-  const shell = '#!/bin/sh\n[ "$1" = -lc ] && shift && exec /bin/sh -c "$@"\nexec /bin/sh "$@"\n'
-  writeFileSync(join(bin, 'sh'), shell, { mode: 0o755 })
+  writeFileSync(join(bin, 'sh'), strict, { mode: 0o755 })
   return { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, SHELL: join(bin, 'sh') }
 }
 
@@ -318,28 +330,37 @@ async function main() {
         await result(id, words('The helper was started.'))
         void helped(step.helper)
       } else {
-        await response({ type: 'tool_use', id, name: step.tool, input: step.input })
-        hooked('PreToolUse')
-        const verdict = await permitted(step.tool, step.input, stop, agentId)
-        if (verdict.behavior === 'allow') {
-          const answers = Object.entries(verdict.updatedInput?.answers ?? {})
-          const told = answers.map(([question, answer]) => `"${question}"="${answer}"`).join(', ')
-          const out =
-            step.tool === 'Bash' && spawnSync('/bin/sh', ['-c', step.input.command]).stdout + ''
-          await result(
-            id,
-            step.tool === 'AskUserQuestion'
-              ? `Your questions have been answered: ${told}. You can now continue.`
-              : out || `(${step.tool} completed with no output)`
-          )
-        } else {
-          const stopped = verdict.behavior === 'stopped'
-          await result(id, verdict.message ?? (stopped ? unfinished : refusal), true)
+        // Called in one message or in several, each is asked for by itself, one after the other.
+        const calls = 'all' in step ? step.all : [step]
+        const ids = calls.map(() => 'toolu_' + ++tools)
+        const uses = calls.map(({ tool, input }, n) => ({
+          type: 'tool_use',
+          id: ids[n],
+          name: tool,
+          input
+        }))
+        await row('response', 'assistant', uses, {}, agentId)
+        for (const [n, { tool, input }] of calls.entries()) {
+          hooked('PreToolUse')
+          const verdict = await permitted(tool, input, stop, agentId)
+          if (verdict.behavior === 'allow') {
+            const answers = Object.entries(verdict.updatedInput?.answers ?? {})
+            const told = answers.map(([question, answer]) => `"${question}"="${answer}"`).join(', ')
+            const out = tool === 'Bash' && spawnSync('/bin/sh', ['-c', input.command]).stdout + ''
+            const done =
+              tool === 'AskUserQuestion'
+                ? `Your questions have been answered: ${told}. You can now continue.`
+                : out || `(${tool} completed with no output)`
+            await result(ids[n], done)
+          } else {
+            const stopped = verdict.behavior === 'stopped'
+            await result(ids[n], verdict.message ?? (stopped ? unfinished : refusal), true)
+          }
+          state('busy')
+          if (verdict.behavior === 'stopped') throw 'aborted'
+          // Refusing a request at the computer ends the turn, and it ends as one that was answered.
+          if (verdict.behavior === 'deny' && verdict.at) throw 'answer'
         }
-        state('busy')
-        if (verdict.behavior === 'stopped') throw 'aborted'
-        // Refusing a request at the computer ends the turn, and it ends as one that was answered.
-        if (verdict.behavior === 'deny' && verdict.at) throw 'answer'
       }
     }
   }
@@ -361,12 +382,14 @@ async function main() {
     prompted({ text, origin: { kind: 'task-notification' } })
   }
 
-  async function turn({ text, origin, started }: Prompt) {
+  async function turn({ text, origin, started }: Prompt, waited = false) {
     const stop = new AbortController()
     const turnId = randomUUID()
     running = { id: turnId, stop }
-    state('busy')
+    // A prompt that waited for the turn before it is in the conversation before the agent works on it.
+    if (!waited) state('busy')
     await row('prompt', 'user', words(text), origin)
+    state('busy')
     await row('attachment', 'user', words('<system-reminder>\nA day.\n</system-reminder>'), {})
     hooked('UserPromptSubmit')
     await raise('turn.start', $, { text, turnId }, (e) => e)
@@ -378,9 +401,10 @@ async function main() {
     await raise('turn.complete', $, { turnId, reason, isAborted: reason === 'aborted' }, (e) => e)
     running = undefined
     hooked('Stop')
+    // Idle after every turn, also when a prompt waits for it.
+    if (!helpers) state('idle')
     const next = waiting.shift()
-    if (next) void turn(next)
-    else if (!helpers) state('idle')
+    if (next) void turn(next, true)
   }
   const prompted = (prompt: Prompt) => (running ? waiting.push(prompt) : void turn(prompt))
 

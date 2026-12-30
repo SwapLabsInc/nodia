@@ -45,12 +45,16 @@ function loginShell() {
     candidates.find((path) => path && /^\/[\w./-]+$/.test(path) && existsSync(path)) ?? '/bin/sh'
   )
 }
-// Claude Code, with what was found out about it beforehand.
+// Claude Code, with what was found out about it beforehand. What it is given comes in variables, and
+// the command holds nothing but their names: a login shell such as fish has no `$0`.
 export function claudeArgv(shell: string, program: string, start: ClaudeStart = {}) {
-  const settings = claudeSettings(program, start.asks)
-  return start.mod
-    ? [shell, '-lc', 'exec claude --settings "$0" --plugin-dir "$1"', settings, start.mod]
-    : [shell, '-lc', 'exec claude --settings "$0"', settings]
+  const given = ['NODIA_CLAUDE_SETTINGS=' + claudeSettings(program, start.asks)]
+  const flags = ['--settings "$NODIA_CLAUDE_SETTINGS"']
+  if (start.mod) {
+    given.push('NODIA_CLAUDE_MOD=' + start.mod)
+    flags.push('--plugin-dir "$NODIA_CLAUDE_MOD"')
+  }
+  return ['/usr/bin/env', ...given, shell, '-lc', 'exec claude ' + flags.join(' ')]
 }
 function argvFor(kind: Exclude<Kind, 'task'>, program: string, start?: ClaudeStart) {
   const shell = loginShell()
