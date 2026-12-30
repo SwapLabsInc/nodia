@@ -66,7 +66,10 @@ export async function choose(found: Found, wish: Wish): Promise<Meeting> {
   }
   if (wish.configured) return { kind: 'relay', url: wish.configured }
   const running = found.candidates.filter((c) => c.running && wish.shown(c.workspace))
-  const own = running.find((c) => c.place.kind === 'luxor')
+  // The newest of them: the shared address leads there anyway, so it never has to move for this.
+  const [own] = running
+    .filter((c) => c.place.kind === 'luxor')
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
   if (own) return { kind: 'workspace', candidate: own }
   // Every machine is asked at once, and each is asked once however many workspaces it holds.
   const machines = new Map<string, Promise<Tailscale>>()

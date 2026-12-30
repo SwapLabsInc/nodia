@@ -24,6 +24,8 @@ export type Candidate = {
   running: boolean
   note?: string
   hourlyUsd?: number
+  // When it was created, where this computer has a record of that.
+  createdAt?: number
   guest: () => Guest
   place: Place
 }
@@ -134,6 +136,7 @@ export async function discover(
       observed: { value: entry.state, source: 'registry', at: entry.createdAt },
       running: entry.state === 'running',
       note: target.provider === 'docker' ? localOnly : undefined,
+      createdAt: entry.createdAt,
       guest: () => guest((script) => guestCommand(name, workspace, script)),
       place: place(entry)
     })
@@ -182,6 +185,7 @@ export async function discover(
         observed: { value: observed, source: 'provider', at: now },
         running: observed === 'running',
         hourlyUsd: vm.hourly || undefined,
+        createdAt: known?.createdAt,
         guest: () =>
           guest((script) =>
             luxor({ provider: 'luxor', instance: instanceId }, workspace).command(script)

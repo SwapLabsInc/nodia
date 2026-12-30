@@ -908,10 +908,11 @@ describe('without a relay', { concurrency: true }, () => {
       await pc.up('first', 'one')
       const phone = await actor()
       const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
-      // Before the first phone only the workspace it will meet us in has an address.
+      // Before the first phone only the workspace it will meet us in has an address: its own, and
+      // the shared one that leads to it.
       assert.deepEqual(
         cloud.addresses().map((a) => a.session),
-        [sandboxId]
+        [sandboxId, sandboxId]
       )
       assert.deepEqual(ts.served(), [])
       assert.equal(stateOf(pc).pairings[0].workspace, workspaceId)
@@ -946,7 +947,20 @@ describe('without a relay', { concurrency: true }, () => {
       ])
       await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
     }
-    await Promise.all([configured(), ownAddress(), machineWithTailscale()])
+    const givenBack = async () => {
+      const { pc, cloud, machines } = await withCloud(t)
+      const { home } = machines.add('cloud', 'a')
+      const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+      assert.equal(cloud.addresses().length, 2)
+      // Nobody came. An account counts every address it holds, so none of them stays.
+      await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
+      await eventually(
+        () => !cloud.addresses().length && !existsSync(join(home, '.nodia-runtime')),
+        30_000
+      )
+      assert.deepEqual(stateOf(pc).home, undefined)
+    }
+    await Promise.all([configured(), ownAddress(), machineWithTailscale(), givenBack()])
   })
 
   test('with nothing else, they meet at this computer, or the person is told to start a workspace', async (t) => {

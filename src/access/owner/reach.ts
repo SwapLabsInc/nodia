@@ -303,15 +303,20 @@ export async function within(ms: number, work: Promise<unknown>) {
 }
 
 // Points the shared address at the newest workspace that runs. Asked once for each machine it could
-// move to, whatever comes of it, and never again for the machine it is on.
+// move to, whatever comes of it, and never again for the machine it is on. The workspace a first
+// phone is being paired through has it from the start: its runtime would start again for it a
+// moment after the phone came in otherwise.
 async function rehome(found: Found) {
   const state = read()
-  if (phoneAccess(state) !== 'on') return
-  const running = new Set(found.candidates.filter((c) => c.running).map((c) => c.workspace))
+  if (phoneAccess(state) === 'off') return
+  // By when it was created, and where no record says so, by when it first had an address.
+  const running = new Map(
+    found.candidates.flatMap((c) => (c.running ? [[c.workspace, c.createdAt] as const] : []))
+  )
   const [newest] = Object.entries(state.addresses ?? {})
     .flatMap(([workspace, a]) =>
       a.made.kind === 'luxor' && a.url && running.has(workspace)
-        ? [{ workspace, since: a.since, ...a.made }]
+        ? [{ workspace, since: running.get(workspace) ?? a.since, ...a.made }]
         : []
     )
     .sort((a, b) => b.since - a.since || (a.workspace < b.workspace ? -1 : 1))

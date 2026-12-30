@@ -565,7 +565,8 @@ export async function luxorMachines(pc: Computer, cloud: Cloud) {
           name,
           workspaceId,
           project: pc.home,
-          createdAt: Date.now(),
+          // Each one is newer than the one before, also when two are made in one millisecond.
+          createdAt: Date.now() + known.length,
           state,
           target: { provider: 'luxor', instance: `${boxId}.${sandboxId}` }
         })
