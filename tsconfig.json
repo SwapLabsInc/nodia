@@ -20,6 +20,7 @@
   ],
   "exclude": [
     "test/access/app.test.ts",
-    "test/access/browser.ts"
+    "test/access/browser.ts",
+    "test/access/chat-app.test.ts"
   ]
 }
