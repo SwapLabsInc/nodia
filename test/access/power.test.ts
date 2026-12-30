@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import http2 from 'node:http2'
 import { syncBuiltinESMExports } from 'node:module'
@@ -54,6 +54,8 @@ type Machine = {
   hung?: boolean
   brokenBuild?: boolean
   deaf?: boolean
+  // The provider never answers when it is asked for this machine.
+  mute?: boolean
   unlisted?: boolean
 }
 type Row = { id: string; state: string; deadline?: number; limitAt?: number; warning?: string }
@@ -73,8 +75,10 @@ async function world(clock = true) {
   const changes: string[] = []
   // A hub can be gone, refuse a pause, or accept a request and never answer it: every request,
   // or the ones whose address ends like this.
-  const hubState = { refusesPause: false, down: false, hangs: '' }
-  const cloud = { listFails: false }
+  const hubState = { refusesPause: false, down: false, hangs: '', jobsFail: false }
+  // The provider can fail to list its machines, and can take its time over each request.
+  const cloud = { listFails: false, latencyMs: 0 }
+  const slowly = () => new Promise((resolve) => setTimeout(resolve, cloud.latencyMs))
 
   const session = (m: Machine) => {
     const view = {
@@ -93,6 +97,7 @@ async function world(clock = true) {
       async update(options: { sticky?: boolean; maxDurationMs?: number }) {
         if (options.maxDurationMs === undefined || options.sticky === undefined)
           throw new TypeError('sticky must be set when maxDurationMs is provided')
+        await slowly()
         m.updates++
         if (m.deaf) return
         m.sticky = options.sticky
@@ -138,7 +143,12 @@ async function world(clock = true) {
     return view
   }
   Object.assign(LuxorSandbox.prototype as object, {
-    get: async (id: string) => session(machines.find((m) => m.sandbox === id)!),
+    async get(id: string) {
+      const m = machines.find((m) => m.sandbox === id)!
+      if (m.mute) return new Promise(() => {})
+      await slowly()
+      return session(m)
+    },
     async list() {
       if (cloud.listFails) throw new Error('The provider did not answer')
       return machines.map(session)
@@ -168,7 +178,8 @@ async function world(clock = true) {
     }
     if (request.url === '/api/v1/boxes')
       return response.end(JSON.stringify({ boxes: machines.filter((m) => !m.unlisted).map(row) }))
-    if (request.url === '/api/v1/jobs') return response.end('{"jobs":[]}')
+    if (request.url === '/api/v1/jobs')
+      return hubState.jobsFail ? response.writeHead(500).end('{}') : response.end('{"jobs":[]}')
     if (m && !action) return response.end(JSON.stringify(row(m)))
     response.writeHead(404).end('{}')
   })
@@ -514,8 +525,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
   },
 
   async slow(w) {
-    w.phoneAccess()
-    Object.assign(w.patience, { tickMs: 4000, hubMs: 300, pauseMs: 1500, probeMs: 400 })
+    Object.assign(w.patience, { hubMs: 300, pauseMs: 1500, machineMs: 2500 })
     const [first, second] = [1, 2].map(w.machine)
     await w.tick()
     // The hub vouches for both and never answers a pause.
@@ -523,31 +533,80 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     w.pass(idle)
     let started = performance.now()
     const unpaused = await w.tick()
-    // It is waited for once. After that the provider ends what has run out, and says so.
+    // Each waits for its own pause and no longer. The provider ends what has run out.
     assert(performance.now() - started < 2700)
     assert.deepEqual(unpaused.failures.map((f) => f.id).sort(), [first.key, second.key])
     w.pass(beat)
     assert.deepEqual([first.stoppedBy, second.stoppedBy], ['provider', 'provider'])
-
-    // Seven guests that never answer cannot all be asked in one tick. Those it has no time for are
-    // put off and said to be, never paused unasked, and the tick still ends in time.
     w.hub.hangs = ''
-    const many = [3, 4, 5, 6, 7, 8, 9].map(w.machine)
-    for (const m of many) m.hung = true
+
+    // The provider never answers for seven machines, more than are looked at at once. Each is
+    // given up on after its own time, and the idle one behind them all is paused meanwhile.
+    Object.assign(w.patience, { turnMs: 300 })
+    const stuck = [3, 4, 5, 6, 7, 8, 9].map(w.machine)
+    const quiet = w.machine(10)
     await w.tick()
+    for (const m of stuck) m.mute = true
     w.pass(idle)
     started = performance.now()
     const cut = await w.tick()
-    assert(performance.now() - started < 4000 + 1500)
-    const waiting = cut.failures.filter((f) => f.code === 'busy').map((f) => f.id)
-    for (const m of many) assert.equal(m.state === 'RUNNING', waiting.includes(m.key))
-    // Each one takes two questions of 400 ms, and the last one asked has to fit in what is left.
-    assert(many.length - waiting.length <= 4 && waiting.length < many.length)
-    for (let ticks = 0; many.some((m) => m.state === 'RUNNING'); ticks++) {
-      assert(ticks < 5)
-      w.pass(beat)
-      await w.tick()
-    }
+    assert(performance.now() - started < 4000)
+    assert.deepEqual(cut.failures.map((f) => f.id).sort(), stuck.map((m) => m.key).sort())
+    assert.equal(quiet.stoppedBy, 'computer')
+  },
+
+  async crowd(w) {
+    // Six chats on a provider that takes its time over every request, and one idle machine.
+    // Nobody waits for anybody else, so the idle one is not put off, on this tick or on any.
+    const chats = [1, 2, 3, 4, 5, 6].map(w.machine)
+    const idler = w.machine(7)
+    await w.tick(...chats)
+    w.cloud.latencyMs = 400
+    w.pass(idle)
+    const started = performance.now()
+    const busy = await w.tick(...chats)
+    assert(performance.now() - started < 3000)
+    assert.deepEqual([busy.failures, busy.pending], [[], []])
+    assert.equal(idler.stoppedBy, 'computer')
+    for (const chat of chats) near(chat.deadline, Date.now() + 4 * hour)
+  },
+
+  async halflist(w) {
+    w.patience.hubMs = 1000
+    const [chat, quiet] = [1, 2].map(w.machine)
+    await w.tick(chat)
+    // The hub answers for each machine and cannot list its jobs. It then cannot say which
+    // machines are ours to pause, and the provider has to hold the idle one to its 15 minutes.
+    w.hub.jobsFail = true
+    w.pass(beat)
+    await assert.rejects(w.tick(chat))
+    near(quiet.deadline, t0 + idle)
+    near(chat.deadline, t0 + 4 * hour)
+    // The same when that list never comes.
+    Object.assign(w.hub, { jobsFail: false, hangs: '/jobs' })
+    w.pass(idle - beat)
+    const started = performance.now()
+    await assert.rejects(w.tick(chat))
+    assert(performance.now() - started < 4000)
+    w.pass(beat)
+    assert.equal(quiet.stoppedBy, 'provider')
+    assert.equal(chat.state, 'RUNNING')
+  },
+
+  async paused(w) {
+    w.patience.hubMs = 1000
+    const all = [1, 2, 3, 4].map(w.machine)
+    await w.tick()
+    // The hub never answers for one machine that is paused, the one whose record comes first on
+    // this computer. Nothing is asked about a paused machine, so nothing is lost.
+    const [name] = readdirSync(join(homedir(), '.nodia')).filter((n) => n.startsWith('nodia-'))
+    const asleep = all.find((m) => m.name === name)!
+    asleep.state = 'PAUSED'
+    w.hub.hangs = '/boxes/' + asleep.box
+    w.pass(beat)
+    const result = await w.tick()
+    assert.deepEqual(result.failures, [])
+    for (const m of all) if (m !== asleep) near(m.deadline, t0 + 4 * hour)
   },
 
   // Runs on the real clock: the authority that answers lives outside this process.
@@ -736,7 +795,10 @@ const titles = {
   hubless: 'without the hub the local rule still holds, enforced by the provider alone',
   stalled: 'a hub that accepts and never answers does not switch the local rule off',
   onebox: 'a hub that never answers for one machine costs one short wait',
-  slow: 'a tick ends in time whatever it waits for, and puts off what it cannot ask',
+  slow: 'a pause or a provider that never answers costs only the machine it is about',
+  crowd: 'six chats on a slow provider do not put an idle machine off',
+  halflist: 'a hub that answers for each machine and cannot list them leaves the local rule on',
+  paused: 'a hub that never answers for a paused machine costs nothing',
   returned: 'a person who reconnects to a VM that ran past its window starts a new one'
 }
 for (const [name, title] of Object.entries(titles))
