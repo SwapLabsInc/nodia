@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createServer, type AddressInfo, type Socket } from 'node:net'
+import { createServer, type Http2Session } from 'node:http2'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
-import { test, type TestContext } from 'node:test'
+import { test as declare, type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   InboundDisabledError,
   LuxorSandbox,
@@ -14,7 +17,25 @@ import {
 import type { Client } from '../../src/access/address/luxor'
 import type { Guest } from '../../src/access/enroll'
 import { AccessFault } from '../../src/access/protocol/schema'
-import { eventually, localGuest, scratch, sweep } from './guest'
+import { localGuest, scratch, sweep } from './guest'
+
+// One test runs this file again as a plain program, to see that it ends without being told to.
+// It gets the provider's address here, and declares no tests.
+const provider = process.env.NODIA_TEST_PROVIDER
+const test = (provider ? () => {} : declare) as typeof declare
+if (provider) {
+  const { luxorAddress } = await import('../../src/access/address')
+  const { luxorThrough, limits } = await import('../../src/access/address/luxor')
+  luxorThrough(() => new LuxorSandbox({ authToken: 'lx_test', baseUrl: provider }))
+  limits.ensureMs = 500
+  const address = luxorAddress({ instance: 'box.sb1', slug: 'k3v9x0q2m7c1n8b4z6a5', port: 8443 })
+  console.log(
+    await address.ensure().then(
+      () => 'made',
+      (error) => (error instanceof AccessFault ? error.code : 'failed')
+    )
+  )
+}
 
 // The modules read HOME when they load. Everything a test starts carries it, so `sweep` finds it.
 const own = { HOME: process.env.HOME, PATH: process.env.PATH }
@@ -76,6 +97,9 @@ class Cloud {
   readyMs = 0
   // Against the SDK's comments: a port that takes one address only.
   single = false
+  // Every list shows what was there at the list before it.
+  lag = false
+  private seen: ReturnType<Cloud['shown']>[] = []
   private made = 0
   private waiting = new Set<(error: Error) => void>()
   get stalled() {
@@ -184,7 +208,9 @@ class Cloud {
       list: async (options) => {
         await this.begin('list')
         assert.equal(options?.workspaceId, 'w1')
-        return this.urls.map(this.shown)
+        const before = this.seen
+        this.seen = this.urls.map(this.shown)
+        return this.lag ? before : this.seen
       },
       bind: async (id, sandbox, port) => {
         await this.begin('bind')
@@ -269,6 +295,15 @@ test('a Luxor address is made once and taken away completely', async (t) => {
   assert.deepEqual(cloud.urls, [theirs])
   assert.equal(cloud.answer('https://demo.preview.example/'), 200)
 
+  // A list that is one read behind hides an address just made, and a second one gets made.
+  // Taking the address away takes both, or one would keep serving.
+  cloud.lag = true
+  await two.ensure()
+  cloud.lag = false
+  assert.equal(cloud.urls.filter((u) => u.slug === slugs[1]).length, 2)
+  await two.withdraw()
+  assert.deepEqual(cloud.urls, [theirs])
+
   // The count went back down: the one that was refused fits now.
   await three.ensure()
   await three.ensure()
@@ -318,31 +353,63 @@ test('a Luxor address is made once and taken away completely', async (t) => {
   }
 })
 
-test('the real client lets go of a provider that never answers', async (t) => {
-  const { luxorAddress, luxorThrough, limits } = await setup(t)
-  const open = new Set<Socket>()
-  let seen = 0
-  const silent = createServer((socket) => {
-    seen++
-    open.add(socket)
-    socket.on('error', () => {})
-    socket.on('close', () => open.delete(socket))
-    // Reads and answers nothing. Without reading it would never learn that the other side left.
-    socket.resume()
-  })
-  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+test('a provider that stops answering does not keep the program running', async (t) => {
+  const { home } = await setup(t)
+  // The real client speaks gRPC over HTTP/2. This answers what comes before the address is made
+  // (the machine, the workspace, an empty list), then nothing: not the making, and no later list.
+  const text = (field: number, value: string) => [
+    (field << 3) | 2,
+    value.length,
+    ...Buffer.from(value)
+  ]
+  const replies: Record<string, number[]> = {
+    GetSession: text(1, String.fromCharCode(...text(1, 'sb1'))),
+    GetBaseImageDefaults: [],
+    ListPreviewUrls: []
+  }
+  const asked: string[] = []
+  const sessions = new Set<Http2Session>()
+  const server = createServer()
+    .on('session', (session) => sessions.add(session))
+    .on('stream', (stream, headers) => {
+      const method = String(headers[':path']).split('/').at(-1)!
+      const reply = asked.includes('ExposePort') ? undefined : replies[method]
+      asked.push(method)
+      stream.on('error', () => {})
+      stream.resume()
+      if (!reply) return
+      stream.respond({ 'content-type': 'application/grpc+proto' }, { waitForTrailers: true })
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }))
+      stream.end(Buffer.from([0, 0, 0, 0, reply.length, ...reply]))
+    })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   t.after(() => {
-    for (const socket of open) socket.destroy()
-    silent.close()
+    for (const session of sessions) session.destroy()
+    server.close()
   })
-  const baseUrl = `http://127.0.0.1:${(silent.address() as AddressInfo).port}`
-  luxorThrough(() => new LuxorSandbox({ authToken: 'lx_test', baseUrl }))
-  limits.withdrawMs = 300
-  const address = luxorAddress({ instance: 'box.sb1', slug: slugs[0], port: 8443 })
-  await assert.rejects(address.withdraw(), refusal('unavailable'))
-  // An open connection would keep the process from ending.
-  assert.ok(seen > 0)
-  await eventually(() => open.size === 0, 5_000)
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], {
+    env: {
+      ...process.env,
+      HOME: home,
+      NODIA_TEST_PROVIDER: `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    },
+    stdio: ['ignore', 'pipe', 'inherit']
+  })
+  let printed = ''
+  child.stdout.on('data', (chunk) => (printed += chunk))
+  const ended = await new Promise<number | string | null>((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      resolve('still running')
+    }, 8_000)
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve(code)
+    })
+  })
+  assert.equal(printed.trim(), 'unavailable')
+  assert.ok(asked.includes('ExposePort'))
+  assert.equal(ended, 0)
 })
 
 test('the shared address moves only when its host name stays', async (t) => {

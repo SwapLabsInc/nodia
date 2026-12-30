@@ -71,9 +71,6 @@ type Luxor = {
   workspace?: string
   previews: Client['previewUrls']
 }
-function alive(until: number) {
-  if (Date.now() >= until) throw new AccessFault('unavailable', slow)
-}
 // One deadline for everything asked about one machine.
 async function reach<T>(
   sandbox: string,
@@ -85,12 +82,21 @@ async function reach<T>(
   const client = open()
   let session: Awaited<ReturnType<Client['get']>> | undefined
   let timer: NodeJS.Timeout | undefined
+  let over = false
+  // Nothing is asked once the time is up, reads included: the provider's client would connect
+  // again for it, and with nobody waiting for the answer that connection keeps the process alive.
+  const ask =
+    <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
+    async (...args: A) => {
+      if (over || Date.now() >= until) throw new AccessFault('unavailable', slow)
+      return call(...args)
+    }
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new AccessFault('unavailable', slow)), ms)
   })
   const work = (async () => {
     try {
-      session = await client.get(sandbox)
+      session = await ask(() => client.get(sandbox))()
     } catch (error) {
       if (!(error instanceof SessionNotFoundError || error instanceof SessionTerminatedError))
         throw error
@@ -99,14 +105,21 @@ async function reach<T>(
     // Without a machine to ask, the account itself says which workspace the credential is for.
     const workspace =
       session?.workspaceId ||
-      (await client.getBaseImageDefaults().catch(() => undefined))?.workspaceId
+      (await ask(() => client.getBaseImageDefaults())().catch(() => undefined))?.workspaceId
     // The provider may still know a machine that has ended. It will never serve again.
     const ended = session?.state === 'TERMINATED' || session?.state === 'TERMINATING'
+    const live = ended ? undefined : session
+    const urls = client.previewUrls
     return task(
       {
-        session: ended ? undefined : session,
+        session: live && { exposePort: ask((port, options) => live.exposePort(port, options)) },
         workspace: workspace || undefined,
-        previews: client.previewUrls
+        previews: {
+          list: ask((options) => urls.list(options)),
+          bind: ask((id, to, port) => urls.bind(id, to, port)),
+          unbind: ask((id) => urls.unbind(id)),
+          delete: ask((id) => urls.delete(id))
+        }
       },
       until
     )
@@ -118,6 +131,7 @@ async function reach<T>(
     throw error instanceof AccessFault ? error : new AccessFault('unavailable', message)
   } finally {
     clearTimeout(timer)
+    over = true
     work.catch(() => {})
     session?.release()
     // The provider's calls have no timeout. This ends the connection under any that still waits,
@@ -169,7 +183,6 @@ async function place(luxor: Luxor, wanted: Wanted, until: number, take: boolean)
   for (let tries = 0; !placed; tries++) {
     if (tries === 4)
       throw shared ? new AccessFault('conflict', crowded) : new AccessFault('unavailable', failed)
-    alive(until)
     const bound = Boolean(url?.sessionId)
     if (bound && url?.sessionId !== sandbox && !take) throw new AccessFault('conflict', away)
     try {
@@ -198,24 +211,19 @@ async function place(luxor: Luxor, wanted: Wanted, until: number, take: boolean)
 }
 
 // Needs no machine: the owner also takes away the addresses of machines that were deleted.
-async function remove({ workspace, previews }: Luxor, { sandbox, slug }: Wanted, until: number) {
-  const find = async () =>
-    (await previews.list({ workspaceId: workspace })).find((u) => u.slug === slug)
-  // On another machine means it was moved there, and is no longer this one's to delete.
-  const ours = (u?: PreviewUrl): u is PreviewUrl => !!u && (!u.sessionId || u.sessionId === sandbox)
-  let url = await find()
-  if (ours(url) && url.sessionId) {
-    alive(until)
-    // This one address only. Unexposing the port would take every address on it offline.
-    await previews.unbind(url.id).catch(() => {})
-    url = await find()
-  }
-  if (!ours(url)) return
-  alive(until)
-  // Offline is not gone: the address counts toward the account's limit until it is deleted.
+async function remove({ workspace, previews }: Luxor, { sandbox, slug }: Wanted) {
+  // A repeated request or a list that was behind can have made more than one, and each of them
+  // serves. One on another machine was moved there, and is no longer this machine's to delete.
+  const ours = async () =>
+    (await previews.list({ workspaceId: workspace })).filter(
+      (u) => u.slug === slug && (!u.sessionId || u.sessionId === sandbox)
+    )
+  // These addresses only. Unexposing the port would take every address on it offline.
+  for (const url of await ours()) if (url.sessionId) await previews.unbind(url.id).catch(() => {})
+  // Offline is not gone: an address counts toward the account's limit until it is deleted.
   // "Already deleted" is the result wanted, and the provider has no error of its own for it.
-  await previews.delete(url.id).catch(() => {})
-  if ((await find())?.id === url.id) throw new AccessFault('unavailable', stuck)
+  for (const url of await ours()) await previews.delete(url.id).catch(() => {})
+  if ((await ours()).length) throw new AccessFault('unavailable', stuck)
 }
 
 export function publish(input: { instance: string; slug: string; port: number }): Publisher {
@@ -229,9 +237,7 @@ export function publish(input: { instance: string; slug: string; port: number })
       return { url, listen: { host: '0.0.0.0', port: wanted.port } }
     },
     withdraw: () =>
-      reach(wanted.sandbox, limits.withdrawMs, stuck, (luxor, until) =>
-        remove(luxor, wanted, until)
-      )
+      reach(wanted.sandbox, limits.withdrawMs, stuck, (luxor) => remove(luxor, wanted))
   }
 }
 
@@ -249,7 +255,7 @@ export async function rehome(input: {
     const url = await place(luxor, wanted, until, true)
     if (!previous || same(previous.url, url)) return url
     // Phones were told the old address. One that moved is of no use to them, so nothing stays.
-    await remove(luxor, wanted, until)
+    await remove(luxor, wanted)
     return undefined
   })
 }
