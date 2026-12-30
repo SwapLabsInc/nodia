@@ -73,6 +73,17 @@ export const load = <K extends keyof Records>(key: K) =>
   run('readonly', (s) => s.get(key)) as Promise<Records[K] | undefined>
 export const save = <K extends keyof Records>(key: K, value: Records[K]) =>
   run('readwrite', (s) => s.put(value, key)).then(() => {})
+// Reads a record and writes what `change` makes of it in one step, so that what another tab wrote
+// in between is part of it.
+export const amend = <K extends keyof Records>(
+  key: K,
+  change: (stored: Records[K] | undefined) => Records[K]
+) =>
+  run('readwrite', (s) => {
+    const stored = s.get(key)
+    stored.onsuccess = () => s.put(change(stored.result), key)
+    return stored
+  }).then(() => {})
 // Another tab may have paired again since this one loaded what is stored. Whatever belongs to a
 // pairing is therefore written only while the stored pairing is still `mine`, and that is decided
 // inside the transaction that writes. False means that another pairing is stored now, and that

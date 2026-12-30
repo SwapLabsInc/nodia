@@ -1898,9 +1898,14 @@ describe('without a relay', { concurrency: 4 }, () => {
         size: '13',
         applied: 'system'
       })
+      // A second tab read the settings before any was changed. What it changes afterwards takes
+      // nothing that the first one set with it.
+      const beside = await first.context.newPage()
+      await beside.goto(w.site.origin)
+      await beside.getByRole('button', { name: 'Settings' }).click()
       await first.page.getByRole('radio', { name: 'Dark', exact: true }).check()
-      await first.page.getByRole('button', { name: 'Larger text' }).click()
-      await first.page.getByRole('button', { name: 'Larger text' }).click()
+      await beside.getByRole('button', { name: 'Larger text' }).click()
+      await beside.getByRole('button', { name: 'Larger text' }).click()
       // The first grid is full, so one key makes room for another.
       const keys = first.page.getByRole('group', { name: 'Keys above the keyboard' })
       await keys.getByRole('button', { name: 'Alt' }).click()
