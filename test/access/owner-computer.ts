@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -10,6 +10,7 @@ import {
   symlinkSync,
   writeFileSync
 } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { createServer as createHttpServer } from 'node:http'
 import { connect as netConnect, createServer, type AddressInfo, type Socket } from 'node:net'
 import { join } from 'node:path'
@@ -31,7 +32,7 @@ import {
   type Verified
 } from '../../src/access/protocol/snapshot'
 import { standIn } from './container-host'
-import { eventually, Phone, reached, scratch, sweep } from './guest'
+import { eventually, Phone, reached, scratch } from './guest'
 import type { Actor } from './network'
 
 const cli = process.env.NODIA_TEST_CLI!
@@ -318,10 +319,15 @@ HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bi
     if (r.code !== 0) throw new Error(r.stderr)
     return JSON.parse(r.stdout) as { workspaceId: string; name: string }
   }
-  const close = () => {
-    for (const host of existsSync(hosts) ? readdirSync(hosts) : []) sweep(join(hosts, host))
-    sweep(home)
-    sweep(root)
+  // Ends whatever a test left running anywhere under this computer, and removes its files. One
+  // look at the processes of this machine, taken without holding up the servers that the test's
+  // own process runs for the tests beside it.
+  const close = async () => {
+    const all = `for p in $(grep -lzE "^HOME=${root}(/.*)?$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do kill -9 $p 2>/dev/null; done; true`
+    // Twice: what restarts a process that ended may have done so in between.
+    for (let round = 0; round < 2; round++)
+      await new Promise<void>((resolve) => execFile('/bin/sh', ['-c', all], () => resolve()))
+    await rm(root, { recursive: true, force: true, maxRetries: 5 })
   }
   return {
     root,

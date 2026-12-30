@@ -15,7 +15,9 @@ import { connect as dial, createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
 import { exportKeys, generateKeys, identity, networkId } from '../../src/access/protocol/keys'
+import { connect } from '../../src/access/protocol/channel'
 import { connectRelay } from '../../src/access/protocol/relay-client'
+import { openEnvelope, supersedes, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { AccessFault } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
 import { daemonPid, eventually, freePort, Phone } from './guest'
@@ -96,31 +98,34 @@ async function pair(
   await approve(pc, invited.invitation, onPhone)
   return phone
 }
-// What the phone does later, with nothing but what it stored when it paired.
-async function refresh(t: TestContext, who: Actor, paired: Paired, version = 1) {
+// What the phone does later, with nothing but what it stored when it paired. One connection for
+// each look and a pause between looks: a relay lets one address begin only so many in a while,
+// and the workspaces that are still to arrive there come from the same address as this phone.
+async function refresh(_t: TestContext, who: Actor, paired: Paired, version = 1) {
   return eventually(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 500))
     for (const { relay, ticket } of relayed(paired.view.routes)) {
-      const { connectRelay } = await import('../../src/access/protocol/relay-client')
-      const { openEnvelope, supersedes, verifySnapshot } = await import(
-        '../../src/access/protocol/snapshot'
-      )
       const link = await connectRelay({ url: relay, identity: who.me, ticket })
-      const peers = (await link.peers()).filter((p) => p.role === 'node')
-      link.close()
-      for (const { peer } of peers) {
-        const p = await new Phone(who).connect({ url: relay, ticket }, peer)
-        t.after(() => p.close())
-        const { snapshot } = await p.channel
-          .call('directory.fetch', { have: paired.view })
-          .catch(() => p.channel.call('directory.fetch', {}))
-        if (!snapshot) continue
-        const next = await verifySnapshot(snapshot, paired.owner, who.me.key)
-        if (!supersedes(paired.verified, next) || next.manifest.revision < version) continue
-        return {
-          owner: paired.owner,
-          verified: next,
-          view: await openEnvelope('device', next, who.me.key, who.keys.seal)
+      try {
+        for (const { peer, role } of await link.peers()) {
+          if (role !== 'node') continue
+          const channel = await connect(await link.open(peer), who.me, {
+            surface: 'runtime',
+            audience: peer
+          })
+          const { snapshot } = await channel.call('directory.fetch', {})
+          channel.close()
+          if (!snapshot) continue
+          const next = await verifySnapshot(snapshot, paired.owner, who.me.key)
+          if (!supersedes(paired.verified, next) || next.manifest.revision < version) continue
+          return {
+            owner: paired.owner,
+            verified: next,
+            view: await openEnvelope('device', next, who.me.key, who.keys.seal)
+          }
         }
+      } finally {
+        link.close()
       }
     }
   }, 20_000)
@@ -499,7 +504,7 @@ async function relayed11(t: TestContext) {
 
 // Each of them has a relay and a computer of its own, so none waits for another. A few at a time:
 // every one starts dozens of processes, and the machine is shared with suites that keep time.
-describe('through a relay', { concurrency: 6 }, () => {
+describe('through a relay', { concurrency: 4 }, () => {
   test('one pairing before any workspace exists also covers the ones created later', relayed1)
   test('two phones race for one invitation, and the winner survives a lost reply', relayed2)
   test('a typed code pairs too, and a phone cannot search for a number that matches', relayed3)
