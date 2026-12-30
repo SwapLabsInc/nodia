@@ -1,6 +1,6 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": { "lib": ["ES2024", "DOM", "DOM.Iterable"] },
-  "include": ["app.test.ts", "browser.ts"],
+  "include": ["app.test.ts", "browser.ts", "chat-app.test.ts"],
   "exclude": []
 }
