@@ -4,7 +4,7 @@ import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { hex, random } from '../protocol/bytes'
 import { chatLimits } from '../protocol/chat'
-import { AccessFault, faults, terminalInfo, type TerminalInfo } from '../protocol/schema'
+import { AccessFault, faults, type TerminalInfo } from '../protocol/schema'
 import { claudeStart, type ClaudeStart } from './chat/launch'
 import { record, type HostInfo, type HostRecord, type Launch } from './host'
 import { dial, type LocalPeer } from '../local/peer'
@@ -63,6 +63,15 @@ function argvFor(kind: Exclude<Kind, 'task'>, program: string, start?: ClaudeSta
   // Through a login shell, because that is where people put these programs on PATH.
   if (kind === 'codex') return [shell, '-lc', 'exec codex']
   return claudeArgv(shell, program, start)
+}
+
+type Asked = {
+  kind: Kind
+  title?: string
+  argv?: string[]
+  cols: number
+  rows: number
+  cwd?: string
 }
 
 export class Terminals {
@@ -126,28 +135,28 @@ export class Terminals {
   }
   // One after the other, whoever asks: the phones through the daemon, and each command at the computer.
   // Otherwise every one of them sees the last free place, and there are more than a list can hold.
-  async create(...asked: Parameters<Terminals['begin']>): Promise<HostInfo> {
+  async create(input: Asked, allowed: () => void = () => {}): Promise<HostInfo> {
+    // Found out before it runs, because afterwards nothing can be added to what it was started
+    // with, and before the others have to wait: a login shell may take its time.
+    const start =
+      input.kind === 'claude'
+        ? await claudeStart(loginShell(), this.program, this.dir, input.cwd ?? this.cwd)
+        : undefined
     for (let tries = 0; !takeLock('create.lock'); tries++) {
       if (tries === 100) throw new AccessFault('unavailable', 'Another terminal is being started')
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     try {
-      return await this.begin(...asked)
+      return await this.begin(input, allowed, start)
     } finally {
       rmSync('create.lock', { force: true })
     }
   }
   private async begin(
-    input: {
-      kind: Kind
-      title?: string
-      argv?: string[]
-      cols: number
-      rows: number
-      cwd?: string
-    },
+    input: Asked,
     // Throws when whoever asked may not have it any more. Asked last, because the rest takes time.
-    allowed: () => void = () => {}
+    allowed: () => void,
+    start?: ClaudeStart
   ): Promise<HostInfo> {
     const existing = await this.list()
     const ended = existing.filter((t) => t.state !== 'running')
@@ -158,10 +167,6 @@ export class Terminals {
       for (const suffix of ['json', 'sock', 'tty'])
         rmSync(join('t', `${oldest.terminal.slice(3)}.${suffix}`), { force: true })
     }
-    // Found out before it runs, because afterwards nothing can be added to what it was started
-    // with.
-    const start =
-      input.kind === 'claude' ? await claudeStart(loginShell(), this.program, this.dir) : undefined
     const argv = input.kind === 'task' ? input.argv : argvFor(input.kind, this.program, start)
     if (!argv?.length) throw new AccessFault('invalid', 'A task needs a command')
     const spec: Launch = {
@@ -200,16 +205,9 @@ export class Terminals {
 }
 export type HostInfoOrLost = Omit<HostInfo, 'state'> & { state: TerminalInfo['state'] }
 
-// Only what a phone is told of a terminal. Whatever else its host says of it, now or in a later
-// version, stays here: one more field and an app would refuse the whole list.
 export function viewed(info: HostInfoOrLost, viewer: string): TerminalInfo {
-  const { writer } = info
-  const told = Object.fromEntries(
-    Object.keys(terminalInfo.shape).flatMap((key) =>
-      key in info ? [[key, info[key as keyof HostInfoOrLost]]] : []
-    )
-  ) as TerminalInfo
-  return { ...told, writer: writer === undefined ? 'none' : writer === viewer ? 'you' : 'other' }
+  const { inputAt: _inputAt, workedAt: _workedAt, writer, ...rest } = info
+  return { ...rest, writer: writer === undefined ? 'none' : writer === viewer ? 'you' : 'other' }
 }
 
 // Turns a host's refusal back into the fault it was.

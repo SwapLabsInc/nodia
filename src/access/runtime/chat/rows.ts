@@ -78,21 +78,29 @@ const person = (origin: Loose) =>
   ['composer', 'bridge', 'sdk'].includes(String(origin.kind)) ||
   (origin.kind === 'plugin' && origin.asUser === true)
 
-export function entries(input: unknown): Upsert[] {
+// `queued` is what was typed while the agent worked, as far as it has not been handed to it.
+export function entries(input: unknown, queued: string[] = []): Upsert[] {
   const row = loose(input)
   const message = loose(row.message)
   // A helper agent's conversation is its own, and these rows are not what a person typed or reads.
   if (row.agentId != null || message.isMeta) return []
   const door = String(row.door)
-  // Every other row is the machine's: what it attaches, what it queues, what it notes for itself.
-  if (!['prompt', 'response', 'tool-result'].includes(door)) return []
-  if (door === 'prompt' && !person(loose(row.origin))) return []
-  const uuid = words(row.uuid)
   // A message may be its text alone.
   const content =
     typeof message.content === 'string'
       ? [{ type: 'text', text: message.content }]
       : message.content
+  const plain = (Array.isArray(content) ? content : [])
+    .flatMap((block) => words(loose(block).text) ?? [])
+    .join('\n')
+  // What is typed during a tool call comes twice: as it was typed when it is queued, and in the
+  // machine's words when the agent is handed it. The second is its place in the conversation.
+  if (door === 'queue' && plain.trim() && queued.push(plain) > 8) queued.shift()
+  const handed = door === 'delivery'
+  // Every other row is the machine's: what it attaches, what it queues, what it notes for itself.
+  if (!['prompt', 'response', 'tool-result', 'delivery'].includes(door)) return []
+  if ((door === 'prompt' || handed) && !person(loose(row.origin))) return []
+  const uuid = words(row.uuid)
   if (!uuid || uuid.length > 100 || !Array.isArray(content)) return [note(randomUUID())]
   const cut = row.cut === true
   const shown = (text: string, max: number) => {
@@ -102,6 +110,17 @@ export function entries(input: unknown): Upsert[] {
   // Only what somebody said or a program printed loses its colours. What was run is shown as it is:
   // a shell reads on where a terminal sees an order.
   const said = (text: string, max: number) => shown(uncoloured(text), max)
+  if (handed) {
+    // The one that it holds whole. A shorter one may be in the words around it by chance.
+    const at = queued.reduce(
+      (best, typed, index) =>
+        plain.includes(typed) && typed.length >= (queued[best]?.length ?? 0) ? index : best,
+      -1
+    )
+    if (at < 0) return [note(uuid)]
+    const [typed] = queued.splice(at, 1)
+    return [{ do: 'chat.entry', key: uuid, kind: 'person', ...said(typed, chatLimits.text) }]
+  }
   const out: Upsert[] = []
   content.forEach((raw, index) => {
     const block = loose(raw)

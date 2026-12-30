@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { sendId } from '../../protocol/chat'
 import { dial } from '../../local/peer'
@@ -16,7 +17,7 @@ const failures: Record<string, string> = {
 }
 // What is remembered between lines: the turn of the main agent, and how often the session was
 // swapped.
-export type Heard = { turn?: string; swaps: number }
+export type Heard = { turn?: string; swaps: number; queued: string[] }
 
 export function told(line: unknown, heard: Heard): FromAdapter[] {
   const said = loose(line)
@@ -32,13 +33,15 @@ export function told(line: unknown, heard: Heard): FromAdapter[] {
         // A rewind keeps the session's name and still begins another conversation.
         const session = said.is === 'load' ? `${id}~${++heard.swaps}` : id
         // A session, like a mod that was just loaded, is idle until it says otherwise.
+        // After a clear there is nothing before. After anything else there is, and it was not told.
+        const lost = said.is === 'load' && said.lost === true
         return [
-          { do: 'chat.join', session: session.slice(0, 200) },
+          { do: 'chat.join', session: session.slice(0, 200), ...(lost ? { lost } : {}) },
           { do: 'chat.state', status: 'idle' }
         ]
       }
       case 'row':
-        return entries(said)
+        return entries(said, heard.queued)
       case 'state': {
         const status = ({ busy: 'working', waiting: 'waiting', idle: 'idle' } as const)[
           String(said.status)
@@ -83,13 +86,49 @@ export function told(line: unknown, heard: Heard): FromAdapter[] {
   )
 }
 
+// Claude Code runs more sessions than the one on the screen: its agent view starts them in the
+// background, each a process of its own with this terminal's settings and its socket. Only the
+// session whose terminal this is has a chat here, and only its requests go to a phone. It runs on
+// the terminal that the host made: `screen`. A background session never does, and it has a folder
+// for its job in its environment: `behind`. Nothing is said where neither can be told.
+export function place(socket: string, env: NodeJS.ProcessEnv = process.env) {
+  if (env.CLAUDE_JOB_DIR !== undefined) return 'behind'
+  try {
+    const tty = readFileSync(socket.replace(/\.sock$/, '.tty'), 'utf8').trim()
+    if (!/^\/dev\/pts\/\d+$/.test(tty)) return
+    const device = String(statSync(tty).rdev)
+    // Claude Code starts its helpers without a terminal. Then the one that started them counts.
+    for (let pid = String(process.pid), up = 0; up < 6 && Number(pid) > 1; up++) {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const [, parent, , , on] = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+      if (on !== '0') return on === device ? 'screen' : 'behind'
+      pid = parent
+    }
+  } catch {
+    // Not known.
+  }
+}
+
 export async function bridge() {
   const socket = process.env.NODIA_TERMINAL
-  if (!socket) return
+  const where = socket && place(socket)
+  if (!socket || !where) return
   // A socket's full path may be longer than the system allows. Its name never is.
   process.chdir(dirname(socket))
   const peer = await dial(basename(socket))
   const leave = () => process.exit(0)
+  // What was said last still has to get out.
+  const said = () =>
+    new Promise<void>((done) => {
+      setTimeout(done, 1000)
+      peer.socket.end(done)
+    })
+  // A background session of this terminal is there only because somebody opened the agent view.
+  // From then on the screen holds such a session, and no longer the conversation of the chat.
+  if (where === 'behind') {
+    peer.send({ do: 'chat.left' } satisfies FromAdapter)
+    return said()
+  }
   peer.onclose = leave
   peer.onmessage = (order) => {
     // A newer bridge of this terminal has joined. This one says no more.
@@ -97,7 +136,7 @@ export async function bridge() {
     if (order.chat === 'submit' || order.chat === 'abort')
       process.stdout.write(JSON.stringify(order) + '\n')
   }
-  const heard: Heard = { swaps: 0 }
+  const heard: Heard = { swaps: 0, queued: [] }
   let rest = ''
   for await (const chunk of process.stdin.setEncoding('utf8')) {
     const lines = (rest + chunk).split('\n')
@@ -111,10 +150,7 @@ export async function bridge() {
         // Not a line of the mod's. The next one may be.
       }
   }
-  // Claude Code is gone, or has unloaded the mod. What was said last still has to get out.
+  // Claude Code is gone, or has unloaded the mod.
   peer.onclose = undefined
-  await new Promise<void>((done) => {
-    setTimeout(done, 1000)
-    peer.socket.end(done)
-  })
+  await said()
 }

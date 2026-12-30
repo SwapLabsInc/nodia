@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,12 +11,14 @@ import {
   writeFileSync
 } from 'node:fs'
 import { createServer as serve } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { LocalPeer } from '../../src/access/local/peer'
+import { told } from '../../src/access/runtime/chat/bridge'
 import { claudeStart } from '../../src/access/runtime/chat/launch'
 import {
   fromAdapter,
@@ -52,11 +54,11 @@ async function model(t: TestContext) {
         typeof content === 'string'
           ? [content]
           : content.flatMap((part: any) => (part.type === 'text' ? [part.text] : []))
-      const mine = (m: any) =>
-        m.role === 'user' && texts(m).some((text) => !/^\[|<system-/.test(text))
+      const machine = /^\[|<system-|while you were working/
+      const mine = (m: any) => m.role === 'user' && texts(m).some((text) => !machine.test(text))
       const from = asked.messages.findLastIndex(mine)
       const said =
-        from < 0 ? '' : texts(asked.messages[from]).findLast((text) => !/^\[|<system-/.test(text))!
+        from < 0 ? '' : texts(asked.messages[from]).findLast((text) => !machine.test(text))!
       const done = asked.messages.slice(from + 1).filter((m: any) => m.role === 'assistant').length
       const script = Object.entries(scripts).find(([word]) => said.includes(word))?.[1]
       const step = script?.filter((step) => !('wait' in step))[done]
@@ -146,8 +148,8 @@ const brief = (said: FromAdapter) =>
     ? `${said.kind} ${said.name ? said.name + ' ' : ''}${said.state ?? said.text}`
     : said.do === 'chat.state'
       ? said.status
-      : said.do === 'chat.join'
-        ? 'join'
+      : said.do === 'chat.join' || said.do === 'chat.left'
+        ? said.do.slice(5)
         : `${said.do.slice(5)} ${said.how}`
 type Ask = { request: Request; gone: boolean; answer: (answer: object) => void }
 // Of what was told, only what is read in a chat.
@@ -166,6 +168,7 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
   mkdirSync(work)
   const told: FromAdapter[] = []
   const asks: Ask[] = []
+  const acts: unknown[] = []
   let adapter: LocalPeer | undefined
   let taken = 0
   let mark = 0
@@ -177,7 +180,7 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
         return void told.push(fromAdapter.parse(message))
       }
       // The hooks that say whether the agent works have always come here too.
-      if (message.do === 'activity') return void peer.send({ re: id })
+      if (message.do === 'activity') return void (acts.push(message.state), peer.send({ re: id }))
       const ask: Ask = {
         request: request.parse(message),
         gone: false,
@@ -189,11 +192,22 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
   })
   await new Promise<void>((done) => server.listen(join(home, 'h.sock'), done))
   t.after(() => server.close())
+  // Claude Code's agent view leaves processes of its own. What was started for this terminal ends
+  // with it.
+  t.after(() => {
+    for (const pid of readdirSync('/proc'))
+      try {
+        const env = readFileSync(`/proc/${pid}/environ`, 'utf8')
+        if (env.includes(`NODIA_TERMINAL=${home}/h.sock\0`)) process.kill(Number(pid), 'SIGKILL')
+      } catch {}
+  })
   const placed = real ? await sealed(t, home, work, fake) : fakeClaude(home, fake)
   const env = { HOME: home, TERM: 'xterm-256color', LANG: 'C.UTF-8', ...placed, ...more }
-  const start = await claudeStart(env.SHELL, program, join(home, 'runtime'), env)
+  const start = await claudeStart(env.SHELL, program, join(home, 'runtime'), work, env)
   const argv = claudeArgv(env.SHELL, program, start)
-  const command = `stty rows 40 cols 100 && exec ${argv.map(quote).join(' ')}`
+  // The host writes down which terminal it made, beside its socket.
+  const made = `tty > ${quote(join(home, 'h.tty'))} && stty rows 40 cols 100`
+  const command = `${made} && exec ${argv.map(quote).join(' ')}`
   const child = spawn('script', ['-qfec', command, '/dev/null'], {
     cwd: work,
     env: { ...env, NODIA_TERMINAL: join(home, 'h.sock') },
@@ -213,6 +227,7 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
     )
   const c = {
     work,
+    acts,
     start,
     argv,
     told,
@@ -228,6 +243,8 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
     },
     order: (order: ToAdapter) => adapter!.send(order),
     hangUp: () => adapter!.socket.destroy(),
+    // Whether the bridge has gone by itself.
+    left: () => adapter!.socket.destroyed,
     until,
     // A request is on the screen, and takes keys.
     async drawn() {
@@ -274,7 +291,10 @@ test('a message from a phone is the prompt of its person, whole and as plain tex
   c.type('a draft')
   c.order({ chat: 'submit', send: id(1), text: 'two\nlines' })
   const first = await c.turned()
-  assert.ok(first.includes('sent started'), String(first))
+  // Its prompt is told before it is said to have begun. By that the host knows it from one that
+  // somebody typed at the computer.
+  const begun = first.indexOf('sent started')
+  assert.ok(first.indexOf('person two\nlines') < begun && begun > 0, String(first))
   assert.equal(spoken(first), 'person two\nlines,agent You said: lines')
   assert.ok(c.shows('Prompt from the nodia plugin'))
   // It would run a command as the person. Claude Code refuses that, and the mod has to live with
@@ -438,6 +458,53 @@ test('nothing runs between a turn and a prompt that waited for it at the compute
   assert.equal(String(c.heard().slice(-8)), after)
 })
 
+test('what is typed while a tool runs is in the chat where the agent is handed it', async (t) => {
+  const c = await open(t)
+  await c.say('do-long')
+  await c.until(() => c.heard().includes('tool Bash running'))
+  await sleep(real ? 800 : 100)
+  // Claude Code queues it, and hands it to the agent with the tool's result, in the same turn.
+  await c.say('and the tests?')
+  const said = spoken(await c.turned())
+  assert.equal(said, `person do-long,tool Bash running,tool done,person and the tests?,${finished}`)
+})
+
+test('a session in the background has no part in the chat, and says that it has the screen', async (t) => {
+  const c = await open(t)
+  const hooks = c.acts.length
+  // Claude Code's agent view. From here on it runs sessions in the background: each another process
+  // on another terminal, started with this terminal's settings, its mod and its socket.
+  c.type('\u001b[D')
+  await c.until(() => c.heard().includes('left'), 30_000)
+  // A task for a session of its own. Its hooks say that it works, and then it has to be allowed.
+  // No phone is asked for that.
+  await sleep(real ? 2500 : 100)
+  await c.say('do-bash')
+  const worked = () => c.acts.slice(hooks).filter((state) => state === 'active').length >= 2
+  await c.until(worked, 30_000)
+  // Back from the view the screen holds such a session too, and not the one that has the chat.
+  c.type('\u001b')
+  await sleep(real ? 1500 : 50)
+  await c.say('still here')
+  await c.until(() => c.shows('You said: still here'), 30_000)
+  await sleep(real ? 3000 : 500)
+  assert.deepEqual(
+    [[...new Set(c.heard())], c.asks, c.left()],
+    [['join', 'idle', 'left'], [], false]
+  )
+})
+
+test('a claude that a tool of the session starts has no part in the chat', async (t) => {
+  const c = await open(t)
+  await c.say('do-nested')
+  ;(await c.asked()).answer({ is: 'allow' })
+  await c.turned()
+  // It ran, with this terminal's socket in its environment, and without the mod and the hooks.
+  assert.match(readFileSync(join(c.work, 'nested'), 'utf8'), /You said: hello/)
+  const others = c.heard().filter((said) => said === 'join' || said === 'left')
+  assert.deepEqual([others, c.asks.length], [['join'], 1])
+})
+
 test('a stop during a request ends the request with it', async (t) => {
   const c = await open(t)
   await c.say('do-bash')
@@ -497,6 +564,9 @@ test('another conversation in the same terminal is another chat', async (t) => {
   }
   await c.until(() => joins().length === 3)
   assert.equal(new Set(joins()).size, 3)
+  // Only the one that was resumed has a beginning that was never told.
+  const lost = c.told.flatMap((said) => (said.do === 'chat.join' ? [said.lost] : []))
+  assert.deepEqual(lost, [undefined, undefined, true])
   await c.say('third')
   assert.equal(spoken(await c.turned()), 'person third,agent You said: third')
 })
@@ -534,6 +604,13 @@ test('a bridge that is gone is not started again, and Claude Code goes on', asyn
     await c.until(() => c.shows('You said: ' + text))
   }
   assert.deepEqual(c.heard(), ['join', 'idle'])
+  if (real) return
+  // A bridge whose pipe takes no more is closed, so that the host hears that nothing follows.
+  const deaf = await open(t, { deaf: 2 })
+  await deaf.say('three')
+  await deaf.until(() => deaf.shows('You said: three'))
+  await deaf.until(() => deaf.left())
+  assert.equal(String(deaf.heard().slice(0, 2)), 'join,idle')
 })
 
 test('what the agent says in a way nobody knows is a note', { skip: !!real }, async (t) => {
@@ -562,36 +639,42 @@ const before = ({ argv }: { argv: string[] }) => {
   assert.equal(String(Object.keys(hooksOf(argv))), hooksBefore)
 }
 
-test('an older or unreadable claude is started exactly as before', { skip: !!real }, async (t) => {
-  // Older than the first that knows the flag: it would stop at it.
-  const old = await open(t, { version: '2.1.338' })
-  assert.deepEqual(old.start, { chat: { why: 'old' } })
-  before(old)
-  await old.until(() => old.shows('Claude Code v2.1.338'))
-  await old.say('hello')
-  await old.until(() => old.shows('You said: hello'))
-  assert.deepEqual(old.told, [])
-  const odd = await open(t, { version: 'nonsense' })
-  assert.deepEqual(odd.start, {})
-  before(odd)
-  await odd.until(() => odd.shows('Claude Code vnonsense'))
-  // A wrapper that drops what it is given, and runs on: asked for two seconds, and ended after
-  // them.
-  const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
-  t.after(() => sweep(home))
-  const env = { HOME: home, ...fakeClaude(home) }
-  const nap = `sleep 60.${process.pid}`
-  writeFileSync(join(home, 'bin', 'claude'), `#!/bin/sh\necho 2.1.358\n${nap}\n`)
-  assert.deepEqual(await claudeStart(env.SHELL, program, join(home, 'runtime'), env), {})
-  assert.throws(() => execFileSync('pgrep', ['-f', nap]))
-  assert.ok(!existsSync(join(home, 'runtime')))
-})
+test(
+  'a claude that cannot have the mod is started exactly as before',
+  { skip: !!real },
+  async (t) => {
+    // Older than the first that knows the flag, one whose version nobody can read, and one whose
+    // organisation allows no mod from a folder: each would stop at the flag, or might.
+    for (const [fake, why] of [
+      [{ version: '2.1.338' }, 'old'],
+      [{ version: 'nonsense' }, 'off'],
+      [{ sideload: false }, 'off']
+    ] as const) {
+      const c = await open(t, fake)
+      assert.deepEqual(c.start, { chat: { why } })
+      before(c)
+      await c.until(() => c.shows('Claude Code v'))
+      await c.say('hello')
+      await c.until(() => c.shows('You said: hello'))
+      assert.deepEqual(c.told, [])
+    }
+    // A wrapper that drops what it is given, and runs on: it is given two seconds, and ended.
+    const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
+    t.after(() => sweep(home))
+    const env = { HOME: home, ...fakeClaude(home) }
+    const nap = `sleep 60.${process.pid}`
+    writeFileSync(join(home, 'bin', 'claude'), `#!/bin/sh\necho '2.1.358 (Claude Code)'\n${nap}\n`)
+    const start = await claudeStart(env.SHELL, program, join(home, 'runtime'), home, env)
+    assert.deepEqual(start, { chat: { why: 'off' } })
+    assert.throws(() => execFileSync('pgrep', ['-f', nap]))
+  }
+)
 
 test('the chat is planned from the version, and no hook asks where nobody is asked', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
   t.after(() => sweep(home))
   const started = (version: string, more: object = {}) =>
-    claudeStart(fakeClaude(home, { version }).SHELL, program, join(home, 'runtime'), {
+    claudeStart(fakeClaude(home, { version }).SHELL, program, join(home, 'runtime'), home, {
       HOME: home,
       ...fakeClaude(home, { version }),
       ...more
@@ -616,6 +699,22 @@ test('the chat is planned from the version, and no hook asks where nobody is ask
   assert.equal(String(Object.keys(hooksOf(claudeArgv(shell, program, unasked)))), hooksBefore)
   // Set to nothing, it is not set.
   assert.equal((await started('2.1.358', { [skipped]: '' })).asks, true)
+
+  // Asked in the project's folder, where a version manager may choose another one. And answered
+  // when the version is there: a login profile may leave something running that never ends.
+  const project = join(home, 'project')
+  mkdirSync(project)
+  writeFileSync(join(project, 'pinned'), '')
+  const nap = `sleep 61.${process.pid}`
+  const env = { HOME: home, ...fakeClaude(home) }
+  const pinned = `#!/bin/sh\n${nap} &\n[ -e pinned ] && echo 2.1.100 || echo 2.1.358\n`
+  writeFileSync(join(home, 'bin', 'claude'), pinned)
+  const began = Date.now()
+  const dir = join(home, 'runtime')
+  assert.deepEqual(await claudeStart(shell, program, dir, project, env), { chat: { why: 'old' } })
+  assert.deepEqual((await claudeStart(shell, program, dir, home, env)).chat, {})
+  assert.ok(Date.now() - began < 1500, `${Date.now() - began} ms`)
+  assert.throws(() => execFileSync('pgrep', ['-f', nap]))
 })
 
 test('the mod is written once, whole and private, and never where the code is', async (t) => {
@@ -623,7 +722,7 @@ test('the mod is written once, whole and private, and never where the code is', 
   t.after(() => sweep(home))
   const env = { HOME: home, ...fakeClaude(home) }
   const dir = join(home, 'runtime')
-  const { mod } = await claudeStart(env.SHELL, program, dir, env)
+  const { mod } = await claudeStart(env.SHELL, program, dir, home, env)
   assert.match(mod!, new RegExp(`^${dir}/mods/[0-9a-f]{16}$`))
   const files = readdirSync(mod!, { recursive: true, withFileTypes: true })
   const modes = files.map(
@@ -644,13 +743,67 @@ test('the mod is written once, whole and private, and never where the code is', 
     files.map((file) => statSync(join(file.parentPath, file.name), { bigint: true }).mtimeNs)
   const written = stamp()
   await sleep(20)
-  assert.equal((await claudeStart(env.SHELL, program, dir, env)).mod, mod)
+  assert.equal((await claudeStart(env.SHELL, program, dir, home, env)).mod, mod)
   assert.deepEqual(stamp(), written)
   assert.ok(existsSync(types))
   assert.deepEqual(readdirSync(join(dir, 'mods')), [basename(mod!)])
   // Another runtime is another mod, beside the one that is in use.
-  assert.notEqual((await claudeStart(env.SHELL, program + '.next', dir, env)).mod, mod)
+  assert.notEqual((await claudeStart(env.SHELL, program + '.next', dir, home, env)).mod, mod)
   assert.deepEqual(readdirSync(join(source, 'hooks')).sort(), ['hooks.json', 'register.js'])
+
+  // A disk that is full before the last file: no folder of that name, nothing left, and no chat.
+  const write = fs.writeFileSync
+  const mended = () => ((fs.writeFileSync = write), syncBuiltinESMExports())
+  fs.writeFileSync = ((file, ...rest) => {
+    if (String(file).endsWith('register.js')) throw new Error('ENOSPC')
+    return write(file, ...rest)
+  }) as typeof write
+  syncBuiltinESMExports()
+  t.after(mended)
+  const full = join(home, 'full')
+  assert.deepEqual(await claudeStart(env.SHELL, program, full, home, env), { chat: { why: 'off' } })
+  assert.deepEqual(readdirSync(join(full, 'mods')), [])
+  mended()
+  const then = await claudeStart(env.SHELL, program, full, home, env)
+  assert.equal(then.mod, join(full, 'mods', basename(mod!)))
+})
+
+test('a row that is too large still says whose it is and which call it ends', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
+  t.after(() => sweep(home))
+  const env = { HOME: home, ...fakeClaude(home) }
+  const { mod } = await claudeStart(env.SHELL, program, join(home, 'runtime'), home, env)
+  const raise = await modsIn([mod!])
+  const sent: string[] = []
+  const $ = {
+    session: { id: async () => 's' },
+    process: {
+      open: async () => ({ token: 't' }),
+      send: async ({ text }: { text: string }) => void sent.push(text),
+      read: () => new Promise<never>(() => {})
+    }
+  }
+  await raise('session.start', $, {}, (e) => e)
+  await sleep(10)
+  const much = Array.from({ length: 40 }, () => 'x'.repeat(60_000))
+  const large = async (door: string, content: object[], more: object = {}) => {
+    const message = { type: 'user', content }
+    const origin = { kind: 'composer' }
+    await raise('session.append', $, { door, message, origin, uuid: 'u1', ...more }, (e) => e)
+    const line = sent.at(-1)!
+    return told(JSON.parse(line), { swaps: 0, queued: [] }).map(({ do: _do, ...rest }) => rest)
+  }
+  const result = { type: 'tool_result', tool_use_id: 't1', content: much, is_error: true }
+  const failed = { key: 't1', kind: 'tool', state: 'failed', output: '', cut: true }
+  assert.deepEqual(await large('tool-result', [result]), [failed])
+  assert.ok(sent.at(-1)!.length < 1000)
+  const texts = much.map((text) => ({ type: 'text', text }))
+  const notes = await large('prompt', texts)
+  assert.equal(notes.length, 40)
+  assert.partialDeepStrictEqual(notes[0], { key: 'u1:0', kind: 'note' })
+  // A helper's, and a machine's.
+  assert.deepEqual(await large('response', texts, { agentId: 'a1' }), [])
+  assert.deepEqual(await large('prompt', texts, { origin: { kind: 'task-notification' } }), [])
 })
 
 test('the mod passes every event on at once and unchanged, whatever its bridge does', async (t) => {
@@ -661,7 +814,7 @@ test('the mod passes every event on at once and unchanged, whatever its bridge d
   const soon = <T>(task: Promise<T>) =>
     Promise.race([task, sleep(2000).then(() => assert.fail('The mod made Claude Code wait'))])
   // A bridge that takes nothing and says nothing: whatever is written to it never arrives.
-  const { mod } = await claudeStart(env.SHELL, program + '.slow', join(home, 'runtime'), env)
+  const { mod } = await claudeStart(env.SHELL, program + '.slow', join(home, 'runtime'), home, env)
   const raise = await modsIn([mod!])
   const sent: string[] = []
   let opened = 0

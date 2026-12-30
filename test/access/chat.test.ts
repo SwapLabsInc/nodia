@@ -438,13 +438,15 @@ test('a request stays only as long as the agent waits for it', async (t) => {
   await state('waiting')
   await answer((await open('four')).ask, { is: 'allow' })
   assert.deepEqual([(await third).answer, (await fourth).answer], [{ is: 'deny' }, { is: 'allow' }])
-  // A request whose wait never comes is left to the computer after a moment.
+  // A request whose wait never comes is one that the agent's own settings answer. It is never
+  // shown, so no phone can allow what they refuse, and it is left to the computer soon.
   await state('working', 't1')
-  const alone = asks('alone')
   const began = Date.now()
-  await open('alone')
+  const alone = asks('alone')
+  await pause(100)
+  assert.equal(await shown(), undefined)
   assert.deepEqual((await alone).answer, { is: 'none' })
-  assert.ok(Date.now() - began < 5_000, `${Date.now() - began} ms`)
+  assert.ok(Date.now() - began < 1_000, `${Date.now() - began} ms`)
 
   // Another conversation, or nobody who speaks for the agent, leaves nothing open for a moment.
   await state('waiting')
@@ -467,7 +469,8 @@ test('a message that waits goes out when the agent is idle, and never once it wa
   const page = () => read(p, at)
   const [first, second, third, fourth, fifth, sixth, seventh] = Array.from({ length: 7 }, id)
 
-  // The agent asks something before it has said what it is doing. It is not idle, then.
+  // The agent waits for an answer before it has said what it is doing. It is not idle, then.
+  await state('waiting')
   const early = asks('ls')
   await open('ls')
   assert.deepEqual(await send('And add a test.', first), { state: 'waiting', duplicate: false })
@@ -635,6 +638,15 @@ test('after the conversation is cleared the one before is refused, and an adapte
     after.entries.map((e) => [e.entry, e.text]),
     [[1, 'After.']]
   )
+  // `/resume`: a conversation that began before anything of it was told here.
+  await newer.says({ do: 'chat.join', session: 's0', lost: true })
+  const resumed = await read(p, at)
+  assert.deepEqual(
+    [cleared.lost, after.lost, resumed.lost, resumed.entries],
+    [false, false, true, []]
+  )
+  await newer.says({ do: 'chat.join', session: 's1.3' })
+  assert.equal((await read(p, at)).lost, false)
   // Whoever keeps talking out of turn is hung up on.
   for (let i = 0; i < 4; i++) void agent.says({ do: 'chat.state', status: 'idle' }).catch(() => {})
   await eventually(() => agent.peer.socket.destroyed)
@@ -667,6 +679,14 @@ test('where there is no chat the reply says why, and the terminals are as they w
   assert.deepEqual(await reason(quiet), ['none', 'trust', undefined, 0])
   await w.speaker(quiet).says({ do: 'chat.join', session: 's1' })
   assert.deepEqual((await reason(quiet)).slice(0, 2), ['idle', undefined])
+  // An agent whose own hooks run is past that question. When nothing speaks for it then, its mods
+  // are switched off.
+  const off = await w.terminal({}, { NODIA_TEST_CHAT_MS: '300' })
+  await w.speaker(off).peer.ask({ do: 'activity', state: 'idle' })
+  await eventually(async () => (await reason(off))[1] === 'off')
+  assert.deepEqual(await reason(off), ['none', 'off', undefined, 0])
+  await w.speaker(off).says({ do: 'chat.join', session: 's1' })
+  assert.deepEqual((await reason(off)).slice(0, 2), ['idle', undefined])
 
   // The host of a terminal from before the chat: it knows its terminal and refuses the rest.
   const before = { terminal: 'tm-' + id(), life: 'lf-' + id() }
@@ -701,7 +721,7 @@ test('where there is no chat the reply says why, and the terminals are as they w
   const listed = await p.channel.call('terminal.list', {})
   assert.deepEqual(
     listed.map((info) => info.terminal).sort(),
-    [shell, old, quiet, before].map((at) => at.terminal).sort()
+    [shell, old, quiet, off, before].map((at) => at.terminal).sort()
   )
   // A host that takes too long to answer may well be running. Nothing is said of its chat then,
   // and least of all that it has ended.
@@ -783,6 +803,73 @@ test('what is not confirmed in time is not waited for, and an agent that no long
   void slow.asks('two').catch(() => {})
   await pause(1_000)
   assert.equal((await read(slow.p, slow.at)).ask?.body, 'two')
+})
+
+test('a session that has left the screen has no chat until its person types into it again', async (t) => {
+  const { w, p, at, agent, about, state, ended, send, asks, open } = await talking(t)
+  const says = (key: string, kind: 'person' | 'agent', text: string) =>
+    agent.says({ do: 'chat.entry', key, kind, text })
+  const why = async () => (await read(p, at)).why
+  await state('working', 't1')
+  await says('a', 'agent', 'Before.')
+  await state('waiting')
+  const request = asks('ls')
+  await open('ls')
+  const waited = id()
+  assert.deepEqual(await send('Later.', waited), { state: 'waiting', duplicate: false })
+
+  // Claude Code's agent view was opened: a session that it runs in the background says so over a
+  // connection of its own, and is gone. What is on the screen now is not this conversation.
+  await w.speaker(at).says({ do: 'chat.left' })
+  assert.deepEqual((await request).answer, { is: 'none' })
+  const left = await read(p, at)
+  assert.deepEqual(
+    [left.status, left.why, left.ask, left.waiting?.text, left.entries.map((e) => e.text)],
+    ['idle', 'stopped', undefined, 'Later.', ['Before.']]
+  )
+  await assert.rejects(send('Hello?'), code('unavailable'))
+  await assert.rejects(p.channel.call('chat.stop', { ...about, turn: 't1' }), code('unavailable'))
+  // Its agent goes on where nobody sees it. No phone is asked for it, and nothing is sent to it.
+  const began = Date.now()
+  assert.deepEqual((await asks('rm')).answer, { is: 'none' })
+  assert.ok(Date.now() - began < 250, `${Date.now() - began} ms`)
+  await says('b', 'agent', 'Still.')
+  await ended('t1')
+  await state('idle')
+  await pause(calm + 150)
+  const still = await read(p, at)
+  assert.deepEqual(
+    [still.why, still.waiting?.text, still.entries.length, agent.all('submit').length],
+    ['stopped', 'Later.', 2, 0]
+  )
+
+  // Somebody types into it at the computer, so it is on the screen again. The chat goes on, and
+  // the message that waited goes out when the agent is idle.
+  await state('working', 't2')
+  await says('c', 'person', 'Back.')
+  const back = await read(p, at)
+  assert.deepEqual([back.status, back.why, back.chat], ['working', undefined, about.chat])
+  await ended('t2')
+  await state('idle')
+  assert.equal((await agent.hears('submit')).send, waited)
+
+  // The agent has that message and has not begun it when the view is opened again. Its prompt is
+  // not somebody at the computer, and it is stopped as soon as it begins where nobody sees it.
+  await w.speaker(at).says({ do: 'chat.left' })
+  await state('working', 't3')
+  await says('d', 'person', 'Later.')
+  assert.equal(await why(), 'stopped')
+  await agent.says({ do: 'chat.sent', send: waited, how: 'started' })
+  assert.equal((await agent.hears('abort')).turn, 't3')
+  assert.equal(await why(), 'stopped')
+  // Another conversation of the first process is on the screen as well.
+  await agent.says({ do: 'chat.join', session: 's2' })
+  assert.equal(await why(), undefined)
+  // And a program that has ended has ended, wherever its sessions were.
+  await w.speaker(at).says({ do: 'chat.left' })
+  w.end(at)
+  await eventually(async () => (await read(p, at)).status === 'ended')
+  assert.equal(await why(), undefined)
 })
 
 test('a phone that may only list sees nothing of a chat, and one that loses its access is told and sends nothing more', async (t) => {
