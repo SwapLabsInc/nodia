@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { connect as dial } from 'node:net'
+import { createServer as createHttp } from 'node:http'
+import { connect as dial, type AddressInfo } from 'node:net'
 import { test } from 'node:test'
 import { accept, connect } from '../../src/access/protocol/channel'
 import { random, text, toBase64, utf8 } from '../../src/access/protocol/bytes'
@@ -562,4 +563,54 @@ test('a visitor that is turned away costs the relay nothing, whatever it does ne
   ])
   closed = true
   assert.equal(stopped, true)
+})
+
+test('a server that answers without end is given up on before it fills memory', async (t) => {
+  const who = await actor()
+  const net = await network([])
+  // Refuses the upgrade like a network that blocks it, then never finishes one of its replies.
+  async function endless(path: string) {
+    let sent = 0
+    const chunk = Buffer.alloc(256 * 1024, 0x20)
+    const server = createHttp((request, response) => {
+      request.resume()
+      response.writeHead(200, { 'content-type': 'application/json' })
+      if (request.url !== path) return void response.end('{"session":"s"}')
+      response.on('error', () => {})
+      // Enough to tell a reader that stops from one that does not, and no danger to this machine.
+      const more = () => {
+        while (sent < 64 * 1024 * 1024 && !response.destroyed && response.write(chunk))
+          sent += chunk.length
+        sent += chunk.length
+      }
+      response.on('drain', more)
+      more()
+    })
+    server.on('upgrade', (_request, socket) => {
+      socket.on('error', () => {})
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nconnection: close\r\n\r\n', () =>
+        socket.destroy()
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`, sent: () => sent }
+  }
+  for (const path of ['/v1/session', '/v1/poll']) {
+    const server = await endless(path)
+    const started = Date.now()
+    await assert.rejects(
+      connectRelay({
+        url: server.url,
+        identity: who.me,
+        ticket: await net.ticket(who.me.key, 'device')
+      }),
+      code('unavailable')
+    )
+    assert.ok(Date.now() - started < 3000, `${path} took ${Date.now() - started} ms`)
+    assert.ok(server.sent() < 8 * 1024 * 1024, `${path} sent ${server.sent()} bytes`)
+  }
 })

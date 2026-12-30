@@ -1,4 +1,4 @@
-import { fromBase64, toBase64, type Bytes } from './bytes'
+import { concat, fromBase64, text, toBase64, type Bytes } from './bytes'
 import type { Identity } from './keys'
 import { limits } from './limits'
 import { Pipe } from './pipe'
@@ -34,6 +34,28 @@ export type RelayOptions = {
   signal?: AbortSignal
   // Hosts only. The relay's claim about a role is a hint. The channel proves who is calling.
   incoming?: (pipe: Pipe, role: string) => void
+}
+
+// The most a relay puts in one reply: a batch of frames of half this size, a third larger on the way.
+const replyBytes = 1024 * 1024
+
+// Reads a reply, and gives up on one that is larger than any relay sends before it can fill this
+// device's memory. Whoever answers at an address is not always a relay that means well.
+async function limited(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (reader) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.length
+    if (size > replyBytes) {
+      void reader.cancel().catch(() => {})
+      throw new AccessFault('invalid', 'Unsupported relay')
+    }
+    chunks.push(value)
+  }
+  return JSON.parse(text(concat(...chunks)))
 }
 
 async function websocket(url: string, sink: Sink, signal: AbortSignal): Promise<Transport> {
@@ -82,9 +104,11 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
       referrerPolicy: 'no-referrer',
       signal: AbortSignal.any([ended.signal, AbortSignal.timeout(timeoutMs)])
     })
+    // A refusal is not read at all, and not left open either.
+    if (!response.ok) void response.body?.cancel().catch(() => {})
     if (response.status === 410 || response.status === 401) throw new AccessFault('expired')
     if (!response.ok) throw new Error('HTTP ' + response.status)
-    return (await response.json()) as { session?: string; cursor?: number; frames?: Encoded[] }
+    return (await limited(response)) as { session?: string; cursor?: number; frames?: Encoded[] }
   }
   type Encoded = { t: string } | { b: string }
   async function repeat<T>(task: () => Promise<T>) {
@@ -199,6 +223,8 @@ export class RelayLink {
   readonly sink: Sink = {
     frame: (frame) => {
       this.lastHeard = Date.now()
+      // Larger than anything a relay says or forwards, over either transport.
+      if (frame.length > limits.frameBytes + 64) return this.close('protocol')
       try {
         if (typeof frame === 'string') this.control(fromRelay.parse(JSON.parse(frame)))
         else {
