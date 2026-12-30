@@ -4,9 +4,11 @@ import { connectRelay, type RelayLink } from '../protocol/relay-client'
 import { AccessFault, directly } from '../protocol/schema'
 import type { Replica } from './replica'
 
-// One round may take this long however many siblings are paused, and one sibling this long of it.
+// One round may take this long however many siblings are paused, one sibling this long of it, and
+// reaching a sibling's address this long of that.
 const roundMs = 15_000
 const attemptMs = 5000
+const dialMs = 2500
 const together = 3
 
 type Opened = { pipe: Pipe; close: () => void }
@@ -17,6 +19,25 @@ const shuffled = <T>(items: T[]) =>
     .map((item) => ({ item, order: Math.random() }))
     .sort((a, b) => a.order - b.order)
     .map(({ item }) => item)
+
+// Fires after `ms`, or as soon as `parent` does. It keeps a timer of its own, because a timeout
+// combined through `AbortSignal.any` has been seen never to fire (nodejs/node#57736).
+function limit(ms: number, parent: AbortSignal) {
+  const control = new AbortController()
+  const stop = () => control.abort()
+  const timer = setTimeout(stop, ms)
+  if (parent.aborted) stop()
+  else parent.addEventListener('abort', stop, { once: true })
+  return {
+    signal: control.signal,
+    // Lets go of the timer, and ends whatever was still under way inside.
+    end() {
+      clearTimeout(timer)
+      parent.removeEventListener('abort', stop)
+      stop()
+    }
+  }
+}
 
 // Stops waiting when `signal` fires. What arrives after that is handed to `discard`.
 async function within<T>(signal: AbortSignal, task: Promise<T>, discard?: (late: T) => void) {
@@ -37,7 +58,15 @@ async function dial(replica: Replica, url: string, peer: string, signal: AbortSi
   const [route] = directly(replica.mine?.routes ?? [], url)
   if (!route) throw new AccessFault('unavailable')
   const { relay, ticket, denials } = route
-  const link = await connectRelay({ url: relay, identity: replica.me, ticket, denials, signal })
+  // A sibling that is there answers quickly. One that is paused must not use up the whole attempt.
+  const reaching = limit(dialMs, signal)
+  const link = await connectRelay({
+    url: relay,
+    identity: replica.me,
+    ticket,
+    denials,
+    signal: reaching.signal
+  }).finally(() => reaching.end())
   const close = () => link.close()
   // Closing the link is what ends a wait for the circuit.
   signal.addEventListener('abort', close, { once: true })
@@ -125,24 +154,28 @@ export async function compareWithSiblings(
   stored: () => void
 ) {
   if (!replica.current || replica.retired) return
-  const round = AbortSignal.any([cancel, AbortSignal.timeout(roundMs)])
-  const each = () => AbortSignal.any([round, AbortSignal.timeout(attemptMs)])
-  const queue = await ways(replica, links, each())
-  await Promise.all(
-    Array.from({ length: together }, async () => {
-      while (queue.length && !round.aborted) {
-        const way = queue.shift()!
-        const done = new AbortController()
-        try {
-          await compare(replica, way, AbortSignal.any([each(), done.signal]), stored)
-          return
-        } catch {
-          /* The next one may answer. */
-        } finally {
-          // Ends whatever was still dialling another address of the same sibling.
-          done.abort()
+  const round = limit(roundMs, cancel)
+  try {
+    const listing = limit(attemptMs, round.signal)
+    const queue = await ways(replica, links, listing.signal).finally(() => listing.end())
+    await Promise.all(
+      Array.from({ length: together }, async () => {
+        while (queue.length && !round.signal.aborted) {
+          const way = queue.shift()!
+          const attempt = limit(attemptMs, round.signal)
+          try {
+            await compare(replica, way, attempt.signal, stored)
+            return
+          } catch {
+            /* The next one may answer. */
+          } finally {
+            // Also ends whatever was still dialling another address of the same sibling.
+            attempt.end()
+          }
         }
-      }
-    })
-  )
+      })
+    )
+  } finally {
+    round.end()
+  }
 }

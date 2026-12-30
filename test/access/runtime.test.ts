@@ -630,9 +630,13 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
   const w = await alone(t, 3)
   // Takes the connection and says nothing, like a machine that was paused a moment ago.
   const held = new Set<Tcp>()
+  let dialled = 0
   const silent = createServer((socket) => {
+    dialled++
     held.add(socket)
     socket.on('error', () => {})
+    // Reading is how it notices that the other side has let go.
+    socket.resume().on('close', () => held.delete(socket))
   }).listen(0, '127.0.0.1')
   await once(silent, 'listening')
   t.after(() => {
@@ -654,8 +658,17 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
     })
     assert.ok(Date.now() - started < 3000, `revision ${revision} took ${Date.now() - started} ms`)
   }
-  assert.ok(held.size > 0)
-  // Nobody stayed connected for this. Each address is left with the runtime it belongs to.
+  // One that was stopped asks when it is started. Nobody has to deliver to it.
+  const [a, b, c] = w.nodes
+  await w.run(c, 'stop')
+  await deliver(a.guest, a.target, await w.snapshot(10, { absent }))
+  await eventually(async () => (await status(b.guest, b.target)).version?.revision === 10)
+  await w.run(c, 'start')
+  await eventually(async () => (await status(c.guest, c.target)).version?.revision === 10)
+  // Nobody stayed connected for this, or is still waiting for the sibling that never answered.
+  // Each address is left with the runtime it belongs to.
+  assert.ok(dialled > 0)
+  await eventually(() => held.size === 0)
   for (const n of w.nodes)
     await eventually(async () => {
       const health = (await (await fetch(n.url + 'healthz')).json()) as { connections: number }

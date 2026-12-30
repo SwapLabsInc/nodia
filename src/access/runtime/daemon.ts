@@ -115,7 +115,9 @@ export async function runDaemon(workspace: string, program: string) {
   // ends the round in progress and starts the next.
   let round: AbortController | undefined
   let again = false
+  let stopping = false
   async function reconcile(urgent = false) {
+    if (stopping) return
     if (round) {
       again = true
       if (urgent) round.abort()
@@ -126,7 +128,7 @@ export async function runDaemon(workspace: string, program: string) {
         again = false
         round = new AbortController()
         await compareWithSiblings(replica, links.live(), round.signal, changed).catch(() => {})
-      } while (again)
+      } while (again && !stopping)
     } finally {
       round = undefined
     }
@@ -212,12 +214,14 @@ export async function runDaemon(workspace: string, program: string) {
   process.once('SIGINT', () => ending.resolve(exits.done))
   const code = await ending.promise
   for (const timer of timers) clearInterval(timer)
+  stopping = true
   round?.abort()
   activity.close()
   for (const session of [...sessions]) session.channel?.close('stopping')
   links.close()
   control.close()
-  await direct?.close()
+  // Whatever a visitor still holds open must not keep this process, and its lock, from going.
+  await Promise.race([direct?.close(), new Promise((resolve) => setTimeout(resolve, 2000))])
   rmSync('control.sock', { force: true })
   rmSync(join(dir, 'daemon.pid'), { force: true })
   return code
