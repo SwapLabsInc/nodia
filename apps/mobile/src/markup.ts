@@ -8,9 +8,10 @@ const written = /(⟨U\+[0-9A-F]{4,6}⟩)/
 export const plain = (text: string): Nodes =>
   text.split(written).map((part, i) => (i % 2 ? h('mark', {}, part) : part))
 
-// Code, bold and links inside a line. Every length has an end, so that no text can keep a phone busy.
+// Code, bold and links inside a line. Every length has an end, and code begins only where a run of
+// one to three backticks does, so that no text can keep a phone busy.
 const marks =
-  /(`+)([^`\n]{1,2000}?)\1|\*\*(?=\S)(.{1,2000}?)\*\*|!?\[([^\]\n]{1,500})\]\(([^)\s]{1,2000})\)/g
+  /(?<!`)(`{1,3})(?!`)([^`\n]{1,2000}?)(?<!`)\1(?!`)|\*\*(?=\S)(.{1,2000}?)\*\*|!?\[([^\]\n]{1,500})\]\(([^)\s]{1,2000})\)/g
 // A link is its words and its address, and nothing that could be pressed.
 function inline(text: string): Nodes {
   const out: Nodes = []
@@ -55,7 +56,18 @@ export function markup(text: string): Nodes {
       // Code that is never closed goes on to the end.
       let end = i + 1
       while (end < lines.length && !lines[end].trim().startsWith(fenced[1])) end++
-      out.push(h('pre', {}, h('code', {}, ...plain(lines.slice(i + 1, end).join('\n')))))
+      // Whatever else stands on the two lines of the fence is text like any other, and is shown:
+      // nothing of a message is left out.
+      const [before, after] = [line, lines[end] ?? ''].map((l) => l.replace(/^\s*[`~]+/, '').trim())
+      out.push(
+        h(
+          'pre',
+          {},
+          before && h('span', { class: 'label' }, ...plain(before + '\n')),
+          h('code', {}, ...plain(lines.slice(i + 1, end).join('\n')))
+        )
+      )
+      if (after) paragraph.push(after)
       i = end
     } else if (rule.test(line)) {
       flush()
