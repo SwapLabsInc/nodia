@@ -13,6 +13,7 @@ import { join } from 'node:path'
 import { after, before, describe, test, type TestContext } from 'node:test'
 import {
   engine,
+  freePort,
   imageOf,
   listening,
   local,
@@ -129,6 +130,28 @@ describe('workspaces', { concurrency: true }, () => {
     assert.notEqual(resumed.code, 0)
     assert.match(resumed.stderr, /nodia shell/)
     await eventually(async () => (await told()) === 'running', 40_000)
+  })
+
+  test('a port from nodia.yaml that another program holds is named, at creation and at a later start', async (t) => {
+    const { pc, undo } = owner(t)
+    const place = local(pc, true)
+    const port = await freePort()
+    const config = `${imageOf(world)}ports: [${port}]\n`
+    const held = async (words: string[], cwd: string, says: RegExp) => {
+      const squatter = await listening(port)
+      undo.push(() => squatter.close())
+      const failed = await pc.nodia(words, { cwd })
+      await new Promise((resolve) => squatter.close(resolve))
+      assert.notEqual(failed.code, 0)
+      assert.match(failed.stderr, says)
+    }
+    const early = pc.project('early')
+    writeFileSync(join(early, 'nodia.yaml'), 'version: 1\n' + config)
+    const named = new RegExp(`Port ${port} from nodia\\.yaml is in use`)
+    await held(['up', '--name', 'early', '--trust'], early, named)
+    const { container } = await up(place, 'shop', config)
+    place.docker('stop', '-t', '1', container)
+    await held(['resume', '--name', 'shop'], pc.root, new RegExp(`Port ${port} belongs to this`))
   })
 
   test(

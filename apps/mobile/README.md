@@ -172,7 +172,8 @@ If the app is open in another tab at that moment, that tab goes on with the old 
 has something to store. It then finds the new connection stored, writes nothing and loads it.
 
 A new version installs in the background and takes over on the next launch or when you tap Update.
-"Check for an update" in Settings asks the host at once.
+The app looks for one when it loads, and at most once a day when you return to it. "Check for an
+update" in Settings asks the host at once.
 
 An invitation link that is opened while the app is still starting is asked about as soon as it has
 started, like one that it was opened with.

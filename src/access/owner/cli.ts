@@ -42,6 +42,13 @@ type Input<M, R = AccessRequest> = R extends { method: infer X }
   : never
 const call = <M extends AccessRequest['method']>(request: { method: M } & Input<M>) =>
   access(request as unknown as AccessRequest) as Promise<AccessResult<M>>
+const readable = () => {
+  try {
+    return Boolean(read())
+  } catch {
+    return false
+  }
+}
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const date = (time: number) => new Date(time).toLocaleString()
 
@@ -261,6 +268,17 @@ async function manage(args: string[]) {
         throw new Error(
           'This forgets every phone and creates a new network. Pass --confirm, then pair again.'
         )
+      // Its leases would stay, with nothing left here that could end them.
+      if (delegations().length) {
+        if (readable())
+          throw new Error(
+            'Remove the lifecycle authority first with nodia access authority remove.'
+          )
+        // Without the records it cannot be removed either, and a reset is the only way out.
+        for (const { instance } of delegations()) refreshLocal(instance)
+        await changeDelegations(() => [])
+        console.log('The lifecycle authority is forgotten here. Stop it where it runs.')
+      }
       if (configured()) {
         // First every phone is revoked, and every workspace that can be reached hears of it. What
         // follows can fail half way or leave something behind, and then no phone uses it.

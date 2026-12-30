@@ -93,6 +93,8 @@ come to compare directories (never listed, never forwarded to), and pairing mail
   is making something. That can take several minutes. It tries each address once, says how many stayed, and
   forgets them. A workspace that could not be reached may let a phone in for up to its access window. When
   a pairing does not end, reset stops and says so. The phones are revoked by then, and the records stay.
+  While a lifecycle authority still holds leases, reset refuses and asks you to remove it first, unless
+  the records cannot be read. Then it forgets the authority, which you have to stop where it runs.
 - Nodia changes only what it made. A port that already serves something else is refused.
 - All Luxor VMs also share one **home** address, at the newest running one that paired phones see, so that
   a phone that knows only paused VMs still finds the list. It is announced only while Luxor keeps its name the same.

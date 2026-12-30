@@ -87,6 +87,16 @@ function fill(body: HTMLElement, ...parts: Part[]) {
   body.replaceChildren(...(parts.filter(Boolean) as Node[]))
   if (lost) root.querySelector('h1')?.focus({ preventScroll: true })
 }
+// Code that is fetched when it is first needed. Where it cannot be, the screen says so and what
+// waited for it goes on waiting, instead of a line that says "Connecting…" for ever.
+const part = <T>(loading: Promise<T>, line: HTMLElement) =>
+  loading.catch(() => {
+    line.replaceChildren(
+      'This part of the app could not be loaded.',
+      button('Load the app again', () => location.reload(), 'quiet')
+    )
+    return new Promise<T>(() => {})
+  })
 const heading = (text: string) => h('h1', { attrs: { tabindex: '-1' } }, text)
 const back = (run: () => void) => press('Back', icon('back'), run, 'round')
 const capsule = (...buttons: Part[]) => h('div', { class: 'capsule' }, ...buttons)
@@ -452,11 +462,12 @@ function standDown() {
   network.rest()
 }
 // Rows on screen are the only ones asked whether they answer, each at its own address. A group
-// that is folded stands for its rows while its heading is on screen.
+// that is folded stands for its rows while its heading is on screen. A search stands for none.
 function watch() {
   if (!watching()) return
   const rows = new Map(directory.view.rows.map((row) => [row.workspace, row]))
-  const seen = [...root.querySelectorAll<HTMLElement>('li[data-workspace]')].flatMap((element) => {
+  const listed = root.querySelectorAll<HTMLElement>('li[data-workspace]:not([hidden])')
+  const seen = [...listed].flatMap((element) => {
     const shown = element.offsetParent ? element : element.closest('section')!
     const { top, bottom } = shown.getBoundingClientRect()
     const row = rows.get(element.dataset.workspace!)
@@ -693,7 +704,10 @@ function facts(row: Row) {
               : usesTailscale(row)
                 ? "Can't reach it. Check that Tailscale is on."
                 : "Can't reach it right now",
-    lastSeen: `Last seen ${seen[observed.value]}, ${ago(observed.at)}`
+    // What the registry says was never read from the machine, and its time is that of creation.
+    lastSeen:
+      `Last seen ${seen[observed.value]}` +
+      (observed.source === 'registry' ? '' : `, ${ago(observed.at)}`)
   }
 }
 const providers = { docker: 'Docker', ssh: 'SSH', luxor: 'Luxor' }
@@ -820,7 +834,7 @@ function list(from?: Row) {
       'div',
       { class: 'newer' },
       h('span', {}, 'A new version of this app is ready.'),
-      button('Update', () => update?.postMessage('activate'), 'quiet')
+      button('Update', activate, 'quiet')
     )
     const section = (id: string, label: string) => {
       const rows = h('ul', { class: 'rows', attrs: { id: 'group-' + id } })
@@ -865,13 +879,13 @@ function list(from?: Row) {
     const search = (on: boolean) => {
       finding.hidden = !on
       if (!on) find.value = query = ''
-      render()
+      current?.()
       if (on) find.focus()
       else searching.focus({ preventScroll: true })
     }
     find.addEventListener('input', () => {
       query = find.value.trim().toLowerCase()
-      render()
+      current?.()
     })
     find.addEventListener('keydown', (event) => event.key === 'Escape' && search(false))
     const searching = press('Search', icon('search'), () => search(finding.hidden))
@@ -1010,14 +1024,13 @@ function list(from?: Row) {
     }
     onOptions(() => current?.(), signal)
     let settle: ReturnType<typeof setTimeout> | undefined
-    addEventListener(
-      'scroll',
-      () => {
-        clearTimeout(settle)
-        settle = setTimeout(watch, 150)
-      },
-      { passive: true, signal }
-    )
+    // Other rows are on screen after scrolling, and after the phone was turned.
+    const moved = () => {
+      clearTimeout(settle)
+      settle = setTimeout(watch, 150)
+    }
+    addEventListener('scroll', moved, { passive: true, signal })
+    addEventListener('resize', moved, { signal })
     signal.addEventListener('abort', () => {
       listAt = scrollY
       clearTimeout(settle)
@@ -1537,7 +1550,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
     document.documentElement.classList.add('in-terminal')
     signal.addEventListener('abort', () => document.documentElement.classList.remove('in-terminal'))
     awake(signal)
-    void import('./terminal-view').then(({ terminalView }) => {
+    void part(import('./terminal-view'), line).then(({ terminalView }) => {
       if (signal.aborted) return
       let state: Status = { kind: 'connecting' }
       let lined = ''
@@ -1863,10 +1876,18 @@ async function checkForUpdate() {
       setTimeout(resolve, 20_000)
       settled()
     })
-  return update || registration.waiting
-    ? { ready: true, text: 'A new version is ready.' }
+  if (update || registration.waiting) return { ready: true, text: 'A new version is ready.' }
+  // Half of a release on the host, or one that is still being fetched, is not the newest version.
+  return arriving?.state === 'redundant' || arriving?.state === 'installing'
+    ? { ready: false, text: 'A new version is on its way. Try again in a few minutes.' }
     : { ready: false, text: 'This is the newest version.' }
 }
+// A later release may have taken the place of the one that was offered, which then hears nothing.
+const activate = () =>
+  void navigator.serviceWorker
+    ?.getRegistration()
+    .catch(() => undefined)
+    .then((registration) => (registration?.waiting ?? update)?.postMessage('activate'))
 function settings() {
   screen(() => {
     const { scopes, until } = directory.view
@@ -1887,7 +1908,7 @@ function settings() {
         version: VERSION,
         disconnect: disconnecting,
         check: checkForUpdate,
-        update: () => update?.postMessage('activate'),
+        update: activate,
         say: (text) => announce(text, true)
       })
     )
@@ -1933,12 +1954,21 @@ function disconnecting() {
 
 // Start ------------------------------------------------------------------------------------------
 
+let updateAskedAt = Date.now()
 function returning() {
   if (!paired) return
   if (document.visibilityState !== 'visible') return standDown()
   // Sockets rarely survive the background, and nothing here relies on them doing so.
   startOver()
   resume?.()
+  // A browser looks for a new version when it loads the app, and an app that stays open is not
+  // loaded again.
+  if (Date.now() < updateAskedAt + 86_400_000) return
+  void navigator.serviceWorker
+    ?.getRegistration()
+    .then((registration) => registration?.update())
+    .then(() => (updateAskedAt = Date.now()))
+    .catch(() => {})
 }
 // The on-screen keyboard covers the page on iOS. Terminals use only what is left visible.
 const fitKeyboard = () =>
