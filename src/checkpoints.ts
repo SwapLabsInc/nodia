@@ -49,9 +49,14 @@ export function saveCatalog(logical: string, data: Catalog) {
   renameSync(tmp, path)
 }
 
-export function lineage(dir: string, name: string, instance: string) {
+// The workspace that a machine belongs to. A machine made by a restore says so in its directory.
+export function logicalOf(dir: string, name: string) {
   const file = join(dir, 'logical')
-  const logical = existsSync(file) ? machine.parse(readFileSync(file, 'utf8')) : name
+  return existsSync(file) ? machine.parse(readFileSync(file, 'utf8')) : name
+}
+
+export function lineage(dir: string, name: string, instance: string) {
+  const logical = logicalOf(dir, name)
   const data = readCatalog(logical)
   const current = data.current === name
   return {

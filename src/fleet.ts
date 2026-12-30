@@ -1,4 +1,4 @@
-import { lineage } from './checkpoints'
+import { lineage, logicalOf } from './checkpoints'
 import { destroyChecked } from './guest'
 import { quote, workspaceId } from './identity'
 import { Fault, failure } from './errors'
@@ -8,9 +8,11 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { text } from 'node:stream/consumers'
+import { z } from 'zod'
 import { credentials } from './auth'
 import { id, localHub } from './hub'
-import { arm, exclusive, hourly, readLease, saveState, policy } from './policy'
+import { arm, bound, exclusive, hourly, readLease, saveState, policy } from './policy'
+import { awayFor } from './power'
 import { reconcile, localRecords, type Candidate } from './recovery'
 import { ensureGitRelay } from './git-relay'
 import { prepare } from './ssh'
@@ -59,48 +61,116 @@ async function building(session: Session) {
     $1 ~ /^(node|bun|pnpm|npm|yarn|go|python3?)$/ && $0 ~ /[[:space:]](build|test|compile|check|tsc)([[:space:]]|$)/ { busy=1 }
     END { exit !busy }'`
     ],
-    { timeoutMs: 5000 }
+    // The guest enforces the first limit. The second one holds when the guest does not answer.
+    { timeoutMs: 5000, signal: AbortSignal.timeout(8000) }
   )
   return result.exitCode === 0
 }
 
+const report = z.object({ active: z.boolean(), inputAt: z.number().optional() })
+
+// Asks the workspace's own runtime when an agent last worked or somebody last typed there. No
+// runtime, an error, a timeout or an answer that makes no sense is "unknown", which is `undefined`
+// like "nothing recent": only a clear answer keeps a machine running.
+async function seenAt(session: Session, dir: string, vm: Candidate) {
+  // Only phone access installs that runtime. Without it nothing new runs in the guest.
+  if (!existsSync(join(root, 'access', 'state.json'))) return
+  try {
+    const result = await session.exec(
+      [
+        'sh',
+        '-c',
+        'exec node "$HOME/.nodia-runtime/$1/runtime.cjs" activity "$1"',
+        'nodia',
+        workspaceId(logicalOf(dir, vm.name))
+      ],
+      { timeoutMs: 5000, signal: AbortSignal.timeout(8000), maxOutputBytes: 4096 }
+    )
+    if (result.exitCode !== 0 || result.status !== 'SUCCEEDED') return
+    const { active, inputAt } = report.parse(JSON.parse(Buffer.from(result.stdout).toString()))
+    const now = Date.now()
+    if (active) return now
+    // The guest's clock is not ours. A time in the future says nothing about the last 15 minutes.
+    if (inputAt !== undefined && inputAt <= now + 60_000) return Math.min(inputAt, now)
+  } catch {
+    // Unknown.
+  }
+}
+
+// Returns what the caller has to report although the lease was kept: a running time that could
+// not be read.
 async function updateLease(session: Session, vm: Candidate, dir: string, req: Request) {
   const box = id(vm.boxId)
-  const previous = readLease(dir, box, session.id)
-  const now = Date.now()
+  let previous = readLease(dir, box, session.id)
+  // An idle deadline further away than one idle interval can only come from a clock that jumped.
+  // It would never pass, and the provider's deadline would be renewed behind it for ever.
+  if (previous && previous.idleAt > Date.now() + policy.idleMs) {
+    previous = { ...previous, idleAt: Date.now() + policy.idleMs }
+    saveState(dir, previous)
+  }
   const active = req.action === 'tick' && req.active.has(key(vm))
   const extend = req.action === 'extend'
   if (extend && (!previous || req.limitAt !== previous.limitAt))
     throw new Error('Runtime limit changed. Refresh before extending.')
-  if (previous && !extend && !active) {
+  let reason: 'refresh' | 'active' | 'extend' | undefined = extend
+    ? 'extend'
+    : active
+      ? 'active'
+      : previous
+        ? undefined
+        : 'refresh'
+  let seen: number | undefined
+  if (previous && !reason) {
+    const now = Date.now()
     const until = Math.min(previous.limitAt, previous.idleAt)
-    if (until <= now) {
-      await localHub().action(box, 'pause')
-      vm.state = 'PAUSED'
-      return
-    }
-    const drift = session.sticky || session.timeoutAt.getTime() > until + 10000
-    if (
-      !drift &&
-      (until - now > 180000 || previous.limitAt === until || !(await building(session)))
-    )
-      return
-    if (drift) {
-      await session.update({ sticky: false, maxDurationMs: Math.max(1, until - Date.now()) })
-      if (session.sticky || Math.abs(session.timeoutAt.getTime() - until) > 10000)
-        throw new Error('Session deadline mismatch')
-      vm.timeoutAt = session.timeoutAt.getTime()
-      return
+    const expired = until <= now
+    // Ask the machine only near its deadline. After this computer was away that deadline can be
+    // long past while an agent or somebody on a phone is still at work there.
+    if (until - now <= 180000) {
+      seen = await seenAt(session, dir, vm)
+      if (seen !== undefined && seen + policy.idleMs > Math.max(until, now)) reason = 'active'
+      // A build defers the idle deadline and never the limit. Not knowing defers nothing.
+      else if (
+        previous.limitAt !== until &&
+        previous.limitAt > now &&
+        (await building(session).catch((error) => {
+          if (expired) return false
+          throw error
+        }))
+      )
+        reason = 'refresh'
+      else if (expired) {
+        try {
+          await localHub().action(box, 'pause')
+        } catch (error) {
+          // The hub could not. The provider still can: this lease is a deadline that has passed.
+          await bound(session, previous, 0).catch(() => {})
+          throw error
+        }
+        vm.state = 'PAUSED'
+        return
+      }
     }
   }
-  const next = await arm(session, box, previous, extend ? 'extend' : active ? 'active' : 'refresh')
-  saveState(dir, next)
+  let away = 0
+  let unreadable: unknown
+  try {
+    away = awayFor(key(vm))
+  } catch (error) {
+    if (!(error instanceof Fault) || error.code !== 'power') throw error
+    // Without a readable choice the lease is the only bound: the shortest one, and never a guess.
+    unreadable = error
+  }
+  if (reason) saveState(dir, await arm(session, box, away, previous, reason, seen))
+  else await bound(session, previous!, away)
   vm.timeoutAt = session.timeoutAt.getTime()
+  return unreadable
 }
 
 async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   const box = id(vm.boxId)
   const sandbox = id(vm.sandboxId)
+  const away = awayFor(key(vm))
   const current = await client.get(sandbox)
   const paused = current.state === 'PAUSED'
   current.release()
@@ -119,7 +189,7 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
         await ensureGitRelay(session)
       }
       const old = vm.kind === 'managed' && !paused ? readLease(dir, box, sandbox) : undefined
-      saveState(dir, await arm(session, box, old))
+      saveState(dir, await arm(session, box, away, old))
       vm.kind = 'managed'
       vm.state = 'RUNNING'
       vm.timeoutAt = session.timeoutAt.getTime()
@@ -132,7 +202,7 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   }
 }
 
-async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
+async function change(client: LuxorSandbox, vm: Candidate, req: Request): Promise<unknown> {
   const dir = join(root, vm.name)
   const hub = localHub()
   const box = id(vm.boxId)
@@ -168,8 +238,8 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
         try {
           if (session.id !== sandbox) throw new Fault('stale_instance')
           vm.state = session.state
-          if (session.state === 'RUNNING') await updateLease(session, vm, dir, req)
-          else if (req.action === 'extend') throw new Error('VM already paused')
+          if (session.state === 'RUNNING') return await updateLease(session, vm, dir, req)
+          if (req.action === 'extend') throw new Error('VM already paused')
         } finally {
           session.release()
         }
@@ -288,6 +358,7 @@ function provider() {
 // Renew known instances first. Never wait for the entire cloud inventory to protect a live chat.
 async function renew(client: LuxorSandbox, req: Request) {
   const renewed = new Map<string, Candidate>()
+  const failures: (ReturnType<typeof failure> & { id: string })[] = []
   const pending = new Set(req.active)
   for (const instance of await reportWork([...pending])) pending.delete(instance)
   if (pending.size) {
@@ -297,7 +368,8 @@ async function renew(client: LuxorSandbox, req: Request) {
       const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
       if (!pending.has(key(vm)) || delegationOf(key(vm))) continue
       try {
-        await change(client, vm, req)
+        const problem = await change(client, vm, req)
+        if (problem) failures.push({ id: key(vm), ...failure(problem, false) })
         if (vm.state === 'RUNNING') {
           pending.delete(key(vm))
           renewed.set(key(vm), vm)
@@ -307,7 +379,7 @@ async function renew(client: LuxorSandbox, req: Request) {
       }
     }
   }
-  return { pending: [...pending], renewed }
+  return { pending: [...pending], renewed, failures }
 }
 
 export async function activity(active: string[]) {
@@ -323,7 +395,7 @@ export async function activity(active: string[]) {
 async function runFleet(req: Request) {
   const client = provider()
   try {
-    const { pending, renewed } = await renew(client, req)
+    const { pending, renewed, failures } = await renew(client, req)
     const inventory = await reconcile(client)
     // A provider list can lag behind an acknowledged per-session update.
     for (const vm of inventory) {
@@ -345,10 +417,10 @@ async function runFleet(req: Request) {
       (vm) => selected(vm, req) && !(req.action === 'tick' && req.active.has(key(vm)))
     )
     if (req.target && chosen.length !== 1) throw new Fault('stale_instance', 'Stale workspace ID')
-    const failures: (ReturnType<typeof failure> & { id: string })[] = []
     for (const vm of chosen) {
       try {
-        await change(client, vm, req)
+        const problem = await change(client, vm, req)
+        if (problem) failures.push({ id: key(vm), ...failure(problem, false) })
       } catch (error) {
         failures.push({ id: key(vm), ...failure(error, false) })
       }

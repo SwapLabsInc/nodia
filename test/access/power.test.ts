@@ -1,0 +1,521 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import http2 from 'node:http2'
+import { syncBuiltinESMExports } from 'node:module'
+import type { AddressInfo } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { mock, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { LuxorSandbox } from '@tenkicloud/sandbox'
+import { actor, targetOf } from './network'
+import { computer } from './owner-computer'
+
+const minute = 60_000
+const hour = 60 * minute
+const idle = 15 * minute
+const beat = 30_000
+const t0 = Date.UTC(2026, 0, 1)
+
+type Answer = { exitCode: number; status: string; stdout?: string }
+// One VM as the provider knows it. The provider stops it at its own deadline, whoever is watching.
+type Machine = {
+  key: string
+  box: string
+  sandbox: string
+  name: string
+  state: 'RUNNING' | 'PAUSED'
+  stoppedBy?: 'computer' | 'provider'
+  deadline: number
+  sticky: boolean
+  updates: number
+  extended: number
+  // What was run inside it, in order.
+  asked: string[]
+  // What its workspace runtime answers. Without one, the command does not exist there.
+  runtime?: () => Answer
+  building: boolean
+  loseReply: boolean
+}
+type Row = { id: string; state: string; deadline?: number; limitAt?: number; warning?: string }
+type Tick = { machines: Row[]; failures: { id: string; code: string }[]; pending: string[] }
+
+async function world() {
+  // Nothing may leave this process. The SDK below is a stand-in, and this catches a call past it.
+  Object.assign(http2, {
+    connect() {
+      throw new Error('A test tried to reach the provider')
+    }
+  })
+  syncBuiltinESMExports()
+  mock.timers.enable({ apis: ['Date'], now: t0 })
+  const machines: Machine[] = []
+  const changes: string[] = []
+  const hubState = { refusesPause: false }
+
+  const session = (m: Machine) => {
+    const view = {
+      id: m.sandbox,
+      state: m.state,
+      sticky: m.sticky,
+      timeoutAt: new Date(m.deadline),
+      metadata: { agentbox: 'true', 'agentbox.name': m.name },
+      cpuCores: 4,
+      memoryMb: 8192,
+      diskSizeGb: 20,
+      release() {},
+      async refresh() {
+        Object.assign(view, { state: m.state, sticky: m.sticky, timeoutAt: new Date(m.deadline) })
+      },
+      async update(options: { sticky?: boolean; maxDurationMs?: number }) {
+        if (options.maxDurationMs === undefined || options.sticky === undefined)
+          throw new TypeError('sticky must be set when maxDurationMs is provided')
+        m.updates++
+        m.sticky = options.sticky
+        m.deadline = Date.now() + Math.min(options.maxDurationMs, 24 * hour)
+        if (m.loseReply) {
+          m.loseReply = false
+          throw new Error('The reply was lost')
+        }
+        await view.refresh()
+      },
+      async extend(ms: number) {
+        m.extended++
+        m.deadline += ms
+        await view.refresh()
+      },
+      async exec(command: string[]) {
+        const script = command.join(' ')
+        const workspace = 'ws-' + m.name.slice(6)
+        let answer: Answer
+        if (script.includes(`runtime.cjs" activity "$1" nodia ${workspace}`)) {
+          m.asked.push('activity')
+          answer = m.runtime?.() ?? { exitCode: 1, status: 'FAILED' }
+        } else if (script.includes('ps -eo')) {
+          m.asked.push('build')
+          answer = { exitCode: m.building ? 0 : 1, status: m.building ? 'SUCCEEDED' : 'FAILED' }
+        } else throw new Error('Unexpected command')
+        return { ...answer, stdout: Buffer.from(answer.stdout ?? '') }
+      }
+    }
+    return view
+  }
+  Object.assign(LuxorSandbox.prototype as object, {
+    get: async (id: string) => session(machines.find((m) => m.sandbox === id)!),
+    list: async () => machines.map(session),
+    close() {}
+  })
+
+  // The local AgentBox hub: the only thing here that pauses a VM on this computer's behalf.
+  const hub = createServer((request, response) => {
+    const [, box, action] = /^\/api\/v1\/boxes\/(\w+)(?:\/(\w+))?$/.exec(request.url!) ?? []
+    const m = machines.find((m) => m.box === box)
+    const row = (m: Machine) => ({
+      id: m.box,
+      provider: 'tenki',
+      sandboxId: m.sandbox,
+      name: m.name
+    })
+    if (request.method !== 'GET') changes.push(request.url!)
+    if (action === 'pause' && hubState.refusesPause) return response.writeHead(500).end('{}')
+    if (request.method === 'POST' && m && action === 'pause') {
+      m.state = 'PAUSED'
+      m.stoppedBy = 'computer'
+      return response.end('{"ok":true}')
+    }
+    if (request.url === '/api/v1/boxes')
+      return response.end(JSON.stringify({ boxes: machines.map(row) }))
+    if (request.url === '/api/v1/jobs') return response.end('{"jobs":[]}')
+    if (m && !action) return response.end(JSON.stringify(row(m)))
+    response.writeHead(404).end('{}')
+  })
+  await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', resolve))
+  process.env.AGENTBOX_RELAY_PORT = String((hub.address() as AddressInfo).port)
+  mkdirSync(join(homedir(), '.agentbox', 'hub'), { recursive: true })
+  writeFileSync(join(homedir(), '.agentbox', 'hub', 'token'), 'local')
+
+  const fleet = await import('../../src/fleet')
+  const { power } = await import('../../src/power')
+  const ask = async (request: Parameters<typeof fleet.monitor>[0]) =>
+    (await fleet.monitor(request)) as unknown as Tick
+  return {
+    changes,
+    power,
+    hub: hubState,
+    // What a person does to one machine from Orca.
+    act: (action: 'extend' | 'reconnect', m: Machine, limitAt?: number) =>
+      ask({ action, id: m.key, limitAt }),
+    // A VM that this computer made and has not given a deadline yet.
+    machine(n: number): Machine {
+      const name = 'nodia-' + String(n).repeat(24)
+      const m: Machine = {
+        key: `box${n}.sb${n}`,
+        box: 'box' + n,
+        sandbox: 'sb' + n,
+        name,
+        state: 'RUNNING',
+        deadline: Date.now() + 10 * minute,
+        sticky: false,
+        updates: 0,
+        extended: 0,
+        asked: [],
+        building: false,
+        loseReply: false
+      }
+      mkdirSync(join(homedir(), '.nodia', name), { recursive: true })
+      writeFileSync(
+        join(homedir(), '.nodia', name, 'state.json'),
+        JSON.stringify({ boxId: m.box, sandboxId: m.sandbox })
+      )
+      machines.push(m)
+      return m
+    },
+    // Somebody else keeps this machine's lease from now on.
+    async delegate(m: Machine) {
+      const authority = (await actor()).me.key
+      mkdirSync(join(homedir(), '.nodia', 'access'), { recursive: true })
+      writeFileSync(
+        join(homedir(), '.nodia', 'access', 'delegations.json'),
+        JSON.stringify({
+          version: 1,
+          delegations: [{ ...targetOf(1), instance: m.key, authority, epoch: 1 }]
+        })
+      )
+    },
+    phoneAccess() {
+      mkdirSync(join(homedir(), '.nodia', 'access'), { recursive: true })
+      writeFileSync(join(homedir(), '.nodia', 'access', 'state.json'), '{}')
+    },
+    // Time passes for everybody. Whether this computer notices is up to the caller.
+    pass(ms: number) {
+      mock.timers.tick(ms)
+      for (const m of machines)
+        if (m.state === 'RUNNING' && !m.sticky && m.deadline <= Date.now()) {
+          m.state = 'PAUSED'
+          m.stoppedBy = 'provider'
+        }
+    },
+    tick: (...working: Machine[]) =>
+      ask({ action: 'tick', active: working.map((m) => m.key), known: true }),
+    close: () => hub.closeAllConnections()
+  }
+}
+type World = Awaited<ReturnType<typeof world>>
+const row = (result: Tick, m: Machine) => result.machines.find((r) => r.id === m.key)!
+const near = (actual: number, expected: number) =>
+  assert(Math.abs(actual - expected) <= 10_000, `${actual - expected} ms from what was expected`)
+
+const cases: Record<string, (w: World) => Promise<void>> = {
+  async on(w) {
+    const [quiet, chat, build, held, kept] = [1, 2, 3, 4, 5].map(w.machine)
+    build.building = kept.building = true
+    held.deadline = t0 + 8 * hour
+    await w.delegate(held)
+    let last = await w.tick(chat)
+    for (let at = beat; at < idle; at += beat) {
+      w.pass(beat)
+      last = await w.tick(chat)
+    }
+    // One beat before the deadline nothing has happened yet, and Orca was shown the local deadline.
+    assert.deepEqual(w.changes, [])
+    assert.equal(row(last, quiet).state, 'RUNNING')
+    assert.equal(row(last, quiet).deadline, t0 + idle)
+    assert.equal(row(last, quiet).warning, 'idle')
+    w.pass(beat)
+    last = await w.tick(chat)
+    assert.deepEqual(w.changes, ['/api/v1/boxes/box1/pause'])
+    assert.equal(quiet.stoppedBy, 'computer')
+    assert.equal(row(last, quiet).state, 'PAUSED')
+    assert.equal(row(last, chat).state, 'RUNNING')
+    assert.equal(row(last, chat).warning, undefined)
+    assert.equal(row(last, build).state, 'RUNNING')
+    // Without phone access nothing new runs inside a VM.
+    assert(!quiet.asked.includes('activity') && quiet.asked.includes('build'))
+    assert.deepEqual(chat.asked, [])
+    // A person gives one of the builds another four hours.
+    last = await w.act('extend', kept, row(last, kept).limitAt)
+    assert.equal(row(last, kept).limitAt, t0 + 8 * hour)
+    while (Date.now() < t0 + 4 * hour - beat) {
+      w.pass(beat)
+      last = await w.tick(chat)
+    }
+    assert.equal(row(last, build).state, 'RUNNING')
+    assert.equal(row(last, build).warning, 'limit')
+    assert.equal(w.changes.length, 1)
+    // A build defers the idle deadline and not the four hour limit. A chat carries both.
+    w.pass(beat)
+    last = await w.tick(chat)
+    assert.deepEqual(w.changes.slice(1), ['/api/v1/boxes/box3/pause'])
+    for (let at = 0; at < idle; at += beat) {
+      w.pass(beat)
+      last = await w.tick(chat)
+    }
+    assert.equal(row(last, chat).state, 'RUNNING')
+    assert.equal(row(last, kept).state, 'RUNNING')
+    assert.equal(w.changes.length, 2)
+    assert.deepEqual([last.pending, last.failures], [[], []])
+    // A machine whose lease an authority holds was neither asked nor given a deadline.
+    assert.deepEqual([held.state, held.updates, held.asked], ['RUNNING', 0, []])
+  },
+
+  async gone(w) {
+    const [chat, quiet] = [w.machine(1), w.machine(2)]
+    await w.tick(chat)
+    for (const m of [chat, quiet]) {
+      near(m.deadline, t0 + 4 * hour)
+      assert.equal(m.sticky, false)
+    }
+    // Something else made one of them run without a deadline. The next look puts it back.
+    quiet.sticky = true
+    for (let at = 0; at < 12 * minute; at += beat) {
+      w.pass(beat)
+      await w.tick(chat)
+      assert.equal(quiet.sticky, false)
+    }
+    // The computer is gone from here on. Its last word still gives almost the whole chosen time.
+    const left = chat.deadline - Date.now()
+    assert(left > 4 * hour - 6 * minute && left <= 4 * hour + 10_000, `${left} ms were left`)
+    w.pass(left - minute)
+    assert.equal(chat.state, 'RUNNING')
+    assert.equal(quiet.state, 'RUNNING')
+    w.pass(2 * minute)
+    assert.equal(chat.stoppedBy, 'provider')
+    assert.equal(quiet.stoppedBy, 'provider')
+    assert.deepEqual(w.changes, [])
+  },
+
+  async back(w) {
+    w.phoneAccess()
+    const [agent, typed, quiet, silent, bare, lost, ahead, build, failed, odd] = [
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 0
+    ].map(w.machine)
+    await w.tick()
+    w.pass(2 * hour)
+    const input = Date.now() - 5 * minute
+    agent.runtime = () => ({ exitCode: 0, status: 'SUCCEEDED', stdout: '{"active":true}' })
+    typed.runtime = () => ({
+      exitCode: 0,
+      status: 'SUCCEEDED',
+      stdout: JSON.stringify({ active: false, inputAt: input })
+    })
+    quiet.runtime = () => ({
+      exitCode: 0,
+      status: 'SUCCEEDED',
+      stdout: JSON.stringify({ active: false, inputAt: t0 })
+    })
+    // Each of these says "active" somewhere, and none of them is an answer.
+    silent.runtime = () => ({ exitCode: 0, status: 'TIMED_OUT', stdout: '{"active":true}' })
+    failed.runtime = () => ({ exitCode: 1, status: 'FAILED', stdout: '{"active":true}' })
+    odd.runtime = () => ({ exitCode: 0, status: 'SUCCEEDED', stdout: '{"active":"true"}' })
+    lost.runtime = () => {
+      throw new Error('The VM did not answer')
+    }
+    // A guest whose clock runs ahead proves nothing about the last 15 minutes.
+    ahead.runtime = () => ({
+      exitCode: 0,
+      status: 'SUCCEEDED',
+      stdout: JSON.stringify({ active: false, inputAt: Date.now() + hour })
+    })
+    build.building = true
+    const stopped = [quiet, silent, bare, lost, ahead, failed, odd]
+    for (const m of [agent, typed, build, ...stopped]) assert.equal(m.state, 'RUNNING')
+
+    let last = await w.tick()
+    assert.equal(row(last, agent).state, 'RUNNING')
+    assert.equal(row(last, agent).deadline, Date.now() + idle)
+    assert.equal(row(last, typed).state, 'RUNNING')
+    assert.equal(row(last, typed).deadline, input + idle)
+    // A build is protected inside the four hour window, as it is while the computer stays on.
+    assert.equal(row(last, build).state, 'RUNNING')
+    for (const m of stopped) {
+      assert.equal(row(last, m).state, 'PAUSED')
+      assert.equal(m.stoppedBy, 'computer')
+      assert.equal(m.asked[0], 'activity')
+    }
+    assert.equal(w.changes.length, stopped.length)
+    assert.deepEqual(last.failures, [])
+
+    // Having typed is worth one idle interval from then, not a machine that never stops.
+    w.pass(10 * minute)
+    last = await w.tick()
+    assert.equal(row(last, typed).state, 'PAUSED')
+    assert.equal(row(last, agent).state, 'RUNNING')
+  },
+
+  async setting(w) {
+    const chat = w.machine(1)
+    await w.tick(chat)
+    near(chat.deadline, t0 + 4 * hour)
+    await w.power({ method: 'power.set', awayMs: hour })
+    w.pass(beat)
+    await w.tick(chat)
+    near(chat.deadline, Date.now() + hour)
+
+    // The provider takes the next request, and its reply never arrives.
+    await w.power({ method: 'power.set', awayMs: 8 * hour })
+    w.pass(beat)
+    chat.loseReply = true
+    const before = chat.updates
+    const lost = await w.tick(chat)
+    assert.deepEqual([lost.failures, lost.pending], [[], []])
+    assert.equal(chat.updates, before + 1)
+    near(chat.deadline, Date.now() + 8 * hour)
+    w.pass(beat)
+    await w.tick(chat)
+    assert.equal(chat.updates, before + 1)
+
+    const start = chat.updates
+    for (let at = 0; at < hour; at += beat) {
+      w.pass(beat)
+      await w.tick(chat)
+      assert(chat.deadline - Date.now() > 8 * hour - 6 * minute)
+    }
+    assert(chat.updates - start <= 12, `${chat.updates - start} updates in an hour`)
+
+    // With the shortest choice the provider's deadline is never before the local one, which for
+    // a chat that is working is a full idle interval away.
+    await w.power({ method: 'power.set', awayMs: idle })
+    for (let at = 0; at < 20 * minute; at += beat) {
+      w.pass(beat)
+      await w.tick(chat)
+      near(chat.deadline, Date.now() + idle)
+    }
+    assert.equal(chat.state, 'RUNNING')
+    assert.deepEqual([chat.sticky, chat.extended], [false, 0])
+  },
+
+  async unreadable(w) {
+    const [chat, quiet, waiting] = [w.machine(1), w.machine(2), w.machine(3)]
+    await w.tick(chat)
+    w.pass(14 * minute)
+    await w.tick(chat, waiting)
+    near(waiting.deadline, Date.now() + 4 * hour)
+    writeFileSync(join(homedir(), '.nodia', 'power.json'), '{"version":1,"awayMs":')
+    w.pass(minute)
+    const last = await w.tick(chat)
+    // The local rule still does its work, and what is left running has the shortest bound there is.
+    assert.equal(row(last, quiet).state, 'PAUSED')
+    assert.equal(quiet.stoppedBy, 'computer')
+    assert.equal(row(last, chat).state, 'RUNNING')
+    near(chat.deadline, Date.now() + idle)
+    near(waiting.deadline, Date.now() + 14 * minute)
+    assert.deepEqual(last.failures.map((f) => [f.id, f.code]).sort(), [
+      [chat.key, 'power'],
+      [waiting.key, 'power']
+    ])
+    assert.deepEqual(last.pending, [])
+    assert.deepEqual([chat.sticky, chat.extended, waiting.sticky], [false, 0, false])
+    // Starting a VM again is refused before anything is started.
+    const refused = await w.act('reconnect', quiet)
+    assert.deepEqual(
+      refused.failures.map((f) => [f.id, f.code]),
+      [[quiet.key, 'power']]
+    )
+    assert.equal(w.changes.filter((c) => c.endsWith('/resume')).length, 0)
+    assert.equal(quiet.state, 'PAUSED')
+  },
+
+  async astray(w) {
+    const [quiet, jumped] = [w.machine(1), w.machine(2)]
+    await w.tick()
+    // This computer's clock was a day ahead for a moment, and one lease was written then.
+    writeFileSync(
+      join(homedir(), '.nodia', jumped.name, 'state.json'),
+      JSON.stringify({
+        boxId: jumped.box,
+        sandboxId: jumped.sandbox,
+        idleAt: t0 + 24 * hour,
+        limitAt: t0 + 28 * hour
+      })
+    )
+    w.pass(beat)
+    assert.equal(row(await w.tick(), jumped).deadline, Date.now() + idle)
+
+    w.hub.refusesPause = true
+    w.pass(idle - beat)
+    const last = await w.tick()
+    assert.deepEqual(
+      last.failures.map((f) => f.id),
+      [quiet.key]
+    )
+    assert.equal(quiet.state, 'RUNNING')
+    // The hub could not pause it, so the provider's own deadline is now.
+    w.pass(beat)
+    assert.equal(quiet.stoppedBy, 'provider')
+    assert.equal(jumped.state, 'RUNNING')
+  }
+}
+
+if (process.env.NODIA_POWER_CASE) {
+  const w = await world()
+  await cases[process.env.NODIA_POWER_CASE](w)
+  w.close()
+  process.exit(0)
+}
+
+// Runs one case in its own process: the code under test reads HOME once, and gets a clock that the
+// case controls.
+async function run(name: string, home: string, env: NodeJS.ProcessEnv) {
+  const child = spawn(process.execPath, ['--enable-source-maps', fileURLToPath(import.meta.url)], {
+    env: { ...env, HOME: home, NODIA_POWER_CASE: name, LUXOR_AUTH_TOKEN: 'lx_unused' },
+    stdio: ['ignore', 'inherit', 'pipe']
+  })
+  let stderr = ''
+  child.stderr.on('data', (d) => (stderr += d))
+  const code = await new Promise((resolve) => child.on('close', resolve))
+  assert.equal(code, 0, stderr)
+}
+const titles = {
+  on: 'while the computer is on, an idle VM is paused at 15 minutes and a chat or a build is not',
+  gone: 'once the computer is gone, the provider alone stops a VM after the chosen time',
+  back: 'when the computer comes back, a VM is asked before it is paused and silence keeps nothing',
+  setting: 'a new choice, a lost reply and an hour of heartbeats each cost the provider little',
+  unreadable: 'a choice that cannot be read leaves the local rule and the shortest bound',
+  astray: 'a refused pause falls to the provider, and a lease from a jumped clock is cut back'
+}
+for (const [name, title] of Object.entries(titles))
+  test(title, async (t) => {
+    const pc = computer()
+    t.after(() => pc.close())
+    await run(name, pc.home, pc.env)
+  })
+
+test('nodia away shows the choice, saves another, and refuses a file it cannot read', async (t) => {
+  const pc = computer()
+  t.after(() => pc.close())
+  const file = join(pc.home, '.nodia', 'power.json')
+  const get = async () => {
+    const { stdout } = await pc.nodia(['rpc'], { input: '{"version":1,"method":"power.get"}' })
+    return JSON.parse(stdout)
+  }
+  assert.equal((await get()).result.awayMs, 4 * hour)
+  const shown = await pc.nodia(['away'])
+  assert.equal(shown.code, 0)
+  assert.match(shown.stdout, /4 hours/)
+
+  assert.equal((await pc.nodia(['away', '1h'])).code, 0)
+  assert.equal((await get()).result.awayMs, hour)
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { version: 1, awayMs: hour })
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  assert.equal((await pc.nodia(['away', '3h'])).code, 1)
+  assert.equal((await get()).result.awayMs, hour)
+
+  // Neither file may be read as "the default", let alone as "no limit".
+  const newer = JSON.stringify({ version: 2, awayMs: 99 * hour })
+  for (const content of ['{"version":1,"awayMs":86400000}', '', newer]) {
+    writeFileSync(file, content)
+    const refused = await pc.nodia(['away'])
+    assert.equal(refused.code, 1)
+    assert.match(refused.stderr, /power\.json/)
+    assert.equal(refused.stdout, '')
+    assert.equal((await get()).error.code, 'power')
+  }
+  // What a newer version wrote is not this version's to replace. A damaged file is.
+  assert.equal((await pc.nodia(['away', '2h'])).code, 1)
+  assert.equal(readFileSync(file, 'utf8'), newer)
+  writeFileSync(file, 'damaged')
+  assert.equal((await pc.nodia(['away', '2h'])).code, 0)
+  assert.equal((await get()).result.awayMs, 2 * hour)
+})

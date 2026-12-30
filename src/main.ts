@@ -31,7 +31,7 @@ import { onboard } from './setup'
 import { machineName, workspaceId, quote } from './identity'
 import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
-import { powerCli, powerUsage } from './power'
+import { awayFor, awayMs, powerCli, powerUsage } from './power'
 import { checkpointCli, checkpointUsage } from './checkpoint-cli'
 
 import { accessCli, accessUsage } from './access/owner'
@@ -225,6 +225,8 @@ async function instance(
       if (existsSync(dir))
         throw new Fault('pending', 'Workspace already exists. Check its inventory.')
       credentials()
+      // Read before anything is started. A VM that cannot be bounded must not come to exist.
+      const away = awayMs()
       checkRemote(restore?.project ?? process.cwd())
       await hub.doctor()
       const abort = new AbortController()
@@ -294,7 +296,7 @@ async function instance(
             fast = undefined
           const [ssh, armed] = await Promise.allSettled([
             prepare(session, key, target(sandboxId).host, signal),
-            arm(session, id(boxId))
+            arm(session, id(boxId), away)
           ])
           if (ssh.status === 'rejected') throw ssh.reason
           if (armed.status === 'rejected') throw armed.reason
@@ -417,12 +419,13 @@ async function instance(
     }
     if (mode === 'resume') {
       const old = readLease(dir, boxId, sandboxId)
+      const away = awayFor(boxId + '.' + sandboxId)
       const paused = await withSession(sandboxId, async (session) => session.state === 'PAUSED')
       if (paused) await hub.action(boxId, 'resume')
       try {
         const lease = await withSession(sandboxId, async (session) => {
           await ensureGitRelay(session)
-          return arm(session, boxId, paused ? undefined : old)
+          return arm(session, boxId, away, paused ? undefined : old)
         })
         saveState(dir, lease)
       } catch (error) {
