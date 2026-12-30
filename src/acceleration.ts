@@ -30,11 +30,21 @@ export function readChoice(): Choice | undefined {
   return value
 }
 
+// What was chosen for a workspace. A file that cannot be read counts as no choice, because
+// nothing is shared or stored without one. It has a revision of its own, so that choosing again
+// replaces exactly that file, and whoever shows the choice can say that it was damaged.
 export function acceleration(workspace: string) {
-  const choice = readChoice()
+  let choice: Choice | undefined
+  let damaged = false
+  try {
+    choice = readChoice()
+  } catch {
+    damaged = true
+  }
   return {
     enabled: choice?.workspace === workspace ? choice.enabled : null,
-    revision: digest([workspace, choice?.nonce ?? ''])
+    revision: digest([workspace, damaged ? 'damaged' : (choice?.nonce ?? '')]),
+    damaged
   }
 }
 

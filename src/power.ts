@@ -21,8 +21,10 @@ export const words = (ms: number) =>
 
 export type Away = PowerResult['awayMs']
 
-// `undefined` is a file that this version cannot make sense of.
-function stored(): Away | undefined {
+// What is saved, or the default when nothing is. `undefined` is a file that is damaged, which a
+// new choice replaces. One that a newer version wrote is an error, and not this version's to
+// replace.
+export function stored(): Away | undefined {
   if (!existsSync(path)) return saved.shape.awayMs.parse(defaultAwayMs)
   let value: unknown
   try {

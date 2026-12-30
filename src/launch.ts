@@ -300,6 +300,8 @@ export async function configureAcceleration(revision: string, enabled: boolean) 
     )
       throw new Fault('plan_changed')
     setChoice(workspaceId, enabled)
+    // For whoever shows the choice next: Luxor has just said whose key this is.
+    return { key, workspaceId }
   })
 }
 

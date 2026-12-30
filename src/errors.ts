@@ -46,7 +46,8 @@ const remedies = {
   verification: 'The codes do not match. Cancel, then start pairing again.',
   delegated:
     'Your lifecycle authority manages this VM and cannot be reached, so nothing was changed. It keeps its current deadline.',
-  power: 'The running time saved on this computer cannot be read. Run nodia away to see why.',
+  power:
+    'The running time saved on this computer cannot be read. Choose it again in the settings, or with nodia away 4h.',
   busy: 'Wait for the current workspace operation to finish.',
   failed: 'Check setup status and workspace inventory before retrying.'
 }
