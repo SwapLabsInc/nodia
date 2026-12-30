@@ -62,6 +62,8 @@ type Cloud = {
     registry?: object
     // The provider answers nothing, and says so in its own words.
     down?: boolean
+    // The provider does not answer at all.
+    silent?: boolean
   }
   sessions: Record<string, { state: string; name: string; network?: string; builder?: boolean }>
 }
@@ -84,9 +86,16 @@ if (process.env.NODIA_ORCA_STANDIN) {
     ...(process.env.NODIA_ORCA_RELEASE ? { NODIA_RELEASE_IMAGE: release } : {})
   })
   const read = (): Cloud => JSON.parse(readFileSync(file, 'utf8'))
-  const ask = (what: string) => {
+  // Calls that a silent provider leaves open. As with the real client, they end when their
+  // client is closed.
+  const open = new Map<object, (() => void)[]>()
+  const ask = async (client: object, what: string) => {
     note(what)
     const cloud = read()
+    if (cloud.account.silent)
+      await new Promise((_, reject) =>
+        open.set(client, [...(open.get(client) ?? []), () => reject(new Error(noise))])
+      )
     if (cloud.account.down) {
       console.error(noise)
       throw new Error(noise)
@@ -143,43 +152,45 @@ if (process.env.NODIA_ORCA_STANDIN) {
     return view
   }
   Object.assign(LuxorSandbox.prototype as object, {
-    async getBaseImageDefaults() {
-      const { account } = ask('defaults')
+    async getBaseImageDefaults(this: object) {
+      const { account } = await ask(this, 'defaults')
       return {
         workspaceId: account.workspace,
         warnings: account.warnings.map((code) => ({ code })),
         availableBaseImageVersions: account.versions
       }
     },
-    async getUsage() {
-      return ask('usage').account.usage
+    async getUsage(this: object) {
+      return (await ask(this, 'usage')).account.usage
     },
-    async list() {
-      const cloud = ask('list')
+    async list(this: object) {
+      const cloud = await ask(this, 'list')
       return Object.keys(cloud.sessions).map((id) => session(id, cloud))
     },
-    async getSnapshot(id: string) {
-      const found = ask('snapshot').account.snapshots.find((s) => s.id === id)
+    async getSnapshot(this: object, id: string) {
+      const found = (await ask(this, 'snapshot')).account.snapshots.find((s) => s.id === id)
       if (!found) throw missing(SnapshotNotFoundError)
       return stored(found)
     },
-    async listSnapshots() {
-      return ask('snapshots').account.snapshots.map(stored)
+    async listSnapshots(this: object) {
+      return (await ask(this, 'snapshots')).account.snapshots.map(stored)
     },
-    async resolveRegistryRef() {
-      const { registry } = ask('registry').account
+    async resolveRegistryRef(this: object) {
+      const { registry } = (await ask(this, 'registry')).account
       if (!registry) throw missing(RegistryImageNotFoundError)
       return registry
     },
-    async get(id: string) {
-      const cloud = ask('get ' + id)
+    async get(this: object, id: string) {
+      const cloud = await ask(this, 'get ' + id)
       if (!cloud.sessions[id]) throw new Error(noise)
       return session(id, cloud)
     },
     async batchGetSessionCosts() {
       return { costs: [] }
     },
-    close() {}
+    close(this: object) {
+      for (const end of open.get(this) ?? []) end()
+    }
   })
 
   // Every state that a person can be left in, each with what they are told about it.
@@ -420,8 +431,13 @@ if (process.env.NODIA_ORCA_STANDIN) {
     }
     const requests: string[] = []
     const submitted: { name: string; size: string }[] = []
-    // Whether a new VM is ready at once, and what else happens when the service is asked.
-    const control = { jobs: 'done' as 'done' | 'running', heard: (_request: string) => {} }
+    // Whether the job that makes a VM ever ends, how long a cancel takes to be answered, and what
+    // else happens when the service is asked.
+    const control = {
+      jobs: 'done' as 'done' | 'running',
+      cancelMs: 0,
+      heard: (_request: string) => {}
+    }
     let made = 0
     const hub = createServer(async (request, response) => {
       const [, , , kind, id, action] = new URL(request.url!, 'http://hub').pathname.split('/')
@@ -437,7 +453,10 @@ if (process.env.NODIA_ORCA_STANDIN) {
       if (kind === 'projects') return reply({ id: 'p0', path: body.path })
       if (kind === 'jobs') {
         if (!id) return reply({ jobs: [] })
-        if (action === 'cancel') return reply({ id, status: 'cancelled' })
+        if (action === 'cancel') {
+          await new Promise((resolve) => setTimeout(resolve, control.cancelMs))
+          return reply({ id, status: 'cancelled' })
+        }
         return reply({
           id,
           status: control.jobs,
@@ -454,16 +473,15 @@ if (process.env.NODIA_ORCA_STANDIN) {
       if (!id) {
         const n = ++made
         submitted.push({ name: body.name, size: body.opts.size })
-        if (control.jobs === 'done') {
-          boxes.push({
-            id: 'box' + n,
-            sandboxId: 'sb' + n,
-            name: body.name,
-            projectRoot: body.projectId,
-            state: 'RUNNING'
-          })
-          publish()
-        }
+        // The VM is up at once. Its job may go on all the same.
+        boxes.push({
+          id: 'box' + n,
+          sandboxId: 'sb' + n,
+          name: body.name,
+          projectRoot: body.projectId,
+          state: 'RUNNING'
+        })
+        publish()
         return reply({ jobId: 'job' + n })
       }
       if (!box) return reply({ error: noise }, 404)
@@ -500,11 +518,13 @@ if (process.env.NODIA_ORCA_STANDIN) {
     const standIn = { NODIA_ORCA_STANDIN: file, NODIA_ORCA_LOG: log }
     const start = (
       args: string[],
-      options: { cwd?: string; input?: string; env?: object } = {}
+      options: { cwd?: string; input?: string; env?: object; group?: boolean } = {}
     ) => {
       const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...args], {
         cwd: options.cwd ?? pc.home,
-        env: { ...env, ...standIn, ...options.env }
+        env: { ...env, ...standIn, ...options.env },
+        // At the head of a group of its own, as a program is that an app starts and stops.
+        detached: options.group
       })
       let stdout = ''
       let stderr = ''
@@ -725,21 +745,28 @@ if (process.env.NODIA_ORCA_STANDIN) {
     assert(Math.abs(w.bounds()[0] - hour) < minute)
   })
 
-  test('a create that is stopped takes back what it began', async (t) => {
+  test('a create that is stopped takes back what it began, however often it is told', async (t) => {
     const w = await setup(t)
     const { approval } = (await w.rpc({ method: 'setup.status' })).result.launch
-    w.control.jobs = 'running'
-    const going = w.start(
-      [],
-      w.context('create', { launch: { approval }, cwd: w.pc.project('demo') })
-    )
+    Object.assign(w.control, { jobs: 'running', cancelMs: 800 })
+    const going = w.start([], {
+      ...w.context('create', { launch: { approval }, cwd: w.pc.project('demo') }),
+      group: true
+    })
     await eventually(() => w.requests.includes('GET /api/v1/jobs/job1'))
     assert.equal(w.records().length, 1)
-    going.child.kill('SIGTERM')
+    // The provider already shows the VM. It is neither running for anybody nor left over.
+    const [making] = (await w.rpc({ method: 'workspace.list', known: true })).result.machines
+    assert(making.stateLabel && !/running|unattached/i.test(making.stateLabel))
+
+    // The app stops the whole group, so the request hears it from the app and again from the
+    // recipe, and once more while it is taking back its job. None of that may cut it short.
+    const group = -going.child.pid!
+    process.kill(group, 'SIGTERM')
     refused(await going.done)
-    await eventually(
-      () => w.requests.includes('POST /api/v1/jobs/job1/cancel') && !w.records().length
-    )
+    await eventually(() => w.requests.includes('POST /api/v1/jobs/job1/cancel'))
+    process.kill(group, 'SIGTERM')
+    await eventually(() => !w.records().length, 5000)
   })
 
   test('the shipped file speaks the recipe protocol and refuses what is not its own', async (t) => {
@@ -832,15 +859,23 @@ if (process.env.NODIA_ORCA_STANDIN) {
     assert.equal(ran.code, 0, ran.stderr)
   })
 
-  test('settings can be shown and saved by a client that does not know what they are', async (t) => {
-    const w = await setup(t)
-    type Setting = { id: string; value: string; revision: string; choices: { value: string }[] }
-    type Answer = { settings: Setting[]; problem?: string }
-    const list = async (env?: NodeJS.ProcessEnv): Promise<Answer> =>
+  type Setting = { id: string; value: string; revision: string; choices: { value: string }[] }
+  type Listed = { settings: Setting[]; problem?: string }
+  // Somebody at a settings screen, and how often Luxor was asked whose key this is.
+  function person(w: Awaited<ReturnType<typeof setup>>) {
+    const list = async (env?: NodeJS.ProcessEnv): Promise<Listed> =>
       (await w.rpc({ method: 'settings.list' }, env)).result
     const set = (id: string, value: string, revision: string) =>
       w.rpc({ method: 'settings.set', id, value, revision, accept: true })
-    const pick = (answer: Answer, id: string) => answer.settings.find((s) => s.id === id)!
+    const pick = (answer: Listed, id: string) => answer.settings.find((s) => s.id === id)!
+    const ids = (answer: Listed) => answer.settings.map((s) => s.id)
+    const asked = () => w.sdk().filter((line) => line === 'defaults').length
+    return { list, set, pick, ids, asked }
+  }
+
+  test('settings can be shown and saved by a client that does not know what they are', async (t) => {
+    const w = await setup(t)
+    const { list, set, pick, ids, asked } = person(w)
 
     // Signed out there is one thing to choose, and nobody is asked about it.
     const out = await list({ LUXOR_AUTH_TOKEN: '' })
@@ -849,10 +884,10 @@ if (process.env.NODIA_ORCA_STANDIN) {
       [['away', '4h']]
     )
     assert.equal(out.problem, undefined)
-    assert.deepEqual([w.sdk(), w.requests], [[], []])
+    assert.equal(w.sdk().length + w.requests.length, 0)
 
     const first = await list()
-    assert.deepEqual(first.settings.map((s) => s.id).sort(), ['acceleration', 'away'])
+    assert.deepEqual(ids(first), ['acceleration', 'away'])
     assert.deepEqual(
       pick(first, 'acceleration').choices.map((c) => c.value),
       ['on', 'off']
@@ -860,6 +895,7 @@ if (process.env.NODIA_ORCA_STANDIN) {
     const away = pick(first, 'away')
     assert(away.choices.some((c) => c.value === '1h'))
     const saved = (await set('away', '1h', away.revision)).result
+    assert.deepEqual(ids(saved), ['acceleration', 'away'])
     assert.equal(pick(saved, 'away').value, '1h')
     assert.equal((await w.rpc({ method: 'power.get' })).result.awayMs, hour)
     // Whoever still looks at the old value is told so, and changes nothing.
@@ -875,36 +911,96 @@ if (process.env.NODIA_ORCA_STANDIN) {
         (await set(id, value, pick(saved, 'away').revision)).error.code,
         'invalid_request'
       )
+    // Luxor said once whose key this is. Neither a list nor a change of the running time asks
+    // it again.
+    assert.equal(asked(), 1)
 
     const faster = pick(saved, 'acceleration')
     assert.equal(faster.value, 'off')
     const on = (await set('acceleration', 'on', faster.revision)).result
+    assert.deepEqual(ids(on), ['acceleration', 'away'])
     assert.equal(pick(on, 'acceleration').value, 'on')
+    // Saving that choice does ask, once, and what it answers with needs no second question.
+    assert.equal(asked(), 2)
     assert.equal((await set('acceleration', 'off', faster.revision)).error.code, 'plan_changed')
     assert.equal(pick(await list(), 'acceleration').value, 'on')
+  })
 
-    // A running time that cannot be read is left out and explained. The rest stays usable.
-    writeFileSync(join(w.pc.home, '.nodia', 'power.json'), '{"version":1,"awayMs":')
-    const partly = await list()
+  test('settings stay usable while Luxor is silent or a saved file is damaged', async (t) => {
+    const w = await setup(t)
+    const { list, set, pick, ids, asked } = person(w)
+    const quiet = (silent: boolean) => {
+      w.cloud.account.silent = silent
+      w.publish()
+    }
+    const timed = async () => {
+      const started = performance.now()
+      const answer = await list()
+      return { answer, ms: performance.now() - started }
+    }
+
+    // Luxor does not answer, and nothing is known here about the account yet. The running time
+    // is, and it is not kept waiting for long.
+    quiet(true)
+    const unknown = await timed()
+    assert(unknown.ms < 6000, `${unknown.ms} ms`)
+    assert.deepEqual(ids(unknown.answer), ['away'])
+    assert(unknown.answer.problem)
+    // Saving it answers with what is known here. Luxor is not asked about the rest again.
+    const before = asked()
+    const saved = (await set('away', '1h', pick(unknown.answer, 'away').revision)).result
+    assert.deepEqual([ids(saved), pick(saved, 'away').value], [['away'], '1h'])
+    assert.equal(saved.problem, unknown.answer.problem)
+    assert.equal(asked(), before)
+
+    // Once Luxor has said whose key this is, its silence costs nothing.
+    quiet(false)
+    assert.deepEqual(ids(await list()), ['acceleration', 'away'])
+    quiet(true)
+    const known = asked()
+    const remembered = await timed()
     assert.deepEqual(
-      partly.settings.map((s) => s.id),
-      ['acceleration']
+      [ids(remembered.answer), remembered.answer.problem],
+      [['acceleration', 'away'], undefined]
     )
-    assert(partly.problem)
-    const off = (await set('acceleration', 'off', pick(partly, 'acceleration').revision)).result
-    assert.equal(pick(off, 'acceleration').value, 'off')
-    assert.equal((await set('away', '2h', pick(saved, 'away').revision)).error.code, 'power')
-    // The same when it is Luxor that cannot be asked.
-    rmSync(join(w.pc.home, '.nodia', 'power.json'))
-    w.cloud.account.down = true
-    w.publish()
-    const offline = await list()
-    assert.deepEqual(
-      offline.settings.map((s) => s.id),
-      ['away']
-    )
-    assert(offline.problem && !offline.problem.includes('PROVIDER'))
-    assert.notEqual(offline.problem, partly.problem)
+    assert.equal(asked(), known)
+    quiet(false)
+
+    // A damaged running time is offered with nothing chosen, and choosing repairs it.
+    const power = join(w.pc.home, '.nodia', 'power.json')
+    writeFileSync(power, '{"version":1,"awayMs":')
+    const damaged = await list()
+    assert.deepEqual(ids(damaged), ['acceleration', 'away'])
+    assert.equal(pick(damaged, 'away').value, '')
+    assert(damaged.problem && damaged.problem !== unknown.answer.problem)
+    const repaired = (await set('away', '2h', pick(damaged, 'away').revision)).result
+    assert.deepEqual([pick(repaired, 'away').value, repaired.problem], ['2h', undefined])
+    assert.equal((await w.rpc({ method: 'power.get' })).result.awayMs, 2 * hour)
+    // What a newer version saved is not offered, because it is not this version's to replace.
+    const newer = JSON.stringify({ version: 2, awayMs: 99 * hour })
+    writeFileSync(power, newer)
+    const ahead = await list()
+    assert.deepEqual(ids(ahead), ['acceleration'])
+    assert(ahead.problem && ahead.problem !== damaged.problem)
+    assert.equal((await set('away', '2h', pick(repaired, 'away').revision)).error.code, 'power')
+    assert.equal(readFileSync(power, 'utf8'), newer)
+    rmSync(power)
+
+    // A damaged choice for faster starts counts as off and is said to be damaged, which is
+    // neither the internet's fault nor a reason not to plan a VM. Choosing again repairs it.
+    const choice = join(w.pc.home, '.nodia', 'seeds', 'acceleration.json')
+    const on = await set('acceleration', 'on', pick(repaired, 'acceleration').revision)
+    assert.equal(pick(on.result, 'acceleration').value, 'on')
+    writeFileSync(choice, '{"workspace":')
+    const broken = await list()
+    assert.deepEqual(ids(broken), ['acceleration', 'away'])
+    assert.equal(pick(broken, 'acceleration').value, 'off')
+    assert(broken.problem)
+    for (const other of [unknown.answer, damaged, ahead])
+      assert.notEqual(broken.problem, other.problem)
+    assert((await w.rpc({ method: 'setup.status' })).result.launch)
+    const mended = (await set('acceleration', 'on', pick(broken, 'acceleration').revision)).result
+    assert.deepEqual([pick(mended, 'acceleration').value, mended.problem], ['on', undefined])
   })
 
   test('a client that only shows the pairing code is not handed the link as text', async (t) => {
