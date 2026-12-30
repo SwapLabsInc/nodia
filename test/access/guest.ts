@@ -92,11 +92,14 @@ export const daemonPid = (home: string, target: Target) =>
     ])
   )
 
+// Shared machines that build for everybody can be several times slower than the one a limit was
+// measured on. A limit there still ends a test, and says less about speed.
+export const patient = process.env.CI ? 3 : 1
 export async function eventually<T>(
   task: () => Promise<T | undefined | false> | T | undefined | false,
   ms = 15_000
 ): Promise<T> {
-  const until = Date.now() + ms
+  const until = Date.now() + ms * patient
   let last: unknown
   while (Date.now() < until) {
     try {

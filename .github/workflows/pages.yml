@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -29,9 +29,11 @@ jobs:
         with:
           node-version: 24
       - run: pnpm install --frozen-lockfile
-      # Without a browser the app's own tests are skipped, and they are the reason to check here.
+      # Without a browser the app's own tests are skipped, and they are the reason to check here. The
+      # rest of Nodia is not published by this, and has its own checks.
       - run: pnpm exec playwright-core install --with-deps chromium-headless-shell
-      - run: pnpm check:changed
+      - run: pnpm typecheck
+      - run: node test/run.mjs test/access/app.test.ts test/access/protocol.test.ts
       # Fails unless apps/mobile/site.json names an origin that belongs to the app alone.
       - run: node apps/mobile/pages.mjs dist/mobile
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -43,7 +45,7 @@ jobs:
   deploy:
     needs: build
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       pages: write

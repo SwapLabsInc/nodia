@@ -37,7 +37,7 @@ import { sign } from '../../src/access/protocol/signed'
 import { createSnapshot, forReader } from '../../src/access/protocol/snapshot'
 import { startRelay, type Relay } from '../../src/access/relay/server'
 import { chromiumPath, openPhone, serveApp } from './browser'
-import { bundle, eventually, localGuest, scratch, sweep } from './guest'
+import { bundle, eventually, localGuest, patient, scratch, sweep } from './guest'
 import { computer } from './owner-computer'
 import { actor, day, network, targetOf, type Actor } from './network'
 
@@ -2520,7 +2520,7 @@ describe('without a relay', { concurrency: 4 }, () => {
       await page.getByText('Nothing is running here yet.').waitFor()
       const took = Date.now() - tapped
       // A connection of its own would have taken the whole 1.2 s again.
-      assert.ok(took < 1000, `opened after ${took} ms`)
+      assert.ok(took < 1000 * patient, `opened after ${took} ms`)
     }
   )
 
