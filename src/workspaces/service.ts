@@ -7,9 +7,9 @@ import { git } from '../seed-plan'
 import { manifest } from './config'
 import { contained, container, dockerTarget, here, there } from './docker'
 import { luxor, luxorTarget } from './luxor'
-import { execute, withSeed, word, type Provider } from './provider'
+import { execute, ssh, withSeed, word, type Command, type Provider } from './provider'
 import { inventory, locked, lookup, remove, save, type Entry, type Target } from './registry'
-import type { PortableRequest, Up } from './schema'
+import { host, type PortableRequest, type Up } from './schema'
 import { bareMetal, sshTarget } from './ssh'
 
 export const providers = [
@@ -162,11 +162,14 @@ async function act(request: PortableRequest) {
       entry.state = 'running'
     }
     save(entry)
+    // That it runs is on record now. Whether its ports are out again is a matter of its own.
+    if (request.method === 'portable.resume') await provider.published?.()
     return summary(entry)
   })
 }
 
-// Builds one noninteractive command after the provider has checked that the workspace is ours.
+// Builds one noninteractive command that checks first that the workspace is ours. Nothing here
+// waits for a machine: the check travels with the command, and the lock is gone before either runs.
 export function guestCommand(name: string, expected: string, script: string) {
   return locked(name, async () => backend(selected(name, expected)).command(script))
 }
@@ -179,9 +182,19 @@ export function hostCommand(name: string, expected: string, script: string) {
   })
 }
 
+// Runs on a machine by its SSH name alone. A container that is gone cannot be asked for its
+// machine any more, and what was set up beside it still has to be taken away.
+export function machineCommand(machine: string, script: string): Command {
+  if (!host.safeParse(machine).success)
+    throw new Error('Pass --host with a trusted SSH alias or user@host.')
+  return ssh(machine, script)
+}
+
 // The loopback port a new container reserves for phone access, checked against what is published.
-export function accessPort(name: string, expected: string) {
-  return locked(name, async () => backend(selected(name, expected)).port?.())
+// It answers within `limit` milliseconds, and within ten seconds at most.
+export async function accessPort(name: string, expected: string, limit?: number) {
+  const provider = await locked(name, async () => backend(selected(name, expected)))
+  return provider.port?.(limit)
 }
 
 export async function runInteractive(
