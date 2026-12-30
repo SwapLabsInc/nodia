@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createServer as createHttp } from 'node:http'
-import { connect as dial, type AddressInfo } from 'node:net'
+import { connect as dial, createServer as createTcp, type AddressInfo, type Socket } from 'node:net'
 import { test } from 'node:test'
 import { accept, connect } from '../../src/access/protocol/channel'
 import { random, text, toBase64, utf8 } from '../../src/access/protocol/bytes'
@@ -731,4 +731,57 @@ test('a stranger with a session can pile nothing up behind it, and an admitted p
   const pipe = await link.open(host.me.key)
   for (let i = 0; i < 10; i++) pipe.send(new Uint8Array(60_000))
   await eventually(() => received === 600_000)
+})
+
+test('a peer that sends tiny frames makes no reply larger than a phone over HTTP reads', async (t) => {
+  const { relay, join } = await setup(t)
+  // The network between the phone and the relay. For a while it carries nothing the phone sends,
+  // so that what the host sends meanwhile is waiting when the phone asks again.
+  let held: (() => void)[] | undefined
+  const sockets = new Set<Socket>()
+  const between = createTcp((near) => {
+    const far = dial(relay.port, '127.0.0.1')
+    near.on('data', (data) => (held ? held.push(() => far.write(data)) : far.write(data)))
+    far.on('data', (data) => near.write(data))
+    for (const [one, other] of [
+      [near, far],
+      [far, near]
+    ]) {
+      sockets.add(one)
+      one.on('error', () => {})
+      one.on('close', () => other.destroy())
+    }
+  })
+  await new Promise<void>((resolve) => between.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    for (const socket of sockets) socket.destroy()
+    between.close()
+  })
+  const through = `127.0.0.1:${(between.address() as AddressInfo).port}`
+  relay.core.names.push(through)
+
+  const [host, phone] = await Promise.all([actor(), actor()])
+  const pipes: Pipe[] = []
+  await join(host, 'node', { incoming: (pipe) => pipes.push(pipe) })
+  const link = await join(phone, 'device', { url: `http://${through}/`, transport: 'http' })
+  const pipe = await link.open(host.me.key)
+  // A byte each: as a reply carries them, these take over three times the room they hold.
+  const count = 100_000
+  let received = 0
+  const outcome = Promise.withResolvers<string>()
+  pipe.read(
+    (bytes) => void ((received += bytes.length) === count && outcome.resolve('all arrived')),
+    () => {}
+  )
+  link.onclose = (reason) => outcome.resolve('link closed: ' + reason)
+  const late = setTimeout(() => outcome.resolve(`${received} arrived in time`), 30_000)
+  t.after(() => clearTimeout(late))
+  await eventually(() => pipes.length === 1)
+  held = []
+  for (let i = 0; i < count; i++) pipes[0].send(new Uint8Array(1))
+  await eventually(() => relay.core.stats.forwardedBytes === count)
+  const waiting = held
+  held = undefined
+  for (const send of waiting) send()
+  assert.equal(await outcome.promise, 'all arrived')
 })
