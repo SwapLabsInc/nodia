@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  rmSync,
+  symlinkSync,
   writeFileSync
 } from 'node:fs'
 import { connect, createServer, type AddressInfo } from 'node:net'
@@ -70,7 +73,11 @@ function pretend() {
       WorkingDir: string
     }
     State: { Status: string; Pid: number; Unpublished?: boolean }
-    HostConfig: { PortBindings: Record<string, Binding[]> } & Record<string, unknown>
+    HostConfig: {
+      PortBindings: Record<string, Binding[]>
+      RestartPolicy: { Name: string }
+      NetworkMode: string
+    } & Record<string, unknown>
     NetworkSettings: { Ports: Record<string, Binding[]> }
   }
   const root = join(process.env.HOME!, '.docker-stand-in')
@@ -160,6 +167,24 @@ function pretend() {
         server.close(() => resolve(got))
       })
     })
+  // Docker 29 never publishes a container's ports again once a start failed on one of them,
+  // until the container joins its network anew.
+  const publish = async (box: Box) => {
+    for (const [inner, [at]] of box.State.Unpublished
+      ? []
+      : Object.entries(box.HostConfig.PortBindings)) {
+      // Without a number Docker picks one, and a different one every time.
+      const port = await listen(at.HostIp, Number(at.HostPort))
+      if (!port) {
+        box.NetworkSettings.Ports = {}
+        save({ ...box, State: { ...box.State, Unpublished: true } })
+        refuse(
+          `Error response from daemon: Bind for ${at.HostIp}:${at.HostPort} failed: port is already allocated`
+        )
+      }
+      box.NetworkSettings.Ports[inner] = [{ HostIp: at.HostIp, HostPort: String(port) }]
+    }
+  }
   const world = (box: Box) => {
     const bin = join(root, box.Id, 'bin')
     return {
@@ -170,6 +195,18 @@ function pretend() {
         ...(fs.existsSync(bin) ? { PATH: bin } : {})
       }
     }
+  }
+
+  const launch = async (box: Box) => {
+    await publish(box)
+    const main = spawn(box.Config.Entrypoint[0], box.Config.Cmd, {
+      ...world(box),
+      detached: true,
+      stdio: 'ignore'
+    })
+    main.unref()
+    box.State = { ...box.State, Status: 'running', Pid: main.pid ?? 0 }
+    save(box)
   }
 
   async function act() {
@@ -238,7 +275,8 @@ function pretend() {
             PidsLimit: Number(one['--pids-limit'] ?? 0),
             CapDrop: many['--cap-drop'],
             SecurityOpt: many['--security-opt'],
-            RestartPolicy: { Name: one['--restart'] ?? 'no' }
+            RestartPolicy: { Name: one['--restart'] ?? 'no' },
+            NetworkMode: 'bridge'
           },
           NetworkSettings: { Ports: {} }
         })
@@ -248,29 +286,7 @@ function pretend() {
       case 'restart': {
         const box = find(args.at(-1))
         if (verb === 'restart') stop(box)
-        if (box.State.Status !== 'running') {
-          // Docker 29 never publishes a container's ports again once a start failed on one.
-          const wanted = box.State.Unpublished ? [] : Object.entries(box.HostConfig.PortBindings)
-          for (const [inner, [at]] of wanted) {
-            // Without a number Docker picks one, and a different one every time.
-            const port = await listen(at.HostIp, Number(at.HostPort))
-            if (!port) {
-              save({ ...box, State: { ...box.State, Unpublished: true } })
-              refuse(
-                `Error response from daemon: Bind for ${at.HostIp}:${at.HostPort} failed: port is already allocated`
-              )
-            }
-            box.NetworkSettings.Ports[inner] = [{ HostIp: at.HostIp, HostPort: String(port) }]
-          }
-          const main = spawn(box.Config.Entrypoint[0], box.Config.Cmd, {
-            ...world(box),
-            detached: true,
-            stdio: 'ignore'
-          })
-          main.unref()
-          box.State = { ...box.State, Status: 'running', Pid: main.pid ?? 0 }
-          save(box)
-        }
+        if (box.State.Status !== 'running') await launch(box)
         return console.log(box.Id)
       }
       case 'exec': {
@@ -299,6 +315,26 @@ function pretend() {
       }
       case 'stop':
         return stop(find(args.at(-1)))
+      case 'update': {
+        const box = find(args.at(-1))
+        box.HostConfig.RestartPolicy = { Name: option('--restart') ?? 'no' }
+        return save(box)
+      }
+      case 'network': {
+        const box = find(args.at(-1))
+        box.NetworkSettings.Ports = {}
+        box.State.Unpublished = args[0] !== 'connect'
+        if (!box.State.Unpublished && box.State.Status !== 'exited') await publish(box)
+        return save(box)
+      }
+      // Not a Docker command. What a restart of the machine does to one container: every process
+      // in it ends, frozen or not, and only its restart policy brings it back.
+      case 'crash': {
+        const box = find(args.at(-1))
+        stop(box)
+        if (box.HostConfig.RestartPolicy.Name === 'unless-stopped') await launch(box)
+        return
+      }
       case 'rm': {
         const box = find(args.at(-1))
         stop(box)
@@ -547,18 +583,61 @@ export function local(pc: Computer): Place {
   executable(join(bin, 'docker'), real())
   return { pc, where: [], bin, docker: direct(bin) }
 }
+// Places that come before the account's own in the search for a docker outside the PATH. A machine
+// that has one there cannot show what happens without.
+const shadowed = ['/usr/local/bin', '/opt/homebrew/bin'].some((dir) =>
+  existsSync(join(dir, 'docker'))
+)
+export const installed = shadowed || existsSync('/usr/bin/docker')
+// Where a test puts a docker for an account that has none in its PATH.
+export const beyond = (home: string, bin: string) => (shadowed ? bin : join(home, '.docker', 'bin'))
+// Every tool of this machine except docker, as a PATH for an account that does not have it there.
+function withoutDocker(pc: Computer) {
+  const tools = join(pc.root, 'tools')
+  mkdirSync(tools)
+  for (const dir of (process.env.PATH ?? '').split(':').reverse())
+    for (const tool of existsSync(dir) ? readdirSync(dir) : [])
+      if (tool !== 'docker') {
+        rmSync(join(tools, tool), { force: true })
+        symlinkSync(join(dir, tool), join(tools, tool))
+      }
+  return tools
+}
 // The engine on the far side is the real one where there is one, and the stand-in where not.
-export async function remote(pc: Computer, options?: Parameters<typeof sshHost>[1]) {
-  const host = await sshHost(pc, options)
-  if (engine) executable(join(host.bin, 'docker'), real())
-  else standIn(host.bin)
+// `outside` keeps docker out of the session's PATH, in the place where Docker Desktop puts it.
+export async function remote(pc: Computer, options: { outside?: boolean } = {}) {
+  const outside = options.outside && !shadowed
+  const host = await sshHost(pc, outside ? { path: withoutDocker(pc) } : {})
+  const bin = outside ? join(host.home, '.docker', 'bin') : host.bin
+  if (engine) {
+    mkdirSync(bin, { recursive: true })
+    executable(join(bin, 'docker'), real())
+  } else standIn(bin)
   return {
     pc,
     where: ['--provider', 'ssh', '--host', 'devbox'],
-    bin: host.bin,
-    docker: direct(host.bin, { ...process.env, HOME: host.home }),
+    bin,
+    docker: direct(bin, { ...process.env, HOME: host.home }),
     host
   } satisfies Place
+}
+// From now on the machine of this name takes twenty seconds to say nothing.
+export function silence(pc: Computer, name: string) {
+  const ssh = join(pc.root, 'bin', 'ssh')
+  const through = readFileSync(ssh, 'utf8').replace('#!/bin/sh\n', '')
+  executable(ssh, `#!/bin/sh\ncase " $* " in *" -- ${name} "*) exec sleep 20;; esac\n${through}`)
+}
+
+// What a restart of the machine does to one container: every process in it ends, frozen or not,
+// and only its restart policy brings it back.
+export function crash(place: Place, container: string) {
+  if (!engine) return void place.docker('crash', container)
+  if (place.docker('inspect', '--format', '{{.State.Status}}', container) === 'paused')
+    place.docker('unpause', container)
+  // It ends this command's own shell too, so its exit code says nothing.
+  spawnSync(join(place.bin, 'docker'), ['exec', container, '/bin/sh', '-c', 'kill -9 -1'], {
+    timeout: 60_000
+  })
 }
 
 export const imageOf = (world: Stage, bare = false) =>
@@ -579,44 +658,91 @@ export async function up(place: Place, name: string, config: string) {
     `label=${owner}=${workspaceId}`
   )
   assert.match(container, /^[a-f0-9]{64}$/)
-  return { workspaceId, container }
+  return { workspaceId, container, said: made.stderr }
 }
 
 // `src` reads HOME when it loads, so its functions run in a process that has the computer's HOME:
 // the test file itself, started again. `serving` is what that process does instead of testing.
 export function service(
   pc: Computer,
-  ...call: ['accessPort', string, string] | ['hostCommand', string, string, string]
+  ...call:
+    | ['accessPort', string, string]
+    | ['hostCommand', string, string, string]
+    | ['machineCommand', string, string]
+    | ['beside', string, string, string, string]
 ): unknown {
   const child = spawnSync(process.execPath, [process.argv[1]], {
     encoding: 'utf8',
     cwd: pc.home,
     env: { ...pc.env, NODIA_TEST_SERVICE: JSON.stringify(call) },
-    timeout: 60_000
+    timeout: 90_000
   })
   const reply = JSON.parse(child.stdout) as { value?: unknown; error?: string }
   if (reply.error !== undefined) throw new Error(reply.error)
   return reply.value
 }
+type Built = { program: string; args: string[] }
+// What one process sees that asks about a healthy workspace and a silent one at the same time.
+export type Beside = {
+  // Until it held the commands for both.
+  built: number
+  // Until the healthy workspace had answered.
+  answered: number
+  output: string
+  // The longest that the process could do nothing else.
+  stalled: number
+  // How the reading of the silent machine's port ended, and when.
+  port: string
+  gaveUp: number
+}
 export async function serving(
   load: () => Promise<{
-    accessPort: (name: string, expected: string) => Promise<number | undefined>
-    hostCommand: (
-      name: string,
-      expected: string,
-      script: string
-    ) => Promise<{ program: string; args: string[] }>
+    accessPort: (name: string, expected: string, limit?: number) => Promise<number | undefined>
+    guestCommand: (name: string, expected: string, script: string) => Promise<Built>
+    hostCommand: (name: string, expected: string, script: string) => Promise<Built>
+    machineCommand: (machine: string, script: string) => Built
   }>
 ) {
   if (!process.env.NODIA_TEST_SERVICE) return
-  const [call, name, expected, script] = JSON.parse(process.env.NODIA_TEST_SERVICE) as string[]
+  const [call, ...rest] = JSON.parse(process.env.NODIA_TEST_SERVICE) as string[]
+  const ran = ({ program, args }: Built) => execFileSync(program, args, { encoding: 'utf8' }).trim()
   let reply: object
   try {
-    const { accessPort, hostCommand } = await load()
-    if (call === 'accessPort') reply = { value: await accessPort(name, expected) }
+    const { accessPort, guestCommand, hostCommand, machineCommand } = await load()
+    if (call === 'accessPort') reply = { value: await accessPort(rest[0], rest[1]) }
+    else if (call === 'hostCommand')
+      reply = { value: ran(await hostCommand(rest[0], rest[1], rest[2])) }
+    else if (call === 'machineCommand') reply = { value: ran(machineCommand(rest[0], rest[1])) }
     else {
-      const { program, args } = await hostCommand(name, expected, script)
-      reply = { value: execFileSync(program, args, { encoding: 'utf8' }).trim() }
+      const [near, nearId, far, farId] = rest
+      const start = performance.now()
+      const since = () => Math.round(performance.now() - start)
+      let stalled = 0
+      let last = start
+      const ticking = setInterval(() => {
+        stalled = Math.max(stalled, performance.now() - last)
+        last = performance.now()
+      }, 20)
+      const reading = accessPort(far, farId, 1500).then(
+        () => ['answered', since()] as const,
+        (error: Error) => [error.message, since()] as const
+      )
+      // By now the reading is out on the network and waits there. The silent machine's own
+      // commands are still handed out at once: nothing of it is held meanwhile.
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await guestCommand(far, farId, 'true')
+      await hostCommand(far, farId, 'true')
+      const { program, args } = await guestCommand(near, nearId, 'echo fine')
+      const built = since()
+      const output = await new Promise<string>((resolve) =>
+        execFile(program, args, (_, stdout) => resolve(stdout.trim()))
+      )
+      const answered = since()
+      const [port, gaveUp] = await reading
+      clearInterval(ticking)
+      reply = {
+        value: { built, answered, output, stalled: Math.round(stalled), port, gaveUp } as Beside
+      }
     }
   } catch (error) {
     reply = { error: (error as Error).message }
@@ -629,11 +755,14 @@ export async function serving(
 export async function scenario(place: Place, world: Stage) {
   const { pc, docker } = place
   const spare = await freePort()
-  const { workspaceId, container } = await up(
+  const { workspaceId, container, said } = await up(
     place,
     'shop',
     `${imageOf(world)}  cpu: 1\n  memory: 1GB\nports: [${spare}]\nsetup:\n  - echo made > by-setup\n`
   )
+  // The first workspace on a machine is the moment to say what Docker there amounts to: to the
+  // person, beside the answer and not in it.
+  assert.equal(/full control/.test(said), !!place.host, said)
   const limits = JSON.parse(docker('inspect', '--format', '{{json .HostConfig}}', container))
   assert.deepEqual(
     [limits.NanoCpus, limits.Memory, limits.PidsLimit, limits.CapDrop, limits.SecurityOpt],
@@ -695,6 +824,11 @@ export async function scenario(place: Place, world: Stage) {
   assert.equal((await pc.nodia(['destroy', '--name', 'shop', '--confirm'])).code, 0)
   assert.equal(docker('ps', '-aq', '--filter', 'id=' + container), '')
   assert.equal((await pc.nodia(['ls', '--json'])).stdout.trim(), '[]')
+  if (!place.host) return
+  // With the container gone its machine is still reached by name, for what was set up beside it.
+  const beside = 'echo "${NODIA_STAND_IN:-beside} $HOME"'
+  assert.equal(service(pc, 'machineCommand', 'devbox', beside), 'beside ' + place.host.home)
+  assert.throws(() => service(pc, 'machineCommand', '-oProxyCommand=true', beside), /--host/)
 }
 
 // A record as `nodia up` leaves it, for a container that a test made by hand.
@@ -703,7 +837,8 @@ export function register(
   name: string,
   workspaceId: string,
   state: 'creating' | 'running',
-  container?: string
+  container?: string,
+  host = 'devbox'
 ) {
   const registry = join(place.pc.home, '.nodia', 'workspaces')
   mkdirSync(registry, { recursive: true, mode: 0o700 })
@@ -718,7 +853,7 @@ export function register(
       createdAt: Date.now(),
       state,
       target: place.host
-        ? { provider: 'ssh', host: 'devbox', socket, container }
+        ? { provider: 'ssh', host, socket, container }
         : { provider: 'docker', socket, container }
     }),
     { mode: 0o600 }
@@ -758,11 +893,18 @@ if [ "$1" = --host ] && [ "$3" = start ] && [ "$(cat "${dir}/occupy")" -gt 0 ]; 
     waited=$((waited + 1))
   done
 fi
+if [ "$3 $4" = 'network connect' ] && [ -e "${dir}/severed" ]; then
+  echo 'Error response from daemon: no' >&2
+  exit 1
+fi
 exec "${place.bin}/docker-engine" "$@"
 `
   )
   return {
     times: (n: number) => writeFileSync(join(dir, 'occupy'), String(n)),
+    // While this holds, the engine refuses to let a container join a network.
+    severed: (on: boolean) =>
+      on ? writeFileSync(join(dir, 'severed'), '') : rmSync(join(dir, 'severed')),
     taken: () => readFileSync(join(dir, 'taken'), 'utf8').split('\n').filter(Boolean).map(Number),
     // The listeners are this machine's processes, whatever HOME the engine's caller had.
     close: () => spawnSync('pkill', ['-f', join(dir, 'taken')])
@@ -793,48 +935,61 @@ export async function reservesPort(place: Place, world: Stage) {
     assert.notEqual(port, first)
     // The container that could not have its port is gone, and one took its place.
     assert.equal(named(workspaceId), container)
+    const resume = () => pc.nodia(['resume', '--name', 'shop', '--json'])
+    const reached = async () => {
+      const served = pc.nodia([
+        'run',
+        '--name',
+        'shop',
+        '--',
+        'node',
+        '-e',
+        `require('node:net').createServer(function (s) { s.end('reached'); this.close() }).listen(${port})`
+      ])
+      const heard = await eventually(
+        () =>
+          new Promise<string | undefined>((resolve) => {
+            let text = ''
+            const socket = connect(port, '127.0.0.1')
+            socket.on('data', (d) => (text += d))
+            socket.on('error', () => resolve(undefined))
+            socket.on('close', () => resolve(text || undefined))
+          })
+      )
+      assert.equal((await served).code, 0)
+      return heard
+    }
     // The same number on both sides, on loopback and nowhere else.
     assert.equal(docker('port', container), `${port}/tcp -> 127.0.0.1:${port}`)
-    const served = pc.nodia([
-      'run',
-      '--name',
-      'shop',
-      '--',
-      'node',
-      '-e',
-      `require('node:net').createServer(function (s) { s.end('reached'); this.close() }).listen(${port})`
-    ])
-    const heard = await eventually(
-      () =>
-        new Promise<string | undefined>((resolve) => {
-          let text = ''
-          const socket = connect(port, '127.0.0.1')
-          socket.on('data', (d) => (text += d))
-          socket.on('error', () => resolve(undefined))
-          socket.on('close', () => resolve(text || undefined))
-        })
-    )
-    assert.equal(heard, 'reached')
-    assert.equal((await served).code, 0)
+    assert.equal(await reached(), 'reached')
 
     docker('restart', '-t', '1', container)
     assert.equal(docker('port', container), `${port}/tcp -> 127.0.0.1:${port}`)
     assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
 
     // Stopped, with somebody else on its port: it keeps the number and says which one is in the
-    // way. Docker 29 then never publishes that container's ports again, and what is not published
-    // is never given out as a port.
+    // way. Docker 29 would then never publish that container's ports again by itself. A resume
+    // makes it, and says so when it cannot, without ever pointing away from work that is intact.
     docker('stop', '-t', '1', container)
     assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
     const squatter = await listening(port)
-    const blocked = await pc.nodia(['resume', '--name', 'shop'])
+    const blocked = await resume()
     await new Promise((resolve) => squatter.close(resolve))
     assert.notEqual(blocked.code, 0)
     assert.match(blocked.stderr, new RegExp(`\\b${port}\\b`))
-    assert.equal((await pc.nodia(['resume', '--name', 'shop'])).code, 0)
-    if (docker('port', container) === `${port}/tcp -> 127.0.0.1:${port}`)
-      assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
-    else assert.throws(() => service(pc, 'accessPort', 'shop', workspaceId), /not published/)
+    busy.severed(true)
+    const unrepaired = await resume()
+    busy.severed(false)
+    assert.notEqual(unrepaired.code, 0)
+    assert.match(unrepaired.stderr, /nodia shell/)
+    assert.doesNotMatch(unrepaired.stderr, /destroy/)
+    assert.equal((await pc.nodia(['run', '--name', 'shop', '--', 'cat', 'a'])).stdout, 'hi\n')
+    assert.equal(JSON.parse((await pc.nodia(['ls', '--json'])).stdout)[0].state, 'running')
+    assert.throws(() => service(pc, 'accessPort', 'shop', workspaceId), /nodia resume/)
+    assert.equal(JSON.parse((await resume()).stdout).state, 'running')
+    assert.equal(docker('port', container), `${port}/tcp -> 127.0.0.1:${port}`)
+    assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
+    assert.equal(await reached(), 'reached')
 
     // Five tries, then it gives up and still leaves no container.
     const before = busy.taken().length

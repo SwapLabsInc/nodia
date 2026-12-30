@@ -1,13 +1,28 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { after, before, describe, test, type TestContext } from 'node:test'
 import { startRelay } from '../../src/access/relay/server'
 import {
+  beyond,
+  crash,
   engine,
   freePort,
+  installed,
+  register,
+  silence,
+  type Beside,
   imageOf,
   leavesForeign,
   remote,
@@ -61,12 +76,12 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
     world = await stage()
   })
   after(() => world.close())
-  async function machine(t: TestContext) {
+  async function machine(t: TestContext, options?: Parameters<typeof remote>[1]) {
     const undo = undoing(t)
     const pc = computer(world.relay)
     undo.push(() => pc.close())
     Object.assign(pc.env, world.env)
-    const place = await remote(pc)
+    const place = await remote(pc, options)
     undo.push(async () => {
       await place.host.stop()
       sweep(place.host.home)
@@ -110,15 +125,13 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
     first.close()
 
     // The machine restarts. Every program in the container ends, and nobody is there to help.
-    if (engine) {
-      // Ends every process, this command's own shell included. The engine then starts it again.
-      spawnSync(join(place.bin, 'docker'), ['exec', container, '/bin/sh', '-c', 'kill -9 -1'])
+    crash(place, container)
+    if (engine)
       await eventually(
         () =>
           docker('inspect', '--format', '{{.RestartCount}} {{.State.Status}}', container) ===
           '1 running'
       )
-    } else docker('restart', container)
     const second = await open()
     const listed = await second.channel.call('terminal.list', {})
     assert.deepEqual(
@@ -146,8 +159,18 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
   test('starts a container that has no Node.js for an installed runtime', async (t) => {
     const place = await machine(t)
     const { pc, docker } = place
-    const { container } = await up(place, 'bare', imageOf(world, true))
+    // Made by a program this time, which is told nothing beside its answer.
+    const cwd = pc.project('bare')
+    writeFileSync(join(cwd, 'nodia.yaml'), 'version: 1\n' + imageOf(world, true))
+    const request = { version: 1, method: 'portable.up', name: 'bare', trust: true }
+    const made = await pc.nodia(['rpc'], {
+      cwd,
+      input: JSON.stringify({ ...request, provider: 'ssh', host: 'devbox' })
+    })
     place.undo.push(() => pc.nodia(['destroy', '--name', 'bare', '--confirm']))
+    assert.equal(made.stderr, '')
+    const { workspaceId } = JSON.parse(made.stdout).result
+    const container = docker('ps', '-aq', '--no-trunc', '--filter', `name=nodia-${workspaceId}`)
     const run = (script: string) => pc.nodia(['run', '--name', 'bare', '--', script])
     const installed = `"$HOME/.nodia-runtime/ws-${'0'.repeat(24)}"`
     await run(`mkdir -p ${installed} && : > ${installed}/runtime.cjs`)
@@ -156,6 +179,64 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
       `command -v node; test -f ${installed}/runtime.cjs && cat a; rm -r ${installed}`
     )
     assert.deepEqual([back.stdout, back.code], ['hi\n', 0])
+  })
+
+  test('keeps a paused workspace down when its machine restarts', async (t) => {
+    // Its docker is outside the PATH of the session, where a Mac has it.
+    const place = await machine(t, { outside: true })
+    const { pc, docker } = place
+    const { container } = await up(place, 'shop', imageOf(world))
+    place.undo.push(() => pc.nodia(['destroy', '--name', 'shop', '--confirm']))
+    const now = () =>
+      docker(
+        'inspect',
+        '--format',
+        '{{.HostConfig.RestartPolicy.Name}} {{.State.Status}}',
+        container
+      )
+    const did = async (command: string) =>
+      assert.equal((await pc.nodia([command, '--name', 'shop'])).code, 0, command)
+    assert.equal(now(), 'unless-stopped running')
+    await did('pause')
+    crash(place, container)
+    await eventually(() => now() === 'no exited')
+    // Long enough for an engine that meant to start it again.
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    assert.equal(now(), 'no exited')
+    assert.equal(JSON.parse((await pc.nodia(['ls', '--json'])).stdout)[0].state, 'paused')
+    await did('resume')
+    assert.equal(now(), 'unless-stopped running')
+    assert.equal((await pc.nodia(['run', '--name', 'shop', '--', 'cat', 'a'])).stdout, 'hi\n')
+
+    // A pause or a resume that was cut short is finished by the next one, whichever it is.
+    docker('update', '--restart', 'no', container)
+    await did('resume')
+    assert.equal(now(), 'unless-stopped running')
+    docker('pause', container)
+    await did('pause')
+    assert.equal(now(), 'no paused')
+    await did('resume')
+    assert.equal(now(), 'unless-stopped running')
+  })
+
+  test('does not let a silent machine hold up a workspace on another', async (t) => {
+    const place = await machine(t)
+    const { pc } = place
+    const { workspaceId } = await up(place, 'near', imageOf(world))
+    place.undo.push(() => pc.nodia(['destroy', '--name', 'near', '--confirm']))
+    silence(pc, 'farbox')
+    const far = 'ws-' + randomBytes(12).toString('hex')
+    register(place, 'far', far, 'running', 'f'.repeat(64), 'farbox')
+    const seen = service(pc, 'beside', 'near', workspaceId, 'far', far) as Beside
+    // The commands for both are there at once, the healthy one answers, and the process was
+    // free meanwhile. The port of the silent one is given up at the limit that was asked for.
+    assert.equal(seen.output, 'fine', JSON.stringify(seen))
+    assert.ok(
+      seen.built < 1000 && seen.answered < 5000 && seen.stalled < 1000,
+      JSON.stringify(seen)
+    )
+    assert.notEqual(seen.port, 'answered')
+    assert.ok(seen.gaveUp >= 1400 && seen.gaveUp < 5000, JSON.stringify(seen))
   })
 
   test('reserves one loopback port that stays the same', async (t) => {
@@ -187,7 +268,7 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
     const odd = 'Host box-odd\n  SetEnv DOCKER_CONTEXT=nodia-test-no-such-context\n'
     const host = await sshHost(pc, {
       path: join(pc.root, 'remote-bin'),
-      names: [...Object.keys(engines), 'box-odd'],
+      names: [...Object.keys(engines), 'box-odd', 'box-broken'],
       client:
         odd +
         Object.entries(engines)
@@ -213,33 +294,57 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
     }
     const said: Record<string, string> = {}
     said['box-gone'] = await refusal('box-gone')
-    // The account's PATH has no docker in it yet.
-    said.devbox = await refusal('devbox')
-    // From here on there is a client. Which engine it would talk to depends on the name used.
+    // This computer with nothing but Git on its PATH.
+    const tools = join(pc.root, 'git-only')
+    mkdirSync(tools)
+    const git = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    symlinkSync(git, join(tools, 'git'))
+    const none = await pc.nodia(['up', '--name', 'shop', '--json'], { cwd, env: { PATH: tools } })
+    assert.notEqual(none.code, 0)
+    assert.match(none.stderr, /https:\/\/docs\.docker\.com\/engine\/install\//)
+    said['this computer'] = none.stderr
+    // The account's PATH has no docker in it either. Where the machine has none in the usual
+    // places beyond it, that is the same answer, and one that cannot be run is another.
+    const outside = join(host.home, '.docker', 'bin')
+    if (!installed) {
+      assert.equal(await refusal('devbox'), none.stderr.replaceAll('this computer', 'devbox'))
+      mkdirSync(outside, { recursive: true })
+      symlinkSync(join(pc.root, 'no-such-docker'), join(outside, 'docker'))
+      said['box-broken'] = await refusal('box-broken')
+      rmSync(join(outside, 'docker'))
+    }
+    // From here on there is a client, still outside the PATH: where Docker Desktop puts it. Which
+    // engine it would talk to depends on the name used.
+    const client = beyond(host.home, host.bin)
     if (engine) {
       // The real client, without the rights that NODIA_TEST_DOCKER may add.
-      const client = execFileSync('/bin/sh', ['-c', `command -v ${engine.at(-1)}`], {
+      const real = execFileSync('/bin/sh', ['-c', `command -v ${engine.at(-1)}`], {
         encoding: 'utf8'
       })
-      writeFileSync(join(host.bin, 'docker'), `#!/bin/sh\nexec ${client.trim()} "$@"\n`, {
+      mkdirSync(client, { recursive: true })
+      writeFileSync(join(client, 'docker'), `#!/bin/sh\nexec ${real.trim()} "$@"\n`, {
         mode: 0o755
       })
-    } else standIn(host.bin)
+    } else standIn(client)
     chmodSync(join(sockets, 'denied'), 0)
     for (const name of [...Object.keys(engines), 'box-odd']) said[name] = await refusal(name)
-    // Six problems, six answers, and each names the machine it is about. The last one is for
-    // whatever Nodia cannot tell, which is not allowed to pass for one of the others.
-    const answers = Object.entries(said).map(([name, text]) => text.replaceAll(name, 'HOST'))
-    assert.equal(new Set(answers).size, 6, JSON.stringify(said))
+    // Every problem has an answer of its own, and each names the machine it is about. The last
+    // one is for whatever Nodia cannot tell, which is not allowed to pass for one of the others.
+    const answers = Object.entries(said).map(([name, text]) =>
+      text.replaceAll(`ssh ${name} `, '').replaceAll(name, 'HOST')
+    )
+    assert.equal(new Set(answers).size, Object.keys(said).length, JSON.stringify(said))
+    assert.ok(answers.length >= 6)
     for (const answer of answers) assert.match(answer, /HOST/)
-    assert.match(said.devbox, /https:\/\/docs\.docker\.com\/engine\/install\//)
-    // Who may use Docker controls the machine. That is said where access is asked for, and once.
+    // Who may use Docker controls the machine. Among the refusals that is said where access is
+    // asked for, and nowhere else.
     assert.deepEqual(
       Object.keys(said).filter((name) => /full control/.test(said[name])),
       ['box-denied']
     )
-    // This computer answers for its own Docker in the same words. A context that was chosen
-    // counts before DOCKER_HOST, as it does for Docker itself.
+    // This computer answers for its own Docker in the same words. A context that was chosen counts
+    // before DOCKER_HOST here, as it did before containers on SSH machines. Docker itself decides
+    // the other way round.
     const contexts = join(pc.home, '.docker-stand-in', 'contexts')
     mkdirSync(contexts, { recursive: true })
     writeFileSync(join(contexts, 'far'), engines['box-elsewhere'])
@@ -255,7 +360,10 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
       const same = said[name].replaceAll(`ssh ${name} `, '').replaceAll(name, 'this computer')
       assert.equal(here.stderr, same, JSON.stringify(env))
     }
-    assert.deepEqual(readdirSync(host.home), [])
+    assert.deepEqual(
+      readdirSync(host.home).filter((entry) => entry !== '.docker'),
+      []
+    )
     assert.equal(existsSync(join(pc.home, '.nodia', 'workspaces', 'shop.json')), false)
     assert.equal((await pc.nodia(['ls', '--json'])).stdout.trim(), '[]')
   })
