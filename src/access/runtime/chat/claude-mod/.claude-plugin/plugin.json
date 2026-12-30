@@ -1,0 +1,6 @@
+{
+  "name": "nodia",
+  "version": "0.1.0",
+  "description": "Shows this session in the Nodia app on a paired phone",
+  "author": { "name": "Nodia" }
+}

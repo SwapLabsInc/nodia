@@ -4,6 +4,8 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { AccessFault, target } from '../protocol/schema'
 import { runAgent } from './agent'
+import { ask as askPhone } from './chat/ask'
+import { bridge } from './chat/bridge'
 import { exits, runDaemon } from './daemon'
 import { hostTerminal, launch } from './host'
 import { dial } from '../local/peer'
@@ -155,6 +157,13 @@ async function main(): Promise<unknown> {
       await peer.ask({ do: 'activity', state: argument }, 800)
       process.exit(0)
     }
+    // Both run inside Claude Code, under the same rule as the hook above.
+    case 'ask':
+      await askPhone()
+      process.exit(0)
+    case 'bridge':
+      await bridge()
+      process.exit(0)
     case 'agent':
       return runAgent(workspace(), program, rest)
   }
@@ -169,7 +178,7 @@ main().then(
     }
   },
   (error) => {
-    if (mode === 'hook') process.exit(0)
+    if (mode === 'hook' || mode === 'ask' || mode === 'bridge') process.exit(0)
     const message =
       error instanceof AccessFault || mode === 'agent' ? error.message : 'Invalid request'
     console.error('nodia-runtime:', message)
