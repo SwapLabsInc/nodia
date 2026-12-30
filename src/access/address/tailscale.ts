@@ -56,37 +56,39 @@ const status = z.object({
     .nullish(),
   CertDomains: z.array(z.string()).nullish()
 })
-const config = z
-  .object({
-    TCP: z
-      .record(
-        z.string(),
-        z.object({
-          HTTPS: z.boolean().nullish(),
-          HTTP: z.boolean().nullish(),
-          TCPForward: z.string().nullish()
-        })
-      )
-      .nullish(),
-    Web: z
-      .record(
-        z.string(),
-        z.object({
-          Handlers: z
-            .record(
-              z.string(),
-              z.object({
-                Proxy: z.string().nullish(),
-                Path: z.string().nullish(),
-                Text: z.string().nullish()
-              })
-            )
-            .nullish()
-        })
-      )
-      .nullish(),
-    AllowFunnel: z.record(z.string(), z.boolean()).nullish()
-  })
+const section = z.object({
+  TCP: z
+    .record(
+      z.string(),
+      z.object({
+        HTTPS: z.boolean().nullish(),
+        HTTP: z.boolean().nullish(),
+        TCPForward: z.string().nullish()
+      })
+    )
+    .nullish(),
+  Web: z
+    .record(
+      z.string(),
+      z.object({
+        Handlers: z
+          .record(
+            z.string(),
+            z.object({
+              Proxy: z.string().nullish(),
+              Path: z.string().nullish(),
+              Text: z.string().nullish()
+            })
+          )
+          .nullish()
+      })
+    )
+    .nullish(),
+  AllowFunnel: z.record(z.string(), z.boolean()).nullish()
+})
+// What `serve` without `--bg` set up, for as long as that command runs in somebody's terminal.
+const config = section
+  .extend({ Foreground: z.record(z.string(), section.nullable()).nullish() })
   .nullable()
 
 // Warnings may surround the JSON. Anything else that breaks it is an answer nobody understands.
@@ -132,10 +134,17 @@ const said = (ran: Ran, words: RegExp) => ran.code !== 0 && words.test(ran.err +
 const hostName =
   /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/
 
-export async function read(run: Run, at: Where, until = Date.now() + 2 * statusMs) {
+export const read = async (run: Run, at: Where) => (await inspect(run, at)).tailscale
+
+// The state, and the machine's name in the network wherever the answer has one.
+async function inspect(
+  run: Run,
+  at: Where,
+  until = Date.now() + 2 * statusMs
+): Promise<{ tailscale: Tailscale; host?: string }> {
   const left = () => Math.max(1, Math.min(statusMs, until - Date.now()))
   const ran = await run(['status', '--json'], left())
-  if (ran === 'missing') return { state: 'missing' } as const
+  if (ran === 'missing') return { tailscale: { state: 'missing' } }
   let parsed = status.safeParse(json(ran.out))
   if (!parsed.success && ran.code !== 'timeout') {
     // A large network lists more peers than fit. This form leaves them out, and maybe names too.
@@ -145,19 +154,19 @@ export async function read(run: Run, at: Where, until = Date.now() + 2 * statusM
   }
   if (!parsed.success) {
     if (ran.code === 'timeout') throw fault('silent', at)
-    if (said(ran, down)) return { state: 'stopped' } as const
+    if (said(ran, down)) return { tailscale: { state: 'stopped' } }
     throw fault('unknown', at)
   }
   const { BackendState, AuthURL, Self, User, CertDomains } = parsed.data
-  if (BackendState === 'Stopped') return { state: 'stopped' } as const
+  const name = (Self?.DNSName ?? '').replace(/\.$/, '').toLowerCase()
+  const host = hostName.test(name) ? name : undefined
+  if (BackendState === 'Stopped') return { tailscale: { state: 'stopped' }, host }
   if (BackendState === 'NeedsLogin' || BackendState === 'NeedsMachineAuth')
-    return { state: 'login', url: trusted(AuthURL) } as const
-  if (BackendState !== 'Running') throw fault('unknown', at)
-  const host = (Self?.DNSName ?? '').replace(/\.$/, '').toLowerCase()
-  if (!hostName.test(host)) throw fault('unknown', at)
+    return { tailscale: { state: 'login', url: trusted(AuthURL) }, host }
+  if (BackendState !== 'Running' || !host) throw fault('unknown', at)
   // Empty while the network has HTTPS certificates turned off.
   const certified = (CertDomains ?? []).map((d) => d.toLowerCase())
-  if (!certified.length) return { state: 'consent' } as const
+  if (!certified.length) return { tailscale: { state: 'consent' }, host }
   if (!certified.includes(host)) throw fault('unknown', at)
   const id = Self?.UserID
   const user =
@@ -165,7 +174,12 @@ export async function read(run: Run, at: Where, until = Date.now() + 2 * statusM
       ? undefined
       : (User?.[String(id)] ?? Object.values(User ?? {}).find((u) => u.ID === id))
   const account = label.safeParse(user?.LoginName)
-  return { state: 'ready', host, account: account.success ? account.data : undefined } as const
+  const tailscale: Tailscale = {
+    state: 'ready',
+    host,
+    account: account.success ? account.data : undefined
+  }
+  return { tailscale, host }
 }
 
 export function serve(run: Run, port: number, at: Where): Publisher {
@@ -175,8 +189,9 @@ export function serve(run: Run, port: number, at: Where): Publisher {
   const flags = ['serve', '--bg', `--https=${port}`, target]
   const left = (until: number, most: number) => Math.max(1, Math.min(most, until - Date.now()))
 
-  // Who has this port: nobody, Nodia (exactly what `flags` makes), or something else.
-  async function held(until: number) {
+  // Who has this port: nobody, Nodia (exactly what `flags` makes), something else, or `stale`:
+  // what Nodia made, but no longer under this machine's name. Without a name any of Nodia's counts.
+  async function held(until: number, host?: string) {
     const ran = await run(['serve', 'status', '--json'], left(until, statusMs))
     if (ran === 'missing') return 'missing'
     if (ran.code === 'timeout') throw fault('silent', at)
@@ -185,25 +200,34 @@ export function serve(run: Run, port: number, at: Where): Publisher {
       if (said(ran, down)) throw blocked({ state: 'stopped' }, at)
       throw fault(said(ran, denied) ? 'operator' : 'unknown', at)
     }
-    const tcp = parsed.data?.TCP?.[String(port)]
     const on = ([name]: [string, unknown]) => name.endsWith(':' + port)
+    const funnelled = (part?: z.infer<typeof section> | null) =>
+      Object.entries(part?.AllowFunnel ?? {}).some((e) => on(e) && e[1])
+    const uses = (part: z.infer<typeof section> | null) =>
+      !!part?.TCP?.[String(port)] || Object.entries(part?.Web ?? {}).some(on) || funnelled(part)
+    if (Object.values(parsed.data?.Foreground ?? {}).some(uses)) return 'foreign'
+    const tcp = parsed.data?.TCP?.[String(port)]
     const web = Object.entries(parsed.data?.Web ?? {}).filter(on)
-    const funnel = Object.entries(parsed.data?.AllowFunnel ?? {}).some((e) => on(e) && e[1])
-    if (!tcp && !web.length && !funnel) return 'free'
-    const handlers = Object.entries(web[0]?.[1].Handlers ?? {})
-    const [mount, handler] = handlers[0] ?? []
-    return tcp?.HTTPS === true &&
-      !tcp.HTTP &&
-      !tcp.TCPForward &&
-      !funnel &&
-      web.length === 1 &&
-      handlers.length === 1 &&
-      mount === '/' &&
-      handler?.Proxy === target &&
-      !handler.Path &&
-      !handler.Text
-      ? 'ours'
-      : 'foreign'
+    if (!tcp && !web.length && !funnelled(parsed.data)) return 'free'
+    const made = web.every(([, site]) => {
+      const handlers = Object.entries(site.Handlers ?? {})
+      const [mount, handler] = handlers[0] ?? []
+      return (
+        handlers.length === 1 &&
+        mount === '/' &&
+        handler?.Proxy === target &&
+        !handler.Path &&
+        !handler.Text
+      )
+    })
+    if (
+      !made ||
+      funnelled(parsed.data) ||
+      (tcp && (tcp.HTTPS !== true || tcp.HTTP || tcp.TCPForward))
+    )
+      return 'foreign'
+    // Entries are kept under the machine's name, and one under an older name serves nobody.
+    return tcp && web.some(([name]) => !host || name === `${host}:${port}`) ? 'ours' : 'stale'
   }
   // Called once the configuration has shown that a command did not do what was asked.
   function why(ran: Ran | 'missing', known?: Tailscale) {
@@ -218,18 +242,18 @@ export function serve(run: Run, port: number, at: Where): Publisher {
   return {
     async ensure(): Promise<Address> {
       const until = Date.now() + 45_000
-      const before = await read(run, at, until)
+      const { tailscale: before, host } = await inspect(run, at, until)
       if (before.state !== 'ready' && before.state !== 'consent') throw blocked(before, at)
-      const holder = await held(until)
+      const holder = await held(until, host)
       if (holder === 'foreign') throw new AccessFault('conflict', messages.foreign(at))
       let ran: Ran | 'missing' | undefined
       // Without HTTPS the same command is how the address to allow it is learned.
       if (holder !== 'ours' || before.state === 'consent') {
         ran = await run(flags, left(until, serveMs))
         // Its reply may be lost, or worded in a new way. The configuration decides.
-        if ((await held(until)) !== 'ours') throw why(ran, before)
+        if ((await held(until, host)) !== 'ours') throw why(ran, before)
       }
-      const now = before.state === 'ready' ? before : await read(run, at, until)
+      const now = before.state === 'ready' ? before : (await inspect(run, at, until)).tailscale
       if (now.state === 'consent')
         throw blocked(
           { state: 'consent', url: ran && ran !== 'missing' ? printed(ran) : undefined },
@@ -242,11 +266,15 @@ export function serve(run: Run, port: number, at: Where): Publisher {
     },
     async withdraw() {
       const until = Date.now() + 30_000
+      // The name tells this machine's entry from one left under an older name. Whatever keeps it
+      // from being read here is reported by the next command.
+      const known = await inspect(run, at, until).catch(() => undefined)
+      if (known?.tailscale.state === 'missing') return
       // Something else on this port is not Nodia's to remove, and nothing at all is already done.
-      if ((await held(until)) !== 'ours') return
+      if ((await held(until, known?.host)) !== 'ours') return
       // Never `reset`: that would take away everything else served from this machine.
       const ran = await run([...flags, 'off'], left(until, serveMs))
-      if ((await held(until)) === 'ours') throw why(ran)
+      if ((await held(until, known?.host)) === 'ours') throw why(ran)
     }
   }
 }
