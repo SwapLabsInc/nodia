@@ -27,6 +27,8 @@ export type Records = {
   wake: Record<string, string>
   // A workspace that had proven its key said that this phone was removed.
   removed: true
+  // How the app looks and behaves on this phone. Read by options.ts, which trusts none of it.
+  options: unknown
 }
 
 let opened: Promise<IDBDatabase> | undefined
@@ -56,17 +58,16 @@ export const save = <K extends keyof Records>(key: K, value: Records[K]) =>
 // pairing is therefore written only while the stored pairing is still `mine`, and that is decided
 // inside the transaction that writes. False means that another pairing is stored now, and that
 // nothing was written.
+type Pairing = Pick<Paired, 'owner' | 'network' | 'pairedAt'>
+const same = (a: Pairing, b: Pairing) =>
+  a.owner === b.owner && a.network === b.network && a.pairedAt === b.pairedAt
 export async function whileMine(mine: Paired, write: (store: IDBObjectStore) => void) {
   let still = false
   await run('readwrite', (store) => {
     const stored = store.get('paired')
     stored.onsuccess = () => {
       const now = paired.safeParse(stored.result)
-      still =
-        now.success &&
-        now.data.owner === mine.owner &&
-        now.data.network === mine.network &&
-        now.data.pairedAt === mine.pairedAt
+      still = now.success && same(now.data, mine)
       if (still) write(store)
     }
     return stored
@@ -82,7 +83,17 @@ export async function loadPaired(): Promise<Paired | undefined> {
   if (current.success) return current.data
   const { relay: _relay, ...rest } = pairedBefore.parse(stored)
   const upgraded: Paired = { v: 2, ...rest }
-  await save('paired', upgraded)
+  // Another tab may have paired again since this was read. The record is rewritten only while it
+  // is still the one that was read. If it is not, this tab finds out the first time it stores
+  // something of its own.
+  await run('readwrite', (store) => {
+    const stored = store.get('paired')
+    stored.onsuccess = () => {
+      const now = pairedBefore.safeParse(stored.result)
+      if (now.success && same(now.data, rest)) store.put(upgraded, 'paired')
+    }
+    return stored
+  })
   return upgraded
 }
 
