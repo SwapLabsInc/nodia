@@ -315,7 +315,8 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
           ? onlyTerminal
           : ''
     said(why, () => (why ? [h('p', {}, why), openTerminal()] : []))
-    change(note, { text: session.note })
+    const stopping = page?.turn !== undefined && session.stopping === page.turn
+    change(note, { text: session.note || (stopping ? 'Stopping…' : '') })
 
     grow()
     const text = input.value.trim()

@@ -45,6 +45,9 @@ async function world(t: TestContext, options: { old?: boolean } = {}) {
   const say = {
     page: pages.idle as ChatPage,
     callers: ['inventory', 'attach'] as Scope[],
+    // Whoever connects while this is set is held up for so long before being let in.
+    greet: undefined as Promise<void> | undefined,
+    greeted: 0,
     // Answers a method in place of the script. It throws to refuse, and never returns to be silent.
     on: {} as Record<string, (params: any) => unknown>
   }
@@ -84,11 +87,15 @@ async function world(t: TestContext, options: { old?: boolean } = {}) {
     ticket: await net.ticket(node.me.key, 'node'),
     incoming: (pipe) => {
       const served = new Set<string>()
-      void accept<'runtime'>(pipe, node.me, () => ({
-        welcome: { software: 'test' },
-        callers: () => say.callers,
-        handlers: handlers(served)
-      })).then(
+      void accept<'runtime'>(pipe, node.me, async () => {
+        if (say.greet) say.greeted++
+        await say.greet
+        return {
+          welcome: { software: 'test' },
+          callers: () => say.callers,
+          handlers: handlers(served)
+        }
+      }).then(
         (channel) => {
           open.set(channel, served)
           void channel.closed.then(() => open.delete(channel))
@@ -763,12 +770,23 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     w.say.on['terminal.attach'] = async () => (await attach.promise, attached)
     await button(page, 'Terminal').click()
     await eventually(() => w.held('terminal.attach') === 1 && w.held('chat.read') === 0)
-    // The terminal left while it is still being attached: its connection goes, and what it hears
+    // The terminal left while it is still being attached: its connection goes. What it hears
     // afterwards is not said under the chat.
     await button(page, 'Chat').click()
     await page.getByText('The cookie is renewed').waitFor()
     attach.resolve()
     await eventually(() => w.held('terminal.attach') === 0)
+    // And left while its connection is still being made.
+    const greeting = Promise.withResolvers<void>()
+    w.say.greet = greeting.promise
+    await button(page, 'Terminal').click()
+    await eventually(() => w.say.greeted === 1)
+    w.say.greet = undefined
+    await button(page, 'Chat').click()
+    await page.getByText('The cookie is renewed').waitFor()
+    // Not before the chat has come to rest: whatever it draws next would hide what was drawn over it.
+    await page.waitForTimeout(600)
+    greeting.resolve()
     await page.waitForTimeout(300)
     assert.equal(await page.getByText('Someone else is typing on another device.').count(), 0)
     // And the terminal left for the list.

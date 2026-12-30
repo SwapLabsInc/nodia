@@ -58,8 +58,10 @@ export class ChatSession {
   unsent?: Message & { lost: boolean }
   // A message of this phone that waits for the agent.
   queued?: Message
-  // The request that this phone has answered, or does away with by stopping the agent.
+  // The request that this phone has answered, or does away with by stopping the agent, and the
+  // turn that it has told to stop.
   answered?: string
+  stopping?: string
   // One sentence about what became of the last thing somebody did here.
   note = ''
   busy = false
@@ -294,9 +296,16 @@ export class ChatSession {
     this.listener.changed()
     return reply
   }
+  // It is stopping from the tap until its turn is over, or until somebody says that it is not.
   stop() {
     const { turn, waiting } = this.page ?? {}
-    return turn && this.recall(this.settle('chat.stop', { turn }, 'Stopping…'), waiting)
+    if (!turn) return
+    this.stopping = turn
+    const stopped = this.settle('chat.stop', { turn }, '').then((reply) => {
+      if (!reply || reply === 'lost') this.stopping = undefined
+      return reply
+    })
+    return this.recall(stopped, waiting)
   }
   // Names the request that was on screen under the finger, and goes out only while that is still
   // the one that is asked and has no answer from here. It is never repeated.
