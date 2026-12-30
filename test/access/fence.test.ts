@@ -18,6 +18,17 @@ test('a machine whose lease is held elsewhere is not touched until the holder le
   const url = `http://127.0.0.1:${relay.port}/`
   const pc = computer(url)
   t.after(() => pc.close())
+  // The command line dials the provider as soon as it has any token, even a made-up one. Every
+  // program that this test starts therefore begins with the way out closed.
+  const offline = join(pc.root, 'offline.cjs')
+  writeFileSync(
+    offline,
+    `for (const name of ['http2', 'tls'])
+  require('node:' + name).connect = () => {
+    throw new Error('A test tried to reach the network')
+  }`
+  )
+  pc.env.NODE_OPTIONS = '--require ' + offline
   // A stand-in for the local AgentBox hub that records every request to change something.
   const changes: string[] = []
   const hub = createServer((request, response) => {

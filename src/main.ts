@@ -4,6 +4,7 @@ import {
   points,
   readCatalog,
   restoreGuest,
+  restoreName,
   saveCatalog,
   verifyPoint,
   type Point
@@ -18,7 +19,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { id, isNodiaName, localHub } from './hub'
 import { arm, exclusive, readLease, resources, saveState } from './policy'
-import { fleet } from './fleet'
+import { fleet, launched } from './fleet'
 import { ensureGitRelay } from './git-relay'
 import { prepare, proxy, withSession } from './ssh'
 import { report } from './launch'
@@ -31,7 +32,7 @@ import { onboard } from './setup'
 import { machineName, workspaceId, quote } from './identity'
 import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
-import { powerCli, powerUsage } from './power'
+import { awayFor, awayMs, powerCli, powerUsage } from './power'
 import { checkpointCli, checkpointUsage } from './checkpoint-cli'
 
 import { accessCli, accessUsage } from './access/owner'
@@ -39,6 +40,10 @@ import { takeBack } from './access/owner/authority'
 import { cli, standalone, usage as standaloneUsage } from './workspaces/cli'
 
 const root = join(homedir(), '.nodia')
+// How long a VM that was started can take to show at the hub and the provider. Until then a look
+// that finds nothing has not found out anything.
+const settleMs = 5 * 60_000
+const minutes = (ms: number) => (ms > 60_000 ? Math.ceil(ms / 60_000) + ' minutes' : 'a minute')
 const usage = `${standaloneUsage}
 
 Phone access
@@ -62,7 +67,7 @@ async function main([mode, arg, ...options]: string[]) {
   if (['pair', 'devices', 'access', 'agent'].includes(mode))
     return accessCli(mode, process.argv.slice(3))
   if (mode === 'away') return powerCli(process.argv.slice(3))
-  if (mode === 'checkpoint') return checkpointCli(process.argv.slice(3))
+  if (mode === 'checkpoint') return checkpointCli(process.argv.slice(3), workspace)
   if (mode === 'maintain-cache') return maintain(arg, options[0])
   if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)
@@ -110,15 +115,11 @@ async function workspace(input: WorkspaceCommand) {
     if (input.mode === 'checkpoint.list' || input.mode === 'checkpoint.remove')
       return points(localHub(), logical, input.ref)
     if (input.mode === 'restore') {
-      const p = data.points.find((p) => p.ref === input.ref)
-      const expected = input.expected!
+      const { ref, operationId, expected } = input
+      if (!ref || !operationId || !expected) throw new Fault('invalid_request')
+      const p = data.points.find((p) => p.ref === ref)
       const old = expected.boxId + '.' + expected.sandboxId
-      const candidate = machineName(
-        'restore-' +
-          createHash('sha256')
-            .update(logical + ':' + input.ref + ':' + input.operationId)
-            .digest('hex')
-      )
+      const candidate = restoreName(logical, ref, operationId)
       if (data.current === candidate && data.previous === old && data.replacement) {
         const [boxId, sandboxId] = data.replacement.split('.')
         return instance({ mode: 'connect', name, expected: { boxId, sandboxId } }, logical)
@@ -222,9 +223,44 @@ async function instance(
   if (mode === 'create' || mode === 'destroy') mkdirSync(root, { recursive: true, mode: 0o700 })
   if (mode === 'create') {
     return exclusive(dir, async () => {
-      if (existsSync(dir))
-        throw new Fault('pending', 'Workspace already exists. Check its inventory.')
+      if (existsSync(dir)) {
+        const again = 'then run the same command again.'
+        const sentAt = unsettledSince()
+        if (sentAt === undefined)
+          throw new Fault(
+            'pending',
+            restore
+              ? `An earlier attempt left ${name} behind. nodia fleet lists it. Destroy it, ${again}`
+              : 'Workspace already exists. Check its inventory.'
+          )
+        // Nobody learned whether that submission started a VM. Look for it before another try,
+        // and not before it had the time to show. A time that lies ahead is no time to wait for.
+        const wait = sentAt + settleMs - Date.now()
+        if (wait > 0 && wait <= settleMs)
+          throw new Fault(
+            'pending',
+            `It is not known yet whether an earlier attempt started a VM named ${name}. One ` +
+              'that was started can take a while to show. ' +
+              `Run the same command again in ${minutes(wait)}.`
+          )
+        const there = await launched(name).catch(() => undefined)
+        if (there)
+          throw new Fault(
+            'pending',
+            `An earlier attempt started a VM named ${name} and never attached it. ` +
+              `Destroy it in AgentBox, ${again}`
+          )
+        if (there === undefined)
+          throw new Fault(
+            'pending',
+            `It is still not known whether an earlier attempt started a VM named ${name}: ` +
+              'AgentBox or the provider did not answer. Run the same command again when they do.'
+          )
+        rmSync(dir, { recursive: true, force: true })
+      }
       credentials()
+      // Read before anything is started. A VM that cannot be bounded must not come to exist.
+      const away = awayMs()
       checkRemote(restore?.project ?? process.cwd())
       await hub.doctor()
       const abort = new AbortController()
@@ -294,7 +330,7 @@ async function instance(
             fast = undefined
           const [ssh, armed] = await Promise.allSettled([
             prepare(session, key, target(sandboxId).host, signal),
-            arm(session, id(boxId))
+            arm(session, id(boxId), away)
           ])
           if (ssh.status === 'rejected') throw ssh.reason
           if (armed.status === 'rejected') throw armed.reason
@@ -305,12 +341,26 @@ async function instance(
         if (fast && fast !== 1) schedule(name, fast, sandboxId)
         return { ...ready(boxId, sandboxId), accessScope }
       } catch (error) {
-        if (!jobId)
+        if (!jobId) {
+          // A hub that answered "no" has started nothing, so nothing is left to look for. Its
+          // answer is recognised by the words that `localHub` gives a 4xx reply.
+          if (
+            error instanceof Fault &&
+            error.code === 'hub' &&
+            / HTTP 4\d\d\./.test(error.message)
+          ) {
+            rmSync(dir, { recursive: true, force: true })
+            throw new Fault(
+              'hub',
+              error.message + ' Nothing was started, so the same command can be run again.'
+            )
+          }
           throw new Fault(
             'pending',
-            `Submission status unknown. Check AgentBox for ${name} before retrying.`
+            `It is not known whether a VM named ${name} was started. Run the same command ` +
+              `again in ${minutes(settleMs)}: it looks for that VM before it starts another.`
           )
-        else if (boxId) {
+        } else if (boxId) {
           if (!verifiedSandbox || (await hub.box(boxId)) !== verifiedSandbox)
             throw new Fault('stale_instance')
           await hub.action(boxId, 'destroy')
@@ -319,6 +369,18 @@ async function instance(
         throw error
       }
     })
+  }
+
+  // When a submission was sent whose outcome nobody learned. Its record has no job and no box,
+  // only that time.
+  function unsettledSince(): number | undefined {
+    try {
+      const saved = JSON.parse(readFileSync(state, 'utf8'))
+      if (Number.isFinite(saved.pendingAt) && !saved.jobId && !saved.boxId && !saved.sandboxId)
+        return saved.pendingAt
+    } catch {
+      // Not such a record.
+    }
   }
 
   async function cancelJob(jobId: string) {
@@ -417,12 +479,13 @@ async function instance(
     }
     if (mode === 'resume') {
       const old = readLease(dir, boxId, sandboxId)
+      const away = awayFor(boxId + '.' + sandboxId)
       const paused = await withSession(sandboxId, async (session) => session.state === 'PAUSED')
       if (paused) await hub.action(boxId, 'resume')
       try {
         const lease = await withSession(sandboxId, async (session) => {
           await ensureGitRelay(session)
-          return arm(session, boxId, paused ? undefined : old)
+          return arm(session, boxId, away, paused ? undefined : old, 'resume')
         })
         saveState(dir, lease)
       } catch (error) {
@@ -444,8 +507,12 @@ async function instance(
 
 export { createClient, nodeClient, NodiaError } from './sdk'
 
-if (require.main === module)
-  main(process.argv.slice(2)).catch((error) => {
+// The whole command line, so that a test can run it against a stand-in for the provider.
+export async function nodia(argv: string[]) {
+  await main(argv).catch((error) => {
     console.error('Nodia:', error.message)
     process.exitCode = 1
   })
+}
+
+if (typeof module === 'object' && require.main === module) void nodia(process.argv.slice(2))

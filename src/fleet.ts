@@ -1,4 +1,4 @@
-import { lineage } from './checkpoints'
+import { lineage, logicalOf } from './checkpoints'
 import { destroyChecked } from './guest'
 import { quote, workspaceId } from './identity'
 import { Fault, failure } from './errors'
@@ -8,9 +8,12 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { text } from 'node:stream/consumers'
+import { setTimeout as delay } from 'node:timers/promises'
+import { z } from 'zod'
 import { credentials } from './auth'
 import { id, localHub } from './hub'
-import { arm, exclusive, hourly, readLease, saveState, policy } from './policy'
+import { arm, bound, exclusive, hourly, readLease, saveState, policy } from './policy'
+import { awayFor } from './power'
 import { reconcile, localRecords, type Candidate } from './recovery'
 import { ensureGitRelay } from './git-relay'
 import { prepare } from './ssh'
@@ -48,6 +51,45 @@ function request(raw: string) {
 }
 type Request = ReturnType<typeof request>
 
+// What a tick waits for. Orca ends a tick after 45 seconds, and a tick that is cut off has looked
+// after nobody. Machines are looked at side by side, so that one which is slow costs only itself:
+// the lists and then the slowest machine together stay under that time.
+export const patience = {
+  hubMs: 5_000,
+  pauseMs: 12_000,
+  probeMs: 8_000,
+  listMs: 10_000,
+  machineMs: 28_000,
+  turnMs: 2_000
+}
+
+// Waits no longer than that. What was waited for goes on by itself, because a request to the
+// provider cannot be taken back, and it keeps the machine's lock until it has really ended.
+function limited<T>(ms: number, task: Promise<T>) {
+  let timer: NodeJS.Timeout
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('This took too long')), ms)
+  })
+  return Promise.race([task, late]).finally(() => clearTimeout(timer))
+}
+
+// A few at a time, so that a fleet does not all knock at once. One that takes longer than its
+// turn goes on beside the next, so that however many are slow, none of them waits for another.
+// `task` deals with its own failures.
+async function sideBySide<T>(items: T[], task: (item: T) => Promise<void>) {
+  const waiting = [...items]
+  const begun: Promise<void>[] = []
+  const one = async () => {
+    for (let item = waiting.shift(); item !== undefined; item = waiting.shift()) {
+      const work = task(item)
+      begun.push(work)
+      await Promise.race([work, delay(patience.turnMs, undefined, { ref: false })])
+    }
+  }
+  await Promise.all(Array.from({ length: 6 }, one))
+  await Promise.all(begun)
+}
+
 // Probe only near expiry. The guest returns one bit, never command lines or arguments.
 async function building(session: Session) {
   const result = await session.exec(
@@ -59,48 +101,138 @@ async function building(session: Session) {
     $1 ~ /^(node|bun|pnpm|npm|yarn|go|python3?)$/ && $0 ~ /[[:space:]](build|test|compile|check|tsc)([[:space:]]|$)/ { busy=1 }
     END { exit !busy }'`
     ],
-    { timeoutMs: 5000 }
+    // The guest enforces the first limit. The second one holds when the guest does not answer.
+    { timeoutMs: 5000, signal: AbortSignal.timeout(patience.probeMs) }
   )
   return result.exitCode === 0
 }
 
-async function updateLease(session: Session, vm: Candidate, dir: string, req: Request) {
+const report = z.object({ active: z.boolean(), inputAt: z.number().optional() })
+
+// Asks the workspace's own runtime when an agent last worked or somebody last typed there, and the
+// guest what time it thinks it is: its clock stops while it is paused, so only the difference
+// means anything here. No runtime, an error, a timeout or an answer that makes no sense is
+// "unknown", which is `undefined` like "nothing recent": only a clear answer keeps a machine
+// running.
+async function seenAt(session: Session, dir: string, vm: Candidate) {
+  // Only phone access installs that runtime. Without it nothing new runs in the guest.
+  if (!existsSync(join(root, 'access', 'state.json'))) return
+  try {
+    const result = await session.exec(
+      [
+        'sh',
+        '-c',
+        'node "$HOME/.nodia-runtime/$1/runtime.cjs" activity "$1" && node -p "Date.now()"',
+        'nodia',
+        workspaceId(logicalOf(dir, vm.name))
+      ],
+      { timeoutMs: 5000, signal: AbortSignal.timeout(patience.probeMs), maxOutputBytes: 4096 }
+    )
+    if (result.exitCode !== 0 || result.status !== 'SUCCEEDED') return
+    const lines = Buffer.from(result.stdout).toString().trim().split('\n')
+    const clock = lines.pop() ?? ''
+    if (!/^\d{1,16}$/.test(clock)) return
+    const { active, inputAt } = report.parse(JSON.parse(lines.join('\n')))
+    if (active) return Date.now()
+    const age = Number(clock) - (inputAt ?? NaN)
+    // Typed after the guest's own "now" cannot be, and proves nothing.
+    if (age >= 0) return Date.now() - age
+  } catch {
+    // Unknown.
+  }
+}
+
+// Without the hub this computer cannot pause the machine itself, and nothing vouches that it may
+// keep it running: the provider then gets the lease as its deadline, and "now" for one that has
+// run out. Returns what the caller has to report although the lease was kept: a running time that
+// could not be read.
+async function updateLease(
+  session: Session,
+  vm: Candidate,
+  dir: string,
+  req: Request,
+  hub: boolean
+) {
   const box = id(vm.boxId)
-  const previous = readLease(dir, box, session.id)
-  const now = Date.now()
+  let previous = readLease(dir, box, session.id)
+  // An idle deadline further away than one idle interval can only come from a clock that jumped.
+  // It would never pass, and the provider's deadline would be renewed behind it for ever.
+  if (previous && previous.idleAt > Date.now() + policy.idleMs) {
+    previous = { ...previous, idleAt: Date.now() + policy.idleMs }
+    saveState(dir, previous)
+  }
   const active = req.action === 'tick' && req.active.has(key(vm))
   const extend = req.action === 'extend'
   if (extend && (!previous || req.limitAt !== previous.limitAt))
     throw new Error('Runtime limit changed. Refresh before extending.')
-  if (previous && !extend && !active) {
+  let reason: 'refresh' | 'active' | 'extend' | undefined = extend
+    ? 'extend'
+    : active
+      ? 'active'
+      : previous
+        ? undefined
+        : 'refresh'
+  let since: number | undefined
+  if (previous && !reason) {
+    const now = Date.now()
     const until = Math.min(previous.limitAt, previous.idleAt)
-    if (until <= now) {
-      await localHub().action(box, 'pause')
-      vm.state = 'PAUSED'
-      return
-    }
-    const drift = session.sticky || session.timeoutAt.getTime() > until + 10000
-    if (
-      !drift &&
-      (until - now > 180000 || previous.limitAt === until || !(await building(session)))
-    )
-      return
-    if (drift) {
-      await session.update({ sticky: false, maxDurationMs: Math.max(1, until - Date.now()) })
-      if (session.sticky || Math.abs(session.timeoutAt.getTime() - until) > 10000)
-        throw new Error('Session deadline mismatch')
-      vm.timeoutAt = session.timeoutAt.getTime()
-      return
+    const expired = until <= now
+    // Ask the machine only near its deadline. After this computer was away that deadline can be
+    // long past while an agent or somebody on a phone is still at work there.
+    if (until - now <= 180000) {
+      // A build defers the idle deadline and never the limit. Both questions are put at once. A
+      // build that cannot be asked about is reported while there is time to ask again, and after
+      // that it defers nothing.
+      const idle = previous.limitAt !== until && previous.limitAt > now
+      const [seen, built] = await Promise.all([
+        seenAt(session, dir, vm),
+        idle && building(session).catch((error: unknown) => !expired && (error ?? new Error()))
+      ])
+      if (seen !== undefined && seen + policy.idleMs > Math.max(until, now)) {
+        reason = 'active'
+        since = seen
+      } else if (built === true) reason = 'refresh'
+      else if (built) throw built
+      else if (expired) {
+        const refused =
+          hub &&
+          (await Promise.resolve()
+            .then(() => localHub(patience.pauseMs).action(box, 'pause'))
+            .then(
+              () => undefined,
+              (error: unknown) => error ?? new Fault('hub')
+            ))
+        if (hub && !refused) {
+          vm.state = 'PAUSED'
+          return
+        }
+        // The hub could not. The provider still can: this lease is a deadline that has passed.
+        await bound(session, previous, 0).catch(() => {})
+        if (refused) throw refused
+        return
+      }
     }
   }
-  const next = await arm(session, box, previous, extend ? 'extend' : active ? 'active' : 'refresh')
-  saveState(dir, next)
+  let away = 0
+  let unreadable: unknown
+  if (hub)
+    try {
+      away = awayFor(key(vm))
+    } catch (error) {
+      if (!(error instanceof Fault) || error.code !== 'power') throw error
+      // Without a readable choice the lease is the only bound: the shortest one, never a guess.
+      unreadable = error
+    }
+  if (reason) saveState(dir, await arm(session, box, away, previous, reason, since))
+  else await bound(session, previous!, away)
   vm.timeoutAt = session.timeoutAt.getTime()
+  return unreadable
 }
 
 async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   const box = id(vm.boxId)
   const sandbox = id(vm.sandboxId)
+  const away = awayFor(key(vm))
   const current = await client.get(sandbox)
   const paused = current.state === 'PAUSED'
   current.release()
@@ -119,7 +251,7 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
         await ensureGitRelay(session)
       }
       const old = vm.kind === 'managed' && !paused ? readLease(dir, box, sandbox) : undefined
-      saveState(dir, await arm(session, box, old))
+      saveState(dir, await arm(session, box, away, old, 'resume'))
       vm.kind = 'managed'
       vm.state = 'RUNNING'
       vm.timeoutAt = session.timeoutAt.getTime()
@@ -132,17 +264,55 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   }
 }
 
-async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
+async function look(client: LuxorSandbox, vm: Candidate, dir: string, req: Request, hub: boolean) {
+  const sandbox = id(vm.sandboxId)
+  const session = await client.get(sandbox)
+  try {
+    if (session.id !== sandbox) throw new Fault('stale_instance')
+    vm.state = session.state
+    if (session.state === 'RUNNING') return await updateLease(session, vm, dir, req, hub)
+    if (req.action === 'extend') throw new Error('VM already paused')
+  } finally {
+    session.release()
+  }
+}
+
+// `direct` is a tick for a machine that the hub is known not to manage.
+async function change(
+  client: LuxorSandbox,
+  vm: Candidate,
+  req: Request,
+  direct = false
+): Promise<unknown> {
   const dir = join(root, vm.name)
-  const hub = localHub()
   const box = id(vm.boxId)
   const sandbox = id(vm.sandboxId)
-  return exclusive(dir, async () => {
-    // One writer at a time. An authority that holds this lease has to let go of it first.
-    if (req.action !== 'tick')
-      await takeBack(key(vm), req.action === 'extend' || req.action === 'reconnect')
+  const vouched = async (limitMs?: number) => {
+    const hub = localHub(limitMs)
     if ((await hub.box(box)) !== sandbox)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
+    return hub
+  }
+  return exclusive(dir, async () => {
+    if (req.action === 'tick') {
+      // A hub that is down, or that no longer knows this machine, changes nothing about whose it
+      // is: the local record says so. The tick then deals with the provider alone, and says why.
+      let unvouched: unknown
+      const hub =
+        !direct &&
+        (await vouched(patience.hubMs).then(
+          () => true,
+          (error: unknown) => {
+            unvouched = error ?? new Fault('hub')
+            return false
+          }
+        ))
+      readLease(dir, box, sandbox)
+      return (await look(client, vm, dir, req, hub)) ?? unvouched
+    }
+    // One writer at a time. An authority that holds this lease has to let go of it first.
+    await takeBack(key(vm), req.action === 'extend' || req.action === 'reconnect')
+    const hub = await vouched()
     if (vm.kind === 'recoverable') {
       const pending = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       if (!vm.jobId || pending.jobId !== vm.jobId || pending.boxId)
@@ -163,17 +333,8 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request) {
         return
       case 'reconnect':
         return reconnect(client, vm, dir)
-      default: {
-        const session = await client.get(sandbox)
-        try {
-          if (session.id !== sandbox) throw new Fault('stale_instance')
-          vm.state = session.state
-          if (session.state === 'RUNNING') await updateLease(session, vm, dir, req)
-          else if (req.action === 'extend') throw new Error('VM already paused')
-        } finally {
-          session.release()
-        }
-      }
+      default:
+        return look(client, vm, dir, req, true)
     }
   })
 }
@@ -285,29 +446,56 @@ function provider() {
   return new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
 }
 
+// Machines of ours that a tick does not reach through the hub: its list could not be had, or the
+// provider shows them running and nothing manages them. The local rule holds for them all the
+// same, and only the provider can still enforce it.
+function strays(seen: Set<string>, inventory?: Candidate[]) {
+  return [...localRecords()].flatMap(([name, { boxId, sandboxId }]): Candidate[] => {
+    if (!boxId || !sandboxId) return []
+    const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
+    const running = (i: Candidate) => i.sandboxId === sandboxId && i.state === 'RUNNING'
+    const mine = !seen.has(key(vm)) && !delegationOf(key(vm))
+    return mine && (!inventory || inventory.some(running)) ? [vm] : []
+  })
+}
+
 // Renew known instances first. Never wait for the entire cloud inventory to protect a live chat.
 async function renew(client: LuxorSandbox, req: Request) {
   const renewed = new Map<string, Candidate>()
+  const failures: (ReturnType<typeof failure> & { id: string })[] = []
   const pending = new Set(req.active)
   for (const instance of await reportWork([...pending])) pending.delete(instance)
-  if (pending.size) {
-    for (const [name, saved] of localRecords()) {
-      const { boxId, sandboxId } = saved
-      if (!boxId || !sandboxId) continue
-      const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
-      if (!pending.has(key(vm)) || delegationOf(key(vm))) continue
-      try {
-        await change(client, vm, req)
-        if (vm.state === 'RUNNING') {
-          pending.delete(key(vm))
-          renewed.set(key(vm), vm)
-        }
-      } catch {
-        // Report unacknowledged activity without losing the remaining renewals.
+  const ours = [...localRecords()].flatMap(([name, { boxId, sandboxId }]): Candidate[] => {
+    if (!boxId || !sandboxId) return []
+    const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
+    return pending.has(key(vm)) && !delegationOf(key(vm)) ? [vm] : []
+  })
+  await sideBySide(ours, async (vm) => {
+    try {
+      const problem = await limited(patience.machineMs, change(client, vm, req))
+      if (problem) failures.push({ id: key(vm), ...failure(problem, false) })
+      if (vm.state === 'RUNNING') {
+        pending.delete(key(vm))
+        renewed.set(key(vm), vm)
       }
+    } catch {
+      // Report unacknowledged activity without losing the remaining renewals.
     }
+  })
+  return { pending: [...pending], renewed, failures }
+}
+
+// Whether the hub or the provider knows anything by this name: a job in flight, a box, a VM.
+// Throws when either of them cannot say.
+export async function launched(name: string) {
+  const client = provider()
+  try {
+    const listed = Promise.resolve().then(() => localHub().inventory(AbortSignal.timeout(15000)))
+    const found = (await reconcile(client, listed)).filter((vm) => vm.name === name)
+    return found.some((vm) => vm.kind !== 'pending' || vm.boxId || vm.sandboxId || vm.jobId)
+  } finally {
+    client.close()
   }
-  return { pending: [...pending], renewed }
 }
 
 export async function activity(active: string[]) {
@@ -323,8 +511,50 @@ export async function activity(active: string[]) {
 async function runFleet(req: Request) {
   const client = provider()
   try {
-    const { pending, renewed } = await renew(client, req)
-    const inventory = await reconcile(client)
+    const tick = req.action === 'tick'
+    const failures: (ReturnType<typeof failure> & { id: string })[] = []
+    // One machine, with the time it gets when it is a tick that looks at it. A machine that only
+    // the provider knows as ours is done what can be done for, and nothing is said about it.
+    const tend = async (vm: Candidate, direct = false) => {
+      try {
+        const work = change(client, vm, req, direct)
+        const problem = await (tick ? limited(patience.machineMs, work) : work)
+        if (problem && !direct) failures.push({ id: key(vm), ...failure(problem, false) })
+      } catch (error) {
+        if (!direct) failures.push({ id: key(vm), ...failure(error, false) })
+      }
+    }
+    const directly = (machines: Candidate[]) => sideBySide(machines, (vm) => tend(vm, true))
+    // The chats start now and are waited for at the end. They do not wait for the lists.
+    const renewing = renew(client, req)
+    renewing.catch(() => {})
+    // The hub's list and the provider's fail separately, and mean different things when they do.
+    const boxes = Promise.resolve().then(() =>
+      tick ? localHub(patience.hubMs).inventory() : localHub().inventory(AbortSignal.timeout(15000))
+    )
+    const hubListed = boxes.then(
+      () => true,
+      () => false
+    )
+    const listed = reconcile(client, boxes)
+    const inventory = await (tick ? limited(patience.listMs, listed) : listed).catch(
+      async (error) => {
+        // A hub that cannot list its machines cannot say which of them are ours to pause, so the
+        // local records and the provider have to do. When it was the provider's list that failed,
+        // every deadline is bounded already, and stays.
+        if (tick && !(await hubListed)) await directly(strays(new Set(req.active))).catch(() => {})
+        await renewing.catch(() => {})
+        throw error
+      }
+    )
+    const chosen = inventory.filter((vm) => selected(vm, req) && !(tick && req.active.has(key(vm))))
+    if (req.target && chosen.length !== 1) throw new Fault('stale_instance', 'Stale workspace ID')
+    // What is managed and not running needs nothing. Everything else of ours is looked at.
+    const seen = new Set([...req.active, ...inventory.filter(managed).map(key)])
+    const stray = tick ? strays(seen, inventory) : []
+    await Promise.all([sideBySide(chosen, (vm) => tend(vm)), directly(stray)])
+    const { pending, renewed, failures: unrenewed } = await renewing
+    failures.unshift(...unrenewed)
     // A provider list can lag behind an acknowledged per-session update.
     for (const vm of inventory) {
       const fresh = renewed.get(key(vm))
@@ -341,18 +571,6 @@ async function runFleet(req: Request) {
       renewed.delete(key(vm))
     }
     pending.push(...renewed.keys())
-    const chosen = inventory.filter(
-      (vm) => selected(vm, req) && !(req.action === 'tick' && req.active.has(key(vm)))
-    )
-    if (req.target && chosen.length !== 1) throw new Fault('stale_instance', 'Stale workspace ID')
-    const failures: (ReturnType<typeof failure> & { id: string })[] = []
-    for (const vm of chosen) {
-      try {
-        await change(client, vm, req)
-      } catch (error) {
-        failures.push({ id: key(vm), ...failure(error, false) })
-      }
-    }
     const remaining = inventory.filter((vm) => vm.state !== 'TERMINATED')
     const billed = req.action === 'tick' ? undefined : await costs(client, remaining)
     const machines = remaining.map((vm) => {

@@ -83,18 +83,63 @@ export async function exclusive<T>(dir: string, task: () => Promise<T>): Promise
   }
 }
 
+// How far the provider's deadline may trail its target before it is renewed, and what counts as
+// the same deadline.
+export const renewMs = 5 * 60_000
+const providerCapMs = 24 * 60 * 60_000
+const slackMs = 10_000
+
+// The provider stops the VM by itself at this deadline. While this computer is on, the lease
+// decides first. The deadline is for when it is not: `awayMs` after this computer last renewed
+// it, and 0 for a machine that is bounded by its lease alone.
+export async function bound(session: Session, lease: Lease, awayMs: number) {
+  const now = Date.now()
+  const local = Math.min(lease.limitAt, lease.idleAt)
+  const until = Math.min(Math.max(now + awayMs, local), now + providerCapMs)
+  const actual = session.timeoutAt?.getTime() ?? NaN
+  // One request per machine on every heartbeat would be most of what the provider hears from us.
+  if (
+    !session.sticky &&
+    actual >= local - slackMs &&
+    actual <= until + slackMs &&
+    until - actual <= renewMs
+  )
+    return
+  const confirmed = () =>
+    !session.sticky && Math.abs(session.timeoutAt.getTime() - until) <= slackMs
+  // Replacing a deadline can be repeated and read back. extend() adds to whatever is there.
+  const failed = await session
+    .update({ sticky: false, maxDurationMs: Math.max(1, until - now) })
+    .then(
+      () => undefined,
+      (error: unknown) => error ?? new Error('The update failed')
+    )
+  if (confirmed()) return
+  // The request may have arrived although its reply did not, or said nothing.
+  await session.refresh().catch(() => {})
+  if (!confirmed()) throw failed ?? new Error('Luxor did not confirm the requested deadline.')
+}
+
+// `seenAt` is when the activity that justifies this was last seen, if that was not just now. It is
+// worth what is left of its own idle interval, and never shortens a deadline earned otherwise.
 export async function arm(
   session: Session,
   boxId: string,
+  awayMs: number,
   previous?: Lease,
-  reason: 'refresh' | 'active' | 'extend' = 'refresh'
+  reason: 'refresh' | 'active' | 'extend' | 'resume' = 'refresh',
+  seenAt?: number
 ) {
   if (session.state !== 'RUNNING') throw new Error('Session is not running')
   const now = Date.now()
-  const idleAt = now + idleMs
+  const earned = (seenAt ?? now) + idleMs
+  const idleAt = seenAt === undefined ? earned : Math.max(earned, previous?.idleAt ?? 0)
   let limitAt = previous?.limitAt ?? now + windowMs
-  // Only live client activity can carry work past the unattended limit, one idle interval at a time.
-  if (reason === 'active') limitAt = Math.max(limitAt, idleAt)
+  // A person who resumes or reconnects by hand is there. A window that ran out while the VM kept
+  // running starts again, as it would have after the pause that used to end it.
+  if (reason === 'resume' && now >= limitAt) limitAt = now + windowMs
+  // Only live activity can carry work past the unattended limit, one idle interval at a time.
+  if (reason === 'active') limitAt = Math.max(limitAt, earned)
   if (reason === 'extend') limitAt += windowMs
   if (now >= limitAt)
     throw new Error('Runtime limit reached. Pause and resume to start another session.')
@@ -104,12 +149,6 @@ export async function arm(
     limitAt,
     idleAt
   }
-  const until = Math.min(next.limitAt, next.idleAt)
-  // Replacing a deadline makes an ambiguous response safe to reconcile. extend() is additive.
-  await session.update({ sticky: false, maxDurationMs: until - now })
-  const actual = session.timeoutAt.getTime()
-  if (session.sticky || !Number.isFinite(actual) || Math.abs(actual - until) > 10000) {
-    throw new Error('Luxor did not confirm the requested deadline.')
-  }
+  await bound(session, next, awayMs)
   return next
 }

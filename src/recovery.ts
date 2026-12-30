@@ -130,11 +130,13 @@ function match(
   return [{ ...item, kind: 'pending' }]
 }
 
-export async function reconcile(client: LuxorSandbox): Promise<Candidate[]> {
-  const [hub, cloud] = await Promise.all([
-    localHub().inventory(AbortSignal.timeout(15000)),
-    cloudInventory(client)
-  ])
+// The hub's list is the caller's to ask for: how long to wait for it, and what a failure of it
+// means as opposed to a failure of the provider's, differ from one caller to the next.
+export async function reconcile(
+  client: LuxorSandbox,
+  listed: Promise<Inventory>
+): Promise<Candidate[]> {
+  const [hub, cloud] = await Promise.all([listed, cloudInventory(client)])
   const local = localRecords()
   const names = new Set([
     ...local.keys(),
