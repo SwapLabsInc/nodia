@@ -4,6 +4,7 @@ import {
   points,
   readCatalog,
   restoreGuest,
+  restoreName,
   saveCatalog,
   verifyPoint,
   type Point
@@ -62,7 +63,7 @@ async function main([mode, arg, ...options]: string[]) {
   if (['pair', 'devices', 'access', 'agent'].includes(mode))
     return accessCli(mode, process.argv.slice(3))
   if (mode === 'away') return powerCli(process.argv.slice(3))
-  if (mode === 'checkpoint') return checkpointCli(process.argv.slice(3))
+  if (mode === 'checkpoint') return checkpointCli(process.argv.slice(3), workspace)
   if (mode === 'maintain-cache') return maintain(arg, options[0])
   if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)
@@ -110,15 +111,11 @@ async function workspace(input: WorkspaceCommand) {
     if (input.mode === 'checkpoint.list' || input.mode === 'checkpoint.remove')
       return points(localHub(), logical, input.ref)
     if (input.mode === 'restore') {
-      const p = data.points.find((p) => p.ref === input.ref)
-      const expected = input.expected!
+      const { ref, operationId, expected } = input
+      if (!ref || !operationId || !expected) throw new Fault('invalid_request')
+      const p = data.points.find((p) => p.ref === ref)
       const old = expected.boxId + '.' + expected.sandboxId
-      const candidate = machineName(
-        'restore-' +
-          createHash('sha256')
-            .update(logical + ':' + input.ref + ':' + input.operationId)
-            .digest('hex')
-      )
+      const candidate = restoreName(logical, ref, operationId)
       if (data.current === candidate && data.previous === old && data.replacement) {
         const [boxId, sandboxId] = data.replacement.split('.')
         return instance({ mode: 'connect', name, expected: { boxId, sandboxId } }, logical)
@@ -447,8 +444,12 @@ async function instance(
 
 export { createClient, nodeClient, NodiaError } from './sdk'
 
-if (require.main === module)
-  main(process.argv.slice(2)).catch((error) => {
+// The whole command line, so that a test can run it against a stand-in for the provider.
+export async function nodia(argv: string[]) {
+  await main(argv).catch((error) => {
     console.error('Nodia:', error.message)
     process.exitCode = 1
   })
+}
+
+if (typeof module === 'object' && require.main === module) void nodia(process.argv.slice(2))

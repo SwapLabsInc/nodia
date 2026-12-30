@@ -1,12 +1,19 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { refSchema } from './contract'
 import { Fault } from './errors'
 import { isNodiaName, localHub } from './hub'
-import { workspaceId } from './identity'
+import { machineFor, machineName, workspaceId } from './identity'
 import { runGuest } from './guest'
 import { withSession } from './ssh'
 
@@ -47,6 +54,34 @@ export function saveCatalog(logical: string, data: Catalog) {
   const tmp = path + '.' + randomUUID()
   writeFileSync(tmp, JSON.stringify(catalog.parse(data)), { mode: 0o600, flag: 'wx' })
   renameSync(tmp, path)
+}
+
+// Every workspace on this computer that ever had a checkpoint. One unreadable catalog must not hide
+// the others, so it is listed without its points.
+export function catalogs(): { logical: string; data?: Catalog }[] {
+  if (!existsSync(root)) return []
+  return readdirSync(root)
+    .filter((file) => /^ws-[a-f0-9]{24}\.json$/.test(file))
+    .sort()
+    .map((file) => {
+      const logical = machineFor(file.slice(0, -5))
+      try {
+        return { logical, data: readCatalog(logical) }
+      } catch {
+        return { logical }
+      }
+    })
+}
+
+// The VM that one restore creates. The same operation always names the same VM, so asking twice
+// cannot create two.
+export function restoreName(logical: string, ref: string, operationId: string) {
+  return machineName(
+    'restore-' +
+      createHash('sha256')
+        .update(logical + ':' + ref + ':' + operationId)
+        .digest('hex')
+  )
 }
 
 // The workspace that a machine belongs to. A machine made by a restore says so in its directory.
