@@ -15,7 +15,18 @@ import { ago, button, change, day, duration, h } from './dom'
 import { Network, Refused, openDirectory, usesTailscale, type Directory } from './network'
 import { defaultRelay, installed, pairOnce, platform, type Way } from './pairing'
 import { TerminalSession, type Status } from './session'
-import { forget, load, loadPaired, openDevice, save, type Device, type Paired } from './storage'
+import {
+  adopt,
+  erase,
+  forget,
+  load,
+  loadPaired,
+  newDevice,
+  openDevice,
+  save,
+  type Device,
+  type Paired
+} from './storage'
 
 declare const VERSION: string
 // `refused`: every address that answered turned this phone away, and none of them proved who it is.
@@ -31,6 +42,12 @@ let directory: Directory
 let network: Network
 let freshness: Freshness = 'checking'
 let blocked: { title: string; text: string } | undefined
+// A workspace that had proven its key said that this phone was removed. That stays true until one
+// accepts the phone again or the phone pairs again, however long nobody answers in between.
+let gone = false
+// Whether these keys have been paired before. If so, the next pairing is made with new ones.
+let pairedBefore = false
+let candidate: Device | undefined
 let update: ServiceWorker | undefined
 // Ends whatever the current screen started: camera, sockets, timers.
 let leave = new AbortController()
@@ -252,6 +269,10 @@ const phoneName = () => {
   return named.success ? named.data : 'Phone'
 }
 async function pairing(way: Way) {
+  // After a removal the owner refuses the old keys for weeks, so a phone that was paired before asks
+  // with keys the owner has never seen. They take the place of the old ones only when the owner has
+  // approved. Until then the old pairing is untouched, and a lost reply asks again with these.
+  const who = pairedBefore ? (candidate ??= await newDevice()) : device
   let finished = false
   screen((signal) => {
     const digits = h('p', { class: 'digits', attrs: { 'aria-live': 'assertive' } })
@@ -276,7 +297,7 @@ async function pairing(way: Way) {
         try {
           return await pairOnce(
             way,
-            device,
+            who,
             phoneName(),
             (shown) => {
               digits.textContent = shown.slice(0, 3) + ' ' + shown.slice(3)
@@ -294,8 +315,10 @@ async function pairing(way: Way) {
     }
     attempt().then(
       async (result) => {
-        await save('snapshot', { value: result.directory.verified.snapshot, checkedAt: Date.now() })
-        await save('paired', result.paired)
+        const { snapshot } = result.directory.verified
+        await adopt(who, result.paired, { value: snapshot, checkedAt: Date.now() })
+        device = who
+        candidate = undefined
         void navigator.storage?.persist?.()
         finished = true
         enter(result.paired, result.directory)
@@ -310,7 +333,15 @@ async function pairing(way: Way) {
 // Workspaces -------------------------------------------------------------------------------------
 
 function enter(next: Paired, found: Directory) {
+  // Nothing that was true of an earlier pairing is true of this one.
+  if (paired) network.reset()
+  blocked = undefined
+  gone = false
+  freshness = 'checking'
+  misses = 0
+  lookedAt = 0
   paired = next
+  pairedBefore = true
   directory = found
   network = new Network(device, next, () => directory)
   network.onchange = () => current?.()
@@ -324,11 +355,13 @@ let misses = 0
 let lookedAt = 0
 // Raised whenever everything starts over, so a round that began before then publishes nothing.
 let turn = 0
-// Only while somebody has the list in front of them: soon when nothing answered, now and then when
-// something did, also when all it said was no.
+// The one place that decides whether anything may be asked: only while the app is in front and the
+// list is what it shows. Not from the background, and not from behind another screen.
+const watching = () => document.visibilityState === 'visible' && current !== undefined
+// Soon when nothing answered, now and then when something did, also when all it said was no.
 function lookAgain() {
   clearTimeout(again)
-  if (document.visibilityState !== 'visible' || !paired || blocked || !current) return
+  if (!paired || blocked) return
   const wait =
     freshness === 'checking'
       ? 0
@@ -337,8 +370,7 @@ function lookAgain() {
         : Math.max(0, lookedAt + lookEveryMs - Date.now())
   again = setTimeout(() => void refresh(), wait)
 }
-// Nothing is asked from the background or from behind another screen. Whatever was being asked,
-// and whatever was waiting to be, ends at once.
+// Whatever was being asked, and whatever was waiting to be, ends at once.
 function standDown() {
   clearTimeout(again)
   turn++
@@ -347,7 +379,7 @@ function standDown() {
 }
 // Rows on screen are the only ones asked whether they answer, each at its own address.
 function watch() {
-  if (document.visibilityState !== 'visible' || !current) return
+  if (!watching()) return
   const rows = new Map(directory.view.rows.map((row) => [row.workspace, row]))
   network.look(
     [...root.querySelectorAll<HTMLElement>('li[data-workspace]')].flatMap((element) => {
@@ -358,8 +390,8 @@ function watch() {
   )
 }
 function refresh(): Promise<void> {
-  if (!paired) return Promise.resolve()
   clearTimeout(again)
+  if (!paired || !watching()) return Promise.resolve()
   const mine = turn
   return (refreshing ??= (async () => {
     let saving = Promise.resolve()
@@ -378,7 +410,12 @@ function refresh(): Promise<void> {
       await saving
       if (mine !== turn) return
       freshness = answered ? 'fresh' : refused ? 'refused' : 'offline'
-      blocked = revoked
+      if (revoked) removal()
+      else if (answered && gone) {
+        gone = false
+        void erase('removed').catch(() => {})
+      }
+      blocked = gone
         ? removed
         : trust && {
             title: 'This list cannot be trusted',
@@ -399,6 +436,11 @@ function refresh(): Promise<void> {
       }
     }
   })())
+}
+function removal() {
+  gone = true
+  blocked = removed
+  void save('removed', true).catch(() => {})
 }
 // After the background, or when somebody asks: drop every socket and what was known about who
 // answers, and ask afresh.
@@ -657,8 +699,8 @@ function workspace(row: Row) {
       const code = error instanceof AccessFault ? error.code : undefined
       const stale = code === 'stale_target'
       // Only the workspace itself, with its key proven, gets this far with that word.
-      const gone = code === 'revoked'
-      if (gone) blocked = removed
+      const ended = code === 'revoked'
+      if (ended) removal()
       body.replaceChildren(
         h(
           'p',
@@ -670,9 +712,9 @@ function workspace(row: Row) {
           { class: 'actions' },
           stale
             ? button('Refresh', () => (list(), startOver()), 'primary')
-            : !gone && button('Try again', () => workspace(row), 'primary'),
-          (gone || error instanceof Refused) &&
-            button('Connect again', () => welcome(), gone ? 'primary' : '')
+            : !ended && button('Try again', () => workspace(row), 'primary'),
+          (ended || error instanceof Refused) &&
+            button('Connect again', () => welcome(), ended ? 'primary' : '')
         )
       )
     }
@@ -845,7 +887,7 @@ function terminal(row: Row, info: TerminalInfo) {
         info: render,
         status: (next) => {
           state = next
-          if (next.kind === 'ended' && next.code === 'revoked') blocked = removed
+          if (next.kind === 'ended' && next.code === 'revoked') removal()
           render()
         },
         uncertain: () =>
@@ -1100,10 +1142,12 @@ export async function start(invited: Invitation | AccessFault | undefined) {
     )
   }
   const unreadable = 'What this phone had stored cannot be read. Connect it again.'
-  const [known, stored] = await Promise.all([
+  const [known, stored, wasRemoved] = await Promise.all([
     loadPaired().catch(() => unreadable),
-    load('snapshot')
+    load('snapshot'),
+    load('removed')
   ])
+  pairedBefore = known !== undefined
   fitKeyboard()
   visualViewport?.addEventListener('resize', fitKeyboard)
   document.addEventListener('visibilitychange', returning)
@@ -1116,6 +1160,8 @@ export async function start(invited: Invitation | AccessFault | undefined) {
   if (!known || !stored) return welcome()
   try {
     enter(known, await openDirectory(stored.value, known.owner, device, stored.checkedAt))
+    if (wasRemoved) removal()
+    current?.()
   } catch {
     welcome(unreadable)
   }

@@ -216,14 +216,14 @@ export class Network {
     node: string,
     ways: string[],
     signal: AbortSignal
-  ): Promise<RelayLink | 'refused' | 'silent'> {
+  ): Promise<{ link: RelayLink; url: string } | 'refused' | 'silent'> {
     let refused = false
     const tries = ways.map(async (url) => {
       const link = await this.dial(url, signal)
       try {
         const hosts = await within(link.peers(), signal)
         if (!hosts.some((host) => host.peer === node)) throw silent()
-        return link
+        return { link, url }
       } catch (error) {
         link.close()
         throw error
@@ -233,7 +233,7 @@ export class Network {
     try {
       const found = await Promise.any(tries)
       for (const other of tries)
-        other.then((link) => link !== found && link.close()).catch(() => {})
+        other.then((lost) => lost !== found && lost.link.close()).catch(() => {})
       return found
     } catch {
       return refused ? 'refused' : 'silent'
@@ -263,7 +263,7 @@ export class Network {
       const signal = AbortSignal.any([stop, AbortSignal.timeout(limits.lookMs)])
       void this.find(node, ways, signal).then((found) => {
         this.looking--
-        if (typeof found !== 'string') found.close()
+        if (typeof found !== 'string') found.link.close()
         if (!stop.aborted) {
           this.own.set(node, typeof found === 'string' ? found : 'online')
           this.onchange?.()
@@ -276,12 +276,15 @@ export class Network {
   // A refusal counts as a fact only from a peer that has proven a key which the signed directory
   // names. `unauthorized` is also what a failed handshake looks like, so it never proves anything.
   private fact(error: unknown, key: string) {
-    const { nodes, authority } = this.directory().verified.manifest
     return error instanceof AccessFault &&
       !['unauthorized', 'unavailable'].includes(error.code) &&
-      (nodes.includes(key) || authority === key)
+      this.named(key)
       ? new Said(error)
       : error
+  }
+  private named(key: string) {
+    const { nodes, authority } = this.directory().verified.manifest
+    return nodes.includes(key) || authority === key
   }
   private async ask(link: RelayLink, peer: string, signal: AbortSignal) {
     const pipe = await link.open(peer)
@@ -334,12 +337,15 @@ export class Network {
     const signal = AbortSignal.any([stop, AbortSignal.timeout(limits.roundMs)])
     const { view } = this.directory()
     const result: Round = { answered: false, refused: false, revoked: false }
-    const consider = async (value: unknown) => {
+    // `vouched`: brought by a key that the signed list names, or kept where the owner said. Anybody
+    // else can hold a copy of an old list, so from them only a newer one is an answer.
+    const consider = async (value: unknown, vouched: boolean) => {
       try {
         const next = await openDirectory(value, this.paired.owner, this.device)
         if (stop.aborted) return
         // Compared with what is on screen now, which another answer may have replaced meanwhile.
         const newer = supersedes(this.directory().verified, next.verified)
+        if (!newer && !vouched) return
         result.answered = true
         progress(newer ? next : undefined)
       } catch (error) {
@@ -352,8 +358,10 @@ export class Network {
     const from = (link: RelayLink, peer: string) =>
       within(this.ask(link, peer, signal), signal).then(
         async (snapshot) => {
-          if (snapshot) await consider(snapshot)
-          else {
+          const named = this.named(peer)
+          if (snapshot) await consider(snapshot, named)
+          // "Nothing newer" from a key that no list names says nothing about this list.
+          else if (named) {
             result.answered = true
             progress()
           }
@@ -397,27 +405,38 @@ export class Network {
         }
         let link: RelayLink | undefined
         const end = () => link?.close()
+        signal.addEventListener('abort', end, { once: true })
         try {
-          let peer: string | undefined
-          if (source.kind === 'own') {
-            this.looked.set(source.node, round)
-            const found = await this.find(source.node, source.ways, signal)
-            link = typeof found === 'string' ? undefined : found
-            seen(source.node, typeof found === 'string' ? found : 'online')
-            result.refused ||= found === 'refused'
-            peer = source.node
-          } else {
+          if (source.kind === 'home') {
             link = await this.dial(source.url, signal)
             const hosts = await within(link.peers(), signal)
-            // Whoever is there may be newer than this list, so it is asked. What it says of this
-            // phone counts only if the list names it.
-            peer = hosts.find((host) => host.role === 'node')?.peer
+            // Whoever is there may be newer than this list, so it is asked. What it says counts
+            // only as far as the list names it.
+            const peer = hosts.find((host) => host.role === 'node')?.peer
+            result.refused ||= peer !== undefined && (await from(link, peer))
+            return
           }
-          signal.addEventListener('abort', end, { once: true })
-          if (signal.aborted) end()
-          if (!link || !peer || !(await from(link, peer))) return
-          result.refused = true
-          if (source.kind === 'own') seen(source.node, 'refused')
+          const { node } = source
+          this.looked.set(node, round)
+          // One address that works is enough. An address that lists the workspace and then turns
+          // the phone away is set aside, and the others get their turn before that counts.
+          let refused = false
+          for (let ways = source.ways; ; ) {
+            const found = await this.find(node, ways, signal)
+            if (typeof found === 'string') {
+              refused ||= found === 'refused'
+              seen(node, refused ? 'refused' : found)
+              result.refused ||= refused
+              return
+            }
+            link = found.link
+            if (signal.aborted) return
+            seen(node, 'online')
+            if (!(await from(link, node))) return
+            end()
+            refused = true
+            ways = ways.filter((url) => url !== found.url)
+          }
         } catch (error) {
           result.refused ||= hint(error)
         } finally {
@@ -429,7 +448,7 @@ export class Network {
     const { cold } = view
     if (cold && !result.answered && !stop.aborted)
       await readCold(cold, this.paired.network, this.device.me.key).then(
-        (v) => v && consider(v),
+        (v) => v && consider(v, true),
         () => {}
       )
     return result

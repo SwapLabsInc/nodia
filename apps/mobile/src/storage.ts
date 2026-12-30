@@ -25,6 +25,8 @@ export type Records = {
   // Stays sealed on the phone too. Only the key above can open it.
   snapshot: { value: Snapshot; checkedAt: number }
   wake: Record<string, string>
+  // A workspace that had proven its key said that this phone was removed.
+  removed: true
 }
 
 let opened: Promise<IDBDatabase> | undefined
@@ -50,6 +52,7 @@ export const load = <K extends keyof Records>(key: K) =>
   run('readonly', (s) => s.get(key)) as Promise<Records[K] | undefined>
 export const save = <K extends keyof Records>(key: K, value: Records[K]) =>
   run('readwrite', (s) => s.put(value, key)).then(() => {})
+export const erase = (key: keyof Records) => run('readwrite', (s) => s.delete(key)).then(() => {})
 
 // Throws for a record this version cannot read. That is never the same as not being paired.
 export async function loadPaired(): Promise<Paired | undefined> {
@@ -69,6 +72,18 @@ const deviceFrom = async (keys: Keys): Promise<Device> => ({
   me: await identity(keys.sign),
   seal: await publicSealKey(keys.seal)
 })
+// Keys that nothing has seen yet. They are kept only once a pairing made with them has succeeded.
+export const newDevice = async () => deviceFrom(await generateKeys(false))
+// Puts a pairing in the place of whatever was there, in one step: its keys, its record and its list,
+// and nothing that belonged to the pairing before. Until this is written the earlier one is whole.
+export const adopt = (device: Device, pairing: Paired, snapshot: Records['snapshot']) =>
+  run('readwrite', (s) => {
+    s.put(device.keys, 'keys')
+    s.put(snapshot, 'snapshot')
+    s.delete('wake')
+    s.delete('removed')
+    return s.put(pairing, 'paired')
+  }).then(() => {})
 async function exportable(key: CryptoKey) {
   return crypto.subtle.exportKey('pkcs8', key).then(
     () => true,
