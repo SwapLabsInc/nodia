@@ -23,8 +23,24 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   element.append(...children.filter((c): c is Node | string => !!c || c === ''))
   return element
 }
-export const button = (label: string, run: () => void, kind = '', attrs: Props['attrs'] = {}) =>
-  h('button', { class: ('button ' + kind).trim(), attrs, on: { click: run } }, label)
+// `aria-disabled` switches a button off without taking the focus away from it, as `disabled` would.
+export const button = (label: string, run: () => void, kind = '', attrs: Props['attrs'] = {}) => {
+  const element = h('button', { class: ('button ' + kind).trim(), attrs }, label)
+  element.addEventListener('click', () => element.ariaDisabled !== 'true' && run())
+  return element
+}
+// Changes an element only where it differs. Whatever is focused or under a finger stays as it is.
+export function change(
+  element: HTMLElement,
+  to: { text?: string; class?: string; hidden?: boolean; off?: boolean; label?: string }
+) {
+  if (to.text !== undefined && element.textContent !== to.text) element.textContent = to.text
+  if (to.class !== undefined && element.className !== to.class) element.className = to.class
+  if (to.hidden !== undefined && element.hidden !== to.hidden) element.hidden = to.hidden
+  const off = to.off === undefined ? element.ariaDisabled : String(to.off)
+  if (element.ariaDisabled !== off) element.ariaDisabled = off
+  if (to.label !== undefined && element.ariaLabel !== to.label) element.ariaLabel = to.label
+}
 
 export function ago(at: number, now = Date.now()) {
   const minutes = Math.round((now - at) / 60_000)

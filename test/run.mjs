@@ -37,6 +37,8 @@ try {
   })
   // Same app, except that it may talk to a relay on loopback.
   await buildApp(join(out, 'mobile'), { version: 'test', loopback: true })
+  // The release after it, for what happens while a host serves parts of both.
+  await buildApp(join(out, 'mobile-next'), { version: 'test-next', loopback: true })
   const cli = spawnSync(process.execPath, ['build.mjs', join(out, 'cli')], { cwd: root })
   if (cli.status !== 0) throw new Error('CLI build failed: ' + cli.stderr)
   await build({
@@ -76,6 +78,7 @@ try {
         NODIA_TEST_RELAY: join(out, 'relay.cjs'),
         NODIA_TEST_CLOUD: join(out, 'cloud.cjs'),
         NODIA_TEST_APP: join(out, 'mobile'),
+        NODIA_TEST_APP_NEXT: join(out, 'mobile-next'),
         NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')
       }
     }

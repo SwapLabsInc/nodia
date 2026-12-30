@@ -1,6 +1,8 @@
 import { readCold } from '../../../src/access/cold/client'
 import { connect, type Channel } from '../../../src/access/protocol/channel'
+import type { Pipe } from '../../../src/access/protocol/pipe'
 import { connectRelay, type RelayLink } from '../../../src/access/protocol/relay-client'
+import type { PeerInfo } from '../../../src/access/protocol/relay-wire'
 import {
   AccessFault,
   directly,
@@ -30,12 +32,125 @@ export async function openDirectory(
   return { verified, view, checkedAt }
 }
 
+// A paused machine refuses at once and a sleeping one says nothing. Neither may hold up the rest.
+const limits = {
+  sources: 4,
+  roundMs: 6000,
+  looks: 4,
+  lookMs: 5000,
+  openMs: 12_000,
+  nextWayMs: 1500
+}
+
+const silent = () => new AccessFault('unavailable', 'No answer in time')
+// An address turned this phone away before anybody there had proven a key. Whoever answers at an
+// address can say that, so it is a hint and never a fact: nothing is forgotten, and trying goes on.
+export class Refused extends AccessFault {
+  constructor() {
+    super(
+      'unavailable',
+      'This workspace refused this phone. It may have been removed on your computer.'
+    )
+  }
+}
+const hint = (error: unknown) => error instanceof AccessFault && error.code === 'revoked'
+// What a peer said after proving a key that the signed directory names. Only this counts as a fact.
+class Said extends Error {
+  constructor(readonly fault: AccessFault) {
+    super()
+  }
+}
+// Stops waiting when the signal fires. The task has to notice the signal itself and tidy up.
+function within<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(silent())
+    if (signal.aborted) stop()
+    else signal.addEventListener('abort', stop, { once: true })
+    task.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
+}
+const shuffled = <T>(items: T[]) =>
+  items
+    .map((item) => ({ item, order: Math.random() }))
+    .sort((a, b) => a.order - b.order)
+    .map(({ item }) => item)
+
+// Tries each way in order and starts the next when one fails or stays quiet for a moment. One way
+// failing never ends another: there is an error only when all have failed, or when the workspace
+// itself has answered and refused. The first channel wins and any other is closed.
+function firstOf<T extends { close: () => void }>(
+  ways: ((signal: AbortSignal) => Promise<T>)[],
+  failure: AccessFault
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const over = new AbortController()
+    let next = 0
+    let running = 0
+    let settled = false
+    let refused = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (outcome: { value: T } | { error: unknown }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(deadline)
+      over.abort()
+      if ('value' in outcome) resolve(outcome.value)
+      else reject(outcome.error)
+    }
+    const giveUp = () => finish({ error: refused ? new Refused() : failure })
+    const deadline = setTimeout(giveUp, limits.openMs)
+    const start = () => {
+      clearTimeout(timer)
+      if (settled || next === ways.length) return
+      const way = ways[next++]
+      running++
+      if (next < ways.length) timer = setTimeout(start, limits.nextWayMs)
+      way(over.signal).then(
+        (value) => (settled ? value.close() : finish({ value })),
+        (error: unknown) => {
+          running--
+          if (error instanceof Said) return finish({ error: error.fault })
+          refused ||= hint(error)
+          start()
+          if (!running) giveUp()
+        }
+      )
+    }
+    start()
+    if (!ways.length) giveUp()
+  })
+}
+
+// `refused` means that an address answered and turned this phone away without proving who it is.
+export type Reach = 'online' | 'refused' | 'silent'
+// `accepted`: a workspace that the signed list names let this phone in. A copy that only lies
+// somewhere answers what the list is, and says nothing about whether the phone is still welcome.
+type Round = {
+  answered: boolean
+  accepted: boolean
+  refused: boolean
+  revoked: boolean
+  trust?: AccessFault
+}
+export const usesTailscale = (row: Row) =>
+  (row.direct ?? []).some((url) => new URL(url).hostname.endsWith('.ts.net'))
+
 // Every connection the app makes. Losing one workspace never affects the way to another.
 export class Network {
-  // Hosts that registered with a relay and proved their key to it. Only connecting proves more.
-  live = new Set<string>()
-  onlive?: () => void
+  onchange?: () => void
+  // Only relays are kept connected, because every workspace shares them. A workspace's own address is
+  // connected for one question or one open terminal and closed again.
   private links = new Map<string, Promise<RelayLink>>()
+  // Hosts that registered with a relay and proved their key to it. Only connecting proves more.
+  private atRelay?: Set<string>
+  // What happened at each workspace's own address, the last time somebody looked.
+  private own = new Map<string, Reach>()
+  private looked = new Map<string, number>()
+  private round = 0
+  private waiting: { node: string; ways: string[] }[] = []
+  private looking = 0
+  private stop = new AbortController()
   constructor(
     private device: Device,
     private paired: Paired,
@@ -55,131 +170,381 @@ export class Network {
     }
     return link
   }
-  private async everyLink(): Promise<RelayLink[]> {
+  // Connects to an address that serves one workspace. After a phone has been removed the owner
+  // puts a new route first and keeps the older ones for a while. A workspace that has not stored
+  // that list yet refuses the newest ticket, so the older ones of this phone are tried there too.
+  // Only an address that answers is asked again, and a refusal remains whatever it was: a hint.
+  private async dial(url: string, signal: AbortSignal): Promise<RelayLink> {
     const { routes } = this.directory().view
-    const found = await Promise.allSettled(relayed(routes).map((r) => this.link(r.relay, r.ticket)))
-    const refusal = found.find(
-      (f) =>
-        f.status === 'rejected' &&
-        f.reason instanceof AccessFault &&
-        f.reason.code !== 'unavailable'
-    )
-    const links = found.flatMap((f) => (f.status === 'fulfilled' ? [f.value] : []))
-    if (!links.length && refusal) throw (refusal as PromiseRejectedResult).reason
-    return links
+    let refusal: unknown = silent()
+    for (let older = 0; older < routes.length; older++)
+      for (const { relay, ticket } of directly(routes.slice(older), url))
+        try {
+          return await connectRelay({ url: relay, identity: this.device.me, ticket, signal })
+        } catch (error) {
+          if (signal.aborted || !(error instanceof AccessFault) || error.code === 'unavailable')
+            throw error
+          if (!hint(refusal)) refusal = error
+        }
+    throw refusal
+  }
+  private ways(row: Row): string[] {
+    return this.directory().view.routes.length ? (row.direct ?? []) : []
+  }
+  // Ends at once whatever is being asked: the round and every row check, queued or under way. Rows
+  // are asked again the next time somebody looks at them. Connections that are in use stay.
+  rest() {
+    this.stop.abort()
+    this.stop = new AbortController()
+    this.waiting = []
+    this.round++
   }
   // After the background every socket is suspect. Starting over is quicker than finding out.
   reset() {
+    this.rest()
     for (const link of this.links.values()) link.then((l) => l.close()).catch(() => {})
     this.links.clear()
+    this.atRelay = undefined
+    this.own.clear()
+    this.looked.clear()
   }
 
-  // Asks a few runtimes, picked at random, and keeps the newest directory that verifies.
-  async refresh(): Promise<{ found?: Directory; answered: boolean; trust?: AccessFault }> {
-    const current = this.directory()
-    let best = current
-    let answered = false
-    let trust: AccessFault | undefined
-    const consider = async (value: unknown) => {
+  // Undefined while nobody has looked yet. That is different from having looked and found nothing.
+  reach(row: Row): Reach | undefined {
+    if (!row.node) return 'silent'
+    const own = this.own.get(row.node)
+    if (this.atRelay?.has(row.node) || own === 'online') return 'online'
+    if (own === 'refused') return own
+    const asking = relayed(this.directory().view.routes).length > 0 && !this.atRelay
+    return asking || (this.ways(row).length > 0 && !own) ? undefined : 'silent'
+  }
+
+  // The first of a workspace's own addresses where its runtime is registered. The caller closes it.
+  private async find(
+    node: string,
+    ways: string[],
+    signal: AbortSignal
+  ): Promise<{ link: RelayLink; url: string } | 'refused' | 'silent'> {
+    let refused = false
+    const tries = ways.map(async (url) => {
+      const link = await this.dial(url, signal)
+      try {
+        const hosts = await within(link.peers(), signal)
+        if (!hosts.some((host) => host.peer === node)) throw silent()
+        return { link, url }
+      } catch (error) {
+        link.close()
+        throw error
+      }
+    })
+    for (const attempt of tries) attempt.catch((error: unknown) => (refused ||= hint(error)))
+    try {
+      const found = await Promise.any(tries)
+      for (const other of tries)
+        other.then((lost) => lost !== found && lost.link.close()).catch(() => {})
+      return found
+    } catch {
+      return refused ? 'refused' : 'silent'
+    }
+  }
+  // The rows that are on screen now. Each is asked once a round, a few at a time, and let go again.
+  // A row that was scrolled away keeps its turn, behind those somebody is looking at.
+  look(rows: Row[]) {
+    const onScreen = new Set<string>()
+    for (const row of rows) {
+      const ways = this.ways(row)
+      if (!row.node || !ways.length) continue
+      onScreen.add(row.node)
+      if (this.looked.get(row.node) === this.round) continue
+      this.looked.set(row.node, this.round)
+      this.waiting.push({ node: row.node, ways })
+    }
+    this.waiting.sort((a, b) => Number(onScreen.has(b.node)) - Number(onScreen.has(a.node)))
+    this.lookNext()
+  }
+  private lookNext() {
+    while (this.looking < limits.looks && this.waiting.length) {
+      const { node, ways } = this.waiting.shift()!
+      if (this.atRelay?.has(node)) continue
+      const { signal: stop } = this.stop
+      this.looking++
+      const signal = AbortSignal.any([stop, AbortSignal.timeout(limits.lookMs)])
+      void this.find(node, ways, signal).then((found) => {
+        this.looking--
+        if (typeof found !== 'string') found.link.close()
+        if (!stop.aborted) {
+          this.own.set(node, typeof found === 'string' ? found : 'online')
+          this.onchange?.()
+        }
+        this.lookNext()
+      })
+    }
+  }
+
+  // A refusal counts as a fact only from a peer that has proven a key which the signed directory
+  // names. `unauthorized` is also what a failed handshake looks like, so it never proves anything.
+  private fact(error: unknown, key: string) {
+    return error instanceof AccessFault &&
+      !['unauthorized', 'unavailable'].includes(error.code) &&
+      this.named(key)
+      ? new Said(error)
+      : error
+  }
+  private named(key: string) {
+    const { nodes, authority } = this.directory().verified.manifest
+    return nodes.includes(key) || authority === key
+  }
+  private async ask(link: RelayLink, peer: string, signal: AbortSignal) {
+    const pipe = await link.open(peer)
+    if (signal.aborted) {
+      pipe.close()
+      throw silent()
+    }
+    try {
+      const channel = await connect(pipe, this.device.me, {
+        surface: 'runtime',
+        audience: peer,
+        network: this.paired.network
+      })
+      const end = () => channel.close()
+      signal.addEventListener('abort', end, { once: true })
+      if (signal.aborted) end()
+      try {
+        const { epoch, revision } = this.directory().view
+        return (await channel.call('directory.fetch', { have: { epoch, revision } })).snapshot
+      } finally {
+        signal.removeEventListener('abort', end)
+        channel.close()
+      }
+    } catch (error) {
+      throw this.fact(error, peer)
+    }
+  }
+  // Where to ask this time: the address the owner keeps pointed at a running workspace, then relays,
+  // then workspaces at their own addresses, those that answered last time before the others.
+  private sources(view: DirectoryView) {
+    const { routes, home, rows } = view
+    const answered = (node: string) => (this.own.get(node) === 'online' ? 1 : 0)
+    const own = shuffled(rows)
+      .flatMap((row) => (row.node && !row.direct?.includes(home ?? '') ? [row] : []))
+      .map((row) => ({ kind: 'own' as const, node: row.node!, ways: this.ways(row) }))
+      .filter((source) => source.ways.length)
+      .sort((a, b) => answered(b.node) - answered(a.node))
+    return [
+      ...(home && routes.length ? [{ kind: 'home' as const, url: home }] : []),
+      ...shuffled(relayed(routes)).map((way) => ({ kind: 'relay' as const, way })),
+      ...own
+    ].slice(0, limits.sources)
+  }
+
+  // Asks a few places side by side under one deadline and reports every answer as it arrives, so one
+  // place that says nothing never delays another that answers.
+  async refresh(progress: (found?: Directory) => void): Promise<Round> {
+    const round = ++this.round
+    const { signal: stop } = this.stop
+    const signal = AbortSignal.any([stop, AbortSignal.timeout(limits.roundMs)])
+    const { view } = this.directory()
+    const result: Round = { answered: false, accepted: false, refused: false, revoked: false }
+    // `vouched`: brought by a key that the signed list names, or kept where the owner said. Anybody
+    // else can hold a copy of an old list, so from them only a newer one is an answer.
+    const consider = async (value: unknown, vouched: boolean) => {
       try {
         const next = await openDirectory(value, this.paired.owner, this.device)
-        if (supersedes(best.verified, next.verified)) best = next
-        answered = true
+        if (stop.aborted) return
+        // Compared with what is on screen now, which another answer may have replaced meanwhile.
+        const newer = supersedes(this.directory().verified, next.verified)
+        if (!newer && !vouched) return
+        result.answered = true
+        progress(newer ? next : undefined)
       } catch (error) {
         // A damaged copy is one bad source. Two truths, or a new network, are a trust problem.
         if (error instanceof AccessFault && ['conflict', 'rollback'].includes(error.code))
-          trust = error
+          result.trust = error
       }
     }
-    const links = await this.everyLink()
-    const seen = new Set<string>()
-    for (const link of links) {
-      const peers = await link.peers().catch(() => [])
-      for (const { peer } of peers) seen.add(peer)
-      const nodes = peers
-        .filter((p) => p.role === 'node')
-        .sort(() => Math.random() - 0.5)
-        .slice(0, 3)
-      await Promise.all(
-        nodes.map(async ({ peer }) => {
-          const channel = await connect(await link.open(peer), this.device.me, {
-            surface: 'runtime',
-            audience: peer,
-            network: this.paired.network
-          }).catch((error: unknown) => {
-            if (error instanceof AccessFault && error.code === 'revoked') throw error
-          })
-          if (!channel) return
-          try {
-            const { epoch, revision } = current.view
-            const { snapshot } = await channel.call('directory.fetch', {
-              have: { epoch, revision }
-            })
-            if (snapshot) await consider(snapshot)
-            else answered = true
-          } catch {
-            /* The other two may do better. */
-          } finally {
-            channel.close()
+    // Resolves to whether this place turned the phone away without proving anything.
+    const from = (link: RelayLink, peer: string) =>
+      within(this.ask(link, peer, signal), signal).then(
+        async (snapshot) => {
+          const named = this.named(peer)
+          if (snapshot) await consider(snapshot, named)
+          // "Nothing newer" from a key that no list names says nothing about this list.
+          else if (named) {
+            result.answered = true
+            progress()
           }
-        })
+          // A list that it brought may be the first to name it.
+          result.accepted ||= this.named(peer)
+          return false
+        },
+        (error: unknown) => {
+          if (error instanceof Said) result.revoked ||= error.fault.code === 'revoked'
+          return hint(error)
+        }
       )
+    const chosen = this.sources(view)
+    const listed = new Set<string>()
+    let relays = chosen.filter((source) => source.kind === 'relay').length
+    // One relay that answered is enough to show who is there. A failure waits for the others.
+    const heard = (hosts?: PeerInfo[]) => {
+      for (const { peer } of hosts ?? []) listed.add(peer)
+      relays--
+      if (stop.aborted || round !== this.round || (!hosts && relays)) return
+      this.atRelay = new Set(listed)
+      this.onchange?.()
     }
-    this.live = seen
-    this.onlive?.()
-    const { cold } = current.view
-    if (cold && !answered)
+    const seen = (node: string, reach: Reach) => {
+      if (stop.aborted) return
+      this.own.set(node, reach)
+      this.onchange?.()
+    }
+    await Promise.all(
+      chosen.map(async (source) => {
+        if (source.kind === 'relay') {
+          const { relay, ticket } = source.way
+          const link = await within(this.link(relay, ticket), signal).catch((error: unknown) => {
+            result.refused ||= hint(error)
+          })
+          const hosts = link ? await within(link.peers(), signal).catch(() => undefined) : undefined
+          heard(hosts)
+          if (!link || !hosts) return
+          const nodes = shuffled(hosts.filter((host) => host.role === 'node')).slice(0, 3)
+          const refusals = await Promise.all(nodes.map(({ peer }) => from(link, peer)))
+          result.refused ||= refusals.some(Boolean)
+          return
+        }
+        let link: RelayLink | undefined
+        const end = () => link?.close()
+        signal.addEventListener('abort', end, { once: true })
+        try {
+          if (source.kind === 'home') {
+            link = await this.dial(source.url, signal)
+            const hosts = await within(link.peers(), signal)
+            // Whoever is there may be newer than this list, so it is asked. What it says counts
+            // only as far as the list names it.
+            const peer = hosts.find((host) => host.role === 'node')?.peer
+            // Awaited first: another place may record a refusal while this one is still answering.
+            const turnedAway = peer !== undefined && (await from(link, peer))
+            result.refused ||= turnedAway
+            return
+          }
+          const { node } = source
+          this.looked.set(node, round)
+          // One address that works is enough. An address that lists the workspace and then turns
+          // the phone away is set aside, and the others get their turn before that counts.
+          let refused = false
+          for (let ways = source.ways; ; ) {
+            const found = await this.find(node, ways, signal)
+            if (typeof found === 'string') {
+              refused ||= found === 'refused'
+              seen(node, refused ? 'refused' : found)
+              result.refused ||= refused
+              return
+            }
+            link = found.link
+            if (signal.aborted) return
+            seen(node, 'online')
+            if (!(await from(link, node))) return
+            end()
+            refused = true
+            ways = ways.filter((url) => url !== found.url)
+          }
+        } catch (error) {
+          result.refused ||= hint(error)
+        } finally {
+          signal.removeEventListener('abort', end)
+          end()
+        }
+      })
+    )
+    const { cold } = view
+    if (cold && !result.answered && !stop.aborted)
       await readCold(cold, this.paired.network, this.device.me.key).then(
-        (v) => v && consider(v),
+        (v) => v && consider(v, true),
         () => {}
       )
-    if (best !== current) return { found: best, answered, trust }
-    return { answered, trust }
+    return result
   }
 
-  // Goes straight to the runtime of this exact workspace, by its relay or its own address.
-  async runtime(row: Row): Promise<Channel<'runtime'>> {
-    if (!row.node)
-      throw new AccessFault('unavailable', 'This workspace is not set up for phones yet')
+  // Goes straight to the runtime of this exact workspace: at its own address first, then by a relay.
+  runtime(row: Row): Promise<Channel<'runtime'>> {
+    const { node } = row
+    if (!node)
+      return Promise.reject(
+        new AccessFault('unavailable', 'This workspace is not set up for phones yet')
+      )
     const hello = {
       surface: 'runtime' as const,
-      audience: row.node,
+      audience: node,
       network: this.paired.network,
       target: { workspace: row.workspace, incarnation: row.incarnation, generation: row.generation }
     }
-    const { routes } = this.directory().view
-    const ways = [...(row.direct ?? []).flatMap((url) => directly(routes, url)), ...relayed(routes)]
-    let failure: unknown = new AccessFault(
-      'unavailable',
-      'This workspace cannot be reached right now'
-    )
-    for (const { relay, ticket } of ways) {
+    const greet = (pipe: Pipe) =>
+      connect(pipe, this.device.me, hello).catch((error: unknown) => {
+        throw this.fact(error, node)
+      })
+    const own = this.ways(row).map((url) => async (signal: AbortSignal) => {
+      const link = await this.dial(url, signal)
+      const end = () => link.close()
+      signal.addEventListener('abort', end, { once: true })
       try {
-        return await connect(
-          await (await this.link(relay, ticket)).open(row.node),
-          this.device.me,
-          hello
-        )
+        const channel = await greet(await link.open(node))
+        // This socket exists for this one channel.
+        void channel.closed.then(end)
+        return channel
       } catch (error) {
-        failure = error
-        if (error instanceof AccessFault && error.code !== 'unavailable') throw error
+        end()
+        throw error
+      } finally {
+        signal.removeEventListener('abort', end)
       }
-    }
-    throw failure
+    })
+    const shared = relayed(this.directory().view.routes).map(
+      ({ relay, ticket }) =>
+        async (signal: AbortSignal) => {
+          const link = await within(this.link(relay, ticket), signal)
+          const pipe = await link.open(node)
+          if (signal.aborted) {
+            pipe.close()
+            throw silent()
+          }
+          return greet(pipe)
+        }
+    )
+    return firstOf(
+      [...own, ...shared],
+      new AccessFault(
+        'unavailable',
+        usesTailscale(row)
+          ? 'This workspace cannot be reached. Check that Tailscale is on.'
+          : 'This workspace cannot be reached right now'
+      )
+    )
+  }
+  // Only a relay carries the service that starts workspaces. It has no address of its own.
+  canStart() {
+    const { authority, routes } = this.directory().view
+    return authority !== undefined && relayed(routes).length > 0
   }
   async authority(): Promise<Channel<'authority'>> {
     const { authority, routes } = this.directory().view
-    for (const { relay, ticket } of authority ? relayed(routes) : [])
+    for (const { relay, ticket } of authority ? relayed(routes) : []) {
+      const pipe = await this.link(relay, ticket)
+        .then((link) => link.open(authority!.key))
+        .catch(() => undefined)
+      if (!pipe) continue
       try {
-        const link = await this.link(relay, ticket)
-        return await connect(await link.open(authority!.key), this.device.me, {
+        return await connect(pipe, this.device.me, {
           surface: 'authority',
           audience: authority!.key,
           network: this.paired.network
         })
       } catch (error) {
-        if (error instanceof AccessFault && error.code !== 'unavailable') throw error
+        // Only the service itself can refuse. A relay that does is one way that did not work.
+        const said = this.fact(error, authority!.key)
+        if (said instanceof Said) throw said.fault
       }
+    }
     throw new AccessFault('unavailable', 'The service that starts workspaces cannot be reached')
   }
 }

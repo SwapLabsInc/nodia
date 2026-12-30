@@ -5,21 +5,28 @@ import {
   type Identity,
   type Keys
 } from '../../../src/access/protocol/keys'
-import type { Snapshot } from '../../../src/access/protocol/schema'
+import { z } from 'zod'
+import { key, label, networkId, type Snapshot } from '../../../src/access/protocol/schema'
 
-export type Paired = {
-  owner: string
-  network: string
-  relay: string
-  pairedAt: number
-  name: string
-}
+const paired = z.strictObject({
+  v: z.literal(2),
+  owner: key,
+  network: networkId,
+  pairedAt: z.number().int().positive(),
+  name: label
+})
+export type Paired = z.infer<typeof paired>
+// Before version 2 the record also named the relay the phone had paired through. Nothing read it, and
+// where to ask has always come from the directory, so the rest carries over as it is.
+const pairedBefore = paired.omit({ v: true }).extend({ relay: z.string() })
 export type Records = {
   keys: Keys
-  paired: Paired
+  paired: unknown
   // Stays sealed on the phone too. Only the key above can open it.
   snapshot: { value: Snapshot; checkedAt: number }
   wake: Record<string, string>
+  // A workspace that had proven its key said that this phone was removed.
+  removed: true
 }
 
 let opened: Promise<IDBDatabase> | undefined
@@ -45,6 +52,39 @@ export const load = <K extends keyof Records>(key: K) =>
   run('readonly', (s) => s.get(key)) as Promise<Records[K] | undefined>
 export const save = <K extends keyof Records>(key: K, value: Records[K]) =>
   run('readwrite', (s) => s.put(value, key)).then(() => {})
+// Another tab may have paired again since this one loaded what is stored. Whatever belongs to a
+// pairing is therefore written only while the stored pairing is still `mine`, and that is decided
+// inside the transaction that writes. False means that another pairing is stored now, and that
+// nothing was written.
+export async function whileMine(mine: Paired, write: (store: IDBObjectStore) => void) {
+  let still = false
+  await run('readwrite', (store) => {
+    const stored = store.get('paired')
+    stored.onsuccess = () => {
+      const now = paired.safeParse(stored.result)
+      still =
+        now.success &&
+        now.data.owner === mine.owner &&
+        now.data.network === mine.network &&
+        now.data.pairedAt === mine.pairedAt
+      if (still) write(store)
+    }
+    return stored
+  })
+  return still
+}
+
+// Throws for a record this version cannot read. That is never the same as not being paired.
+export async function loadPaired(): Promise<Paired | undefined> {
+  const stored = await load('paired')
+  if (stored === undefined) return
+  const current = paired.safeParse(stored)
+  if (current.success) return current.data
+  const { relay: _relay, ...rest } = pairedBefore.parse(stored)
+  const upgraded: Paired = { v: 2, ...rest }
+  await save('paired', upgraded)
+  return upgraded
+}
 
 export type Device = { me: Identity; keys: Keys; seal: string }
 const deviceFrom = async (keys: Keys): Promise<Device> => ({
@@ -52,6 +92,18 @@ const deviceFrom = async (keys: Keys): Promise<Device> => ({
   me: await identity(keys.sign),
   seal: await publicSealKey(keys.seal)
 })
+// Keys that nothing has seen yet. They are kept only once a pairing made with them has succeeded.
+export const newDevice = async () => deviceFrom(await generateKeys(false))
+// Puts a pairing in the place of whatever was there, in one step: its keys, its record and its list,
+// and nothing that belonged to the pairing before. Until this is written the earlier one is whole.
+export const adopt = (device: Device, pairing: Paired, snapshot: Records['snapshot']) =>
+  run('readwrite', (s) => {
+    s.put(device.keys, 'keys')
+    s.put(snapshot, 'snapshot')
+    s.delete('wake')
+    s.delete('removed')
+    return s.put(pairing, 'paired')
+  }).then(() => {})
 async function exportable(key: CryptoKey) {
   return crypto.subtle.exportKey('pkcs8', key).then(
     () => true,

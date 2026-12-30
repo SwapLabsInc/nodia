@@ -2,9 +2,11 @@ import { hex, random, toBase64, utf8, type Bytes } from '../../../src/access/pro
 import type { Channel } from '../../../src/access/protocol/channel'
 import { retryDelay } from '../../../src/access/protocol/limits'
 import { AccessFault, type Row, type TerminalInfo } from '../../../src/access/protocol/schema'
+import { Refused } from './network'
 
 export type Status =
-  | { kind: 'connecting' | 'live' | 'waiting' }
+  // `refused` is a hint that this phone may have been removed. Trying goes on, ever more slowly.
+  | { kind: 'connecting' | 'live' | 'waiting' | 'refused' }
   | { kind: 'ended'; reason: string; code?: string }
 type Listener = {
   output: (bytes: Bytes) => void
@@ -38,6 +40,7 @@ export class TerminalSession {
   }
   async run() {
     for (let attempt = 0; !this.closed; attempt++) {
+      let refused = false
       this.listener.status({ kind: 'connecting' })
       try {
         const channel = await this.open()
@@ -52,6 +55,7 @@ export class TerminalSession {
             this.listener.status({ kind: 'ended', reason: (error as Error).message, code })
           return
         }
+        refused = error instanceof Refused
       }
       this.channel = undefined
       if (this.unconfirmed.size) {
@@ -59,7 +63,7 @@ export class TerminalSession {
         if (!this.closed) this.listener.uncertain()
       }
       if (this.closed) return
-      this.listener.status({ kind: 'waiting' })
+      this.listener.status({ kind: refused ? 'refused' : 'waiting' })
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, retryDelay(attempt))
         this.wakeUp = () => {

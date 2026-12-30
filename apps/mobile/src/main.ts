@@ -1,21 +1,45 @@
 import { readInvitation } from '../../../src/access/protocol/pairing'
 import { AccessFault, type Invitation } from '../../../src/access/protocol/schema'
+import { h } from './dom'
 
 // Before anything else: take the one-time secret out of the address bar, history and any later error.
-const { hash, origin } = location
-if (hash) history.replaceState(null, '', '/')
-let invited: Invitation | AccessFault | undefined
-if (hash.length > 1)
+const { hash, origin, pathname } = location
+if (hash || pathname !== '/') history.replaceState(null, '', '/')
+
+// Not every host can send the header that forbids framing, and a page cannot forbid it for itself.
+// Inside a frame another site could draw over this one, so nothing is read, stored or sent there.
+const framed = self !== top
+if (framed)
+  document
+    .getElementById('app')!
+    .replaceChildren(
+      h(
+        'main',
+        { class: 'page center' },
+        h('h1', {}, 'Open Nodia by itself'),
+        h('p', {}, 'Nodia does not work inside another page. Open it in its own tab.')
+      )
+    )
+
+function read(fragment: string): Invitation | AccessFault {
   try {
-    invited = readInvitation(origin + '/' + hash, origin)
+    return readInvitation(origin + '/' + fragment, origin)
   } catch (error) {
-    invited = error as AccessFault
+    return error as AccessFault
   }
+}
+const app = framed ? undefined : import('./app')
+void app?.then(({ start }) => start(hash.length > 1 ? read(hash) : undefined))
+// A link opened while the app is already showing changes only the fragment and loads nothing.
+if (app)
+  addEventListener('hashchange', () => {
+    const fragment = location.hash
+    if (fragment.length < 2) return
+    history.replaceState(null, '', '/')
+    void app.then(({ invite }) => invite(read(fragment)))
+  })
 
-const app = import('./app')
-void app.then(({ start }) => start(invited))
-
-if ('serviceWorker' in navigator)
+if (app && 'serviceWorker' in navigator)
   void navigator.serviceWorker.register('/sw.js', { type: 'module' }).then(
     async (registration) => {
       const { offer } = await app
