@@ -395,10 +395,12 @@ function stateLabel(vm: Candidate, deadline?: number) {
     USER_SHUTDOWN: 'Shut down',
     TERMINATED: 'Gone'
   }
+  // A machine that this computer is still making is neither attached nor anybody else's yet,
+  // whatever the provider already shows of it.
+  if (vm.kind === 'pending') return 'Being made'
   const known = state[vm.state ?? '']
   if (known && managed(vm)) return known
   if (known) return known + (vm.kind === 'conflict' ? ', needs review' : ', unattached')
-  if (vm.kind === 'pending') return 'Starting'
   if (vm.kind === 'missing') return 'Not listed by Luxor'
   return vm.kind === 'conflict' ? 'Needs review' : 'Unknown'
 }
