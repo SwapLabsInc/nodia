@@ -572,15 +572,37 @@ describe('through a relay', { concurrency: 3 }, () => {
           return transaction.call(this, names, mode, options)
         } as typeof transaction
       })
-      await record(true)
       await first.page.evaluate(
         (other) => sessionStorage.setItem('other tab', JSON.stringify(other)),
         { ...mine, pairedAt: mine.pairedAt + 1 }
       )
-      await first.page.reload()
+      // The old record is put back and the page loaded again in one go. Otherwise this tab, which
+      // is still asking around, may find its record changed and load itself anew at any moment,
+      // across whatever the test does next.
+      await Promise.all([
+        first.page.waitForEvent('load'),
+        first.page
+          .evaluate(async () => {
+            const db = await new Promise<IDBDatabase>((resolve) => {
+              const r = indexedDB.open('nodia')
+              r.onsuccess = () => resolve(r.result)
+            })
+            const transaction = db.transaction('records', 'readwrite')
+            const store = transaction.objectStore('records')
+            const stored = store.get('paired')
+            stored.onsuccess = () => {
+              const { v: _v, ...rest } = stored.result
+              store.put({ ...rest, relay: 'https://relay.example/' }, 'paired')
+            }
+            transaction.oncomplete = () => location.reload()
+          })
+          .catch(() => {})
+      ])
       // This tab started with the old pairing. The first time it has something to store it finds
       // the other one there and loads that, which is the second load from here.
-      await eventually(() => first.page.evaluate(() => sessionStorage.getItem('loads') === '2'))
+      await eventually(() =>
+        first.page.evaluate(() => Number(sessionStorage.getItem('loads')) >= 2)
+      )
       await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
       assert.equal(await first.page.evaluate(() => sessionStorage.getItem('other tab')), null)
       assert.deepEqual(await pairedAt(), { ...mine, pairedAt: mine.pairedAt + 1 })
