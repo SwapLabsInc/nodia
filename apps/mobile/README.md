@@ -111,6 +111,8 @@ to connect it again.
 Connecting a phone that has been connected before makes new keys, because the owner goes on refusing
 the keys of a removed phone for weeks. The new keys, list and record replace the old ones in one step
 and only after the owner has approved. Until then, and if you cancel, the old connection is untouched.
+If the app is open in another tab at that moment, that tab goes on with the old keys until it next
+has something to store. It then finds the new connection stored, writes nothing and loads it.
 
 A new version installs in the background and takes over on the next launch or when you tap Update.
 
