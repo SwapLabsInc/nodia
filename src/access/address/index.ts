@@ -1,4 +1,9 @@
 import type { Guest } from '../enroll'
+import { here, there } from './command'
+import { publish, rehome } from './luxor'
+import { read, serve } from './tailscale'
+
+export { TailscaleBlocked } from './tailscale'
 
 // An HTTPS address of its own for one workspace runtime, and where that runtime has to listen for it.
 export type Address = { url: string; listen: { host: string; port: number } }
@@ -8,17 +13,17 @@ export type Address = { url: string; listen: { host: string; port: number } }
 export type Publisher = { ensure: () => Promise<Address>; withdraw: () => Promise<void> }
 
 // `slug` is a long random name the owner keeps, so that the address cannot be guessed.
-export function luxorAddress(_input: { instance: string; slug: string; port: number }): Publisher {
-  throw new Error('Not implemented')
+export function luxorAddress(input: { instance: string; slug: string; port: number }): Publisher {
+  return publish(input)
 }
 // Points one well-known address at this workspace. Undefined when Luxor would not keep it the same.
-export async function moveHome(_input: {
+export async function moveHome(input: {
   instance: string
   slug: string
   port: number
   previous?: { instance: string; url: string }
 }): Promise<string | undefined> {
-  throw new Error('Not implemented')
+  return rehome(input)
 }
 
 export type Tailscale =
@@ -29,16 +34,16 @@ export type Tailscale =
   | { state: 'login' | 'consent'; url?: string }
 
 // Tailscale on an SSH machine, through the same verified channel as everything else there.
-export async function tailscaleThere(_guest: Guest): Promise<Tailscale> {
-  throw new Error('Not implemented')
+export async function tailscaleThere(guest: Guest): Promise<Tailscale> {
+  return read(there(guest), 'that machine')
 }
-export function serveThere(_guest: Guest, _port: number): Publisher {
-  throw new Error('Not implemented')
+export function serveThere(guest: Guest, port: number): Publisher {
+  return serve(there(guest), port, 'that machine')
 }
 // Tailscale on the owner's own computer, used only while a phone is being paired.
 export async function tailscaleHere(): Promise<Tailscale> {
-  throw new Error('Not implemented')
+  return read(here, 'this computer')
 }
-export function serveHere(_port: number): Publisher {
-  throw new Error('Not implemented')
+export function serveHere(port: number): Publisher {
+  return serve(here, port, 'this computer')
 }

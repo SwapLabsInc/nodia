@@ -1,0 +1,556 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import {
+  InboundDisabledError,
+  PortLimitExceededError,
+  SessionNotFoundError,
+  UnavailableError,
+  type ExposedPort
+} from '@tenkicloud/sandbox'
+import type { Connect } from '../../src/access/address/luxor'
+import type { Guest } from '../../src/access/enroll'
+import { AccessFault } from '../../src/access/protocol/schema'
+import { localGuest, scratch, sweep } from './guest'
+
+// The modules read HOME when they load. Everything a test starts carries it, so `sweep` finds it.
+const own = { HOME: process.env.HOME, PATH: process.env.PATH }
+async function setup(t: TestContext) {
+  Object.assign(process.env, own)
+  const home = scratch()
+  t.after(() => {
+    Object.assign(process.env, own)
+    sweep(home)
+  })
+  process.env.HOME = home
+  const address = await import('../../src/access/address')
+  const { connectThrough } = await import('../../src/access/address/luxor')
+  t.after(() => connectThrough())
+  return { home, connectThrough, ...address }
+}
+const refusal = (code: string, without: string[] = []) => {
+  return (error: unknown) => {
+    assert.ok(error instanceof AccessFault)
+    assert.equal(error.code, code)
+    for (const secret of without) assert.ok(!error.message.includes(secret))
+    return true
+  }
+}
+
+type Call = 'exposePort' | 'unexposePort' | 'delete'
+type Named = {
+  id: string
+  slug: string
+  host: string
+  session?: string
+  port?: number
+  last: string
+}
+// The provider, as its documentation describes it. Where the documentation is silent this takes the
+// reading that is worse for the caller.
+class Cloud {
+  limit = 3
+  machines = new Set(['sb1', 'sb2', 'sb3'])
+  closed = new Set<string>()
+  urls: Named[] = []
+  // The next such call does its work and then loses its reply.
+  lose?: Call
+  // The next such call fails and changes nothing.
+  refuse?: Call
+  // A name bound to another machine than last time gets a new host name.
+  rehost = false
+  // New addresses need this many readings before they serve.
+  pending = 0
+  private made = 0
+  private readings = new Map<string, number>()
+  private settle(call: Call) {
+    if (this.lose !== call) return
+    this.lose = undefined
+    throw new UnavailableError('connection reset near https://secret.preview.example')
+  }
+  private attempt(call: Call) {
+    if (this.refuse !== call) return
+    this.refuse = undefined
+    throw new UnavailableError('try later')
+  }
+  private shown = (u: Named): ExposedPort => {
+    const left = this.readings.get(u.id) ?? 0
+    if (left) this.readings.set(u.id, left - 1)
+    return {
+      port: u.port!,
+      previewUrl: 'https://' + u.host,
+      previewUrlId: u.id,
+      slug: u.slug,
+      wildcard: this.readings.has(u.id),
+      wildcardStatus: !this.readings.has(u.id) ? 'UNSPECIFIED' : left ? 'PENDING' : 'READY'
+    }
+  }
+  // What a phone gets from this address.
+  answer(url: string) {
+    const found = this.urls.find((u) => `https://${u.host}/` === url)
+    return found?.session && !this.readings.get(found.id) ? 200 : 404
+  }
+  end(sandbox: string) {
+    this.machines.delete(sandbox)
+    for (const u of this.urls) if (u.session === sandbox) u.session = u.port = undefined
+  }
+  connect: Connect = async (sandbox, task) => {
+    if (!this.machines.has(sandbox)) throw new SessionNotFoundError('session not found')
+    const here = () => this.urls.filter((u) => u.session === sandbox)
+    return task({
+      session: {
+        workspaceId: 'w1',
+        listExposedPorts: async () => here().map(this.shown),
+        exposePort: async (port, options) => {
+          this.attempt('exposePort')
+          if (this.closed.has(sandbox)) throw new InboundDisabledError('inbound is disabled')
+          const slug = options!.slug!
+          let named = this.urls.find((u) => u.slug === slug)
+          if (named?.session && (named.session !== sandbox || named.port !== port))
+            throw new UnavailableError('slug is in use')
+          // Asked twice for the same thing, it makes a second one.
+          if (!named || named.session) {
+            if (this.urls.length >= this.limit)
+              throw new PortLimitExceededError('maximum exposed ports reached')
+            const id = 'pu-' + ++this.made
+            named = { id, slug, host: `h${this.made}.preview.example`, last: sandbox }
+            this.urls.push(named)
+            if (this.pending) this.readings.set(id, this.pending)
+          }
+          if (this.rehost && named.last !== sandbox) named.host = `h${++this.made}.preview.example`
+          Object.assign(named, { session: sandbox, port, last: sandbox })
+          this.settle('exposePort')
+          return this.shown(named)
+        },
+        unexposePort: async (port) => {
+          this.attempt('unexposePort')
+          const named = here().find((u) => u.port === port)
+          if (!named) throw new SessionNotFoundError('exposed port not found')
+          named.session = named.port = undefined
+          this.settle('unexposePort')
+        }
+      },
+      client: {
+        previewUrls: {
+          list: async () =>
+            this.urls.map((u) => ({
+              id: u.id,
+              workspaceId: 'w1',
+              ownerId: 'o1',
+              slug: u.slug,
+              token: 't',
+              previewUrl: 'https://' + u.host,
+              sessionId: u.session,
+              port: u.port
+            })),
+          delete: async (id) => {
+            this.attempt('delete')
+            const at = this.urls.findIndex((u) => u.id === id)
+            if (at < 0) throw new SessionNotFoundError('preview url not found')
+            this.urls.splice(at, 1)
+            this.settle('delete')
+          }
+        }
+      }
+    })
+  }
+}
+const slugs = ['k3v9x0q2m7c1n8b4z6a5', 'w8e2r4t6y1u3i5o7p9s0', 'd1f2g3h4j5k6l7z8x9c0']
+
+test('a Luxor address is made once and taken away completely', async (t) => {
+  const { luxorAddress, connectThrough } = await setup(t)
+  const cloud = new Cloud()
+  connectThrough(cloud.connect)
+  const demo = { id: 'pu-0', slug: 'their-own-demo', host: 'demo.preview.example' }
+  cloud.urls.push({ ...demo, session: 'sb1', port: 3000, last: 'sb1' })
+  const [one, two, three] = slugs.map((slug, n) =>
+    luxorAddress({ instance: 'box.sb1', slug, port: 8443 + n })
+  )
+
+  const first = await one.ensure()
+  assert.deepEqual(first, {
+    url: 'https://h1.preview.example/',
+    listen: { host: '0.0.0.0', port: 8443 }
+  })
+  assert.deepEqual(await one.ensure(), first)
+  assert.equal(cloud.urls.length, 2)
+  assert.equal(cloud.answer(first.url), 200)
+
+  // The address was made, and the reply never arrived. There is room for a second one by mistake.
+  cloud.limit = 4
+  cloud.lose = 'exposePort'
+  const second = await two.ensure()
+  assert.equal(cloud.urls.filter((u) => u.slug === slugs[1]).length, 1)
+  assert.equal(cloud.answer(second.url), 200)
+
+  // The account is full now. Nothing in the refusal names an address.
+  cloud.limit = 3
+  await assert.rejects(three.ensure(), refusal('limit', [slugs[2], 'preview.example']))
+  cloud.refuse = 'exposePort'
+  cloud.limit = 4
+  await three.ensure()
+  cloud.limit = 3
+  await three.withdraw()
+
+  // Taken offline, then the deletion failed: the address still counts until a second try.
+  cloud.refuse = 'delete'
+  await assert.rejects(two.withdraw(), refusal('unavailable', [slugs[1], 'preview.example']))
+  assert.equal(cloud.answer(second.url), 404)
+  assert.equal(cloud.urls.length, 3)
+  await two.withdraw()
+  await two.withdraw()
+  cloud.lose = 'unexposePort'
+  await one.withdraw()
+  cloud.lose = 'delete'
+  await one.ensure()
+  await one.withdraw()
+  await one.withdraw()
+  assert.deepEqual(cloud.urls, [{ ...demo, session: 'sb1', port: 3000, last: 'sb1' }])
+  assert.equal(cloud.answer('https://demo.preview.example/'), 200)
+
+  // The count went back down: the one that was refused fits now.
+  await three.ensure()
+  await three.ensure()
+  assert.equal(cloud.urls.length, 2)
+
+  // A port that already has somebody else's address is neither taken over nor taken away.
+  const taken = luxorAddress({ instance: 'box.sb1', slug: slugs[0], port: 3000 })
+  await assert.rejects(taken.ensure(), refusal('conflict'))
+  await taken.withdraw()
+  assert.equal(cloud.answer('https://demo.preview.example/'), 200)
+
+  // An address serves only once it is ready, and one with a path in it is no origin.
+  cloud.pending = 2
+  const ready = await one.ensure()
+  assert.equal(cloud.answer(ready.url), 200)
+  cloud.pending = 0
+  cloud.closed.add('sb2')
+  const shut = luxorAddress({ instance: 'box.sb2', slug: slugs[1], port: 8443 })
+  await assert.rejects(shut.ensure(), refusal('unavailable'))
+  cloud.urls.find((u) => u.slug === slugs[2])!.host = 'h9.preview.example/t/secret'
+  await assert.rejects(three.ensure(), refusal('unavailable', ['secret']))
+  await assert.rejects(
+    luxorAddress({ instance: 'box.gone', slug: slugs[1], port: 8443 }).ensure(),
+    refusal('unavailable')
+  )
+})
+
+test('the shared address moves only when its host name stays', async (t) => {
+  const { moveHome, connectThrough } = await setup(t)
+  const cloud = new Cloud()
+  connectThrough(cloud.connect)
+  const [slug] = slugs
+  const home = (n: number, from?: number, url = '') =>
+    moveHome({
+      instance: 'box.sb' + n,
+      slug,
+      port: 8443,
+      previous: from ? { instance: 'box.sb' + from, url } : undefined
+    })
+
+  const url = (await home(1))!
+  assert.equal(cloud.answer(url), 200)
+  assert.equal(await home(2, 1, url), url)
+  assert.equal(await home(2, 1, url), url)
+  assert.deepEqual(
+    cloud.urls.map((u) => [u.session, u.host]),
+    [['sb2', new URL(url).host]]
+  )
+
+  // The machine that had it is gone. There is nothing to take from it.
+  cloud.end('sb2')
+  assert.equal(await home(1, 2, url), url)
+
+  cloud.rehost = true
+  assert.equal(await home(3, 1, url), undefined)
+  assert.deepEqual(cloud.urls, [])
+  assert.equal(cloud.answer(url), 404)
+})
+
+type Machine = ReturnType<typeof machine>
+const host = 'box.tail1234.ts.net'
+const consentUrl = 'https://login.tailscale.com/f/serve?node=nABC123CNTRL'
+// A `tailscale` that keeps what it knows in a file beside it. It answers like the real command for
+// the few forms Nodia uses, and exits 2 for everything else.
+const standIn = String.raw`
+const fs = require('fs'), path = require('path')
+const file = path.join(__dirname, 'state.json')
+const s = JSON.parse(fs.readFileSync(file, 'utf8'))
+const save = () => fs.writeFileSync(file, JSON.stringify(s))
+const args = process.argv.slice(2)
+const wait = () => { fs.appendFileSync(path.join(__dirname, 'waiting'), process.pid + '\n'); setInterval(() => {}, 1000) }
+const print = (value) => {
+  if (s.noise) process.stdout.write('\x1b[33mWarning: client and service versions differ\x1b[0m\r\n\x07\n')
+  process.stdout.write(JSON.stringify(value, null, 2) + '\n')
+  if (s.noise) process.stdout.write('\n# Health check:\n#     - something is off\x00\n')
+}
+if (s.flood) process.stdout.write('x'.repeat(3 << 20))
+if (s.down) {
+  console.error("failed to connect to local tailscaled; it doesn't appear to be running (sudo systemctl start tailscaled ?)")
+  process.exit(1)
+}
+if (args[0] === 'status' && args.includes('--json')) {
+  const peers = args.includes('--peers=false') ? 0 : s.peers
+  print({
+    Version: '1.80.2',
+    BackendState: s.backend,
+    AuthURL: s.authUrl,
+    Self: { ID: 'n1', HostName: 'box', DNSName: s.dnsName, UserID: 123456789, Online: true },
+    MagicDNSSuffix: 'tail1234.ts.net',
+    CertDomains: s.https ? ['${host}'] : null,
+    Peer: peers ? Object.fromEntries(Array.from({ length: peers }, (_, n) => ['nodekey:' + n, { HostName: 'p' + n, Addrs: 'a'.repeat(900) }])) : null,
+    User: args.includes('--peers=false') ? null : { 123456789: { ID: 123456789, LoginName: s.login } }
+  })
+} else if (args[0] === 'serve' && args[1] === 'status' && args[2] === '--json') {
+  print(s.serve)
+} else if (args[0] === 'serve' && args[1] === 'reset') {
+  s.serve = {}
+  save()
+} else if (args[0] === 'serve' && /^--https=\d+$/.test(args.find((a) => a.startsWith('--https')) || '')) {
+  const port = args.find((a) => a.startsWith('--https')).slice(8)
+  const rest = args.slice(1).filter((a) => !a.startsWith('--'))
+  if (!s.operator) {
+    console.error("Access denied: serve config denied\n\nUse 'sudo tailscale serve --bg' or 'tailscale up --operator=$USER' to not require root.")
+    process.exit(1)
+  }
+  if (rest.at(-1) === 'off') {
+    delete (s.serve.TCP || {})[port]
+    delete (s.serve.Web || {})['${host}:' + port]
+    save()
+  } else if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(rest[0] || '') || rest.length !== 1) {
+    process.exit(2)
+  } else if (s.consent) {
+    console.log('Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         \x1b[1m' + s.consent + '\x1b[0m\n')
+    wait()
+  } else if (s.hang === 'before') {
+    wait()
+  } else {
+    // Like the real one, it replaces whatever was mounted there.
+    s.serve.TCP = { ...s.serve.TCP, [port]: { HTTPS: true } }
+    s.serve.Web = { ...s.serve.Web, ['${host}:' + port]: { Handlers: { '/': { Proxy: rest[0] } } } }
+    save()
+    if (s.hang === 'after') wait()
+    else console.log('Available within your tailnet:\n\nhttps://${host}:' + port + '/\n|-- proxy ' + rest[0] + '\n\nServe started and running in the background.')
+  }
+} else {
+  process.exit(2)
+}
+`
+const initial = {
+  backend: 'Running',
+  authUrl: '',
+  dnsName: host + '.',
+  login: 'ada@example.com',
+  https: true,
+  operator: true,
+  consent: '',
+  hang: '',
+  down: false,
+  noise: false,
+  flood: false,
+  peers: 2,
+  serve: {} as Record<string, unknown>
+}
+function machine(root: string, name: string) {
+  const dir = join(root, name)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'tailscale'), `#!${process.execPath}\n${standIn}`, { mode: 0o755 })
+  const file = join(dir, 'state.json')
+  const state = (): typeof initial => JSON.parse(readFileSync(file, 'utf8'))
+  const set = (change: Partial<typeof initial>) =>
+    writeFileSync(file, JSON.stringify({ ...state(), ...change }))
+  writeFileSync(file, JSON.stringify(initial))
+  // True when a command that was left waiting for a person is still running.
+  const waiting = () =>
+    (existsSync(join(dir, 'waiting')) ? readFileSync(join(dir, 'waiting'), 'utf8') : '')
+      .split('\n')
+      .filter(Boolean)
+      .some((pid) => existsSync(`/proc/${pid}`))
+  return { dir, state, set, waiting }
+}
+// What a shell script needs and nothing more, so that a Tailscale installed here is never run.
+function tools(root: string) {
+  const dir = join(root, 'tools')
+  mkdirSync(dir, { recursive: true })
+  for (const name of ['timeout', 'base64', 'head', 'tr', 'mktemp', 'rm'])
+    symlinkSync(['/usr/bin/', '/bin/'].map((d) => d + name).find(existsSync)!, join(dir, name))
+  return dir
+}
+const theirs = {
+  TCP: { 443: { HTTPS: true }, 8443: { HTTPS: true }, 5432: { TCPForward: '127.0.0.1:5432' } },
+  Web: {
+    [host + ':443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
+    [host + ':8443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:9999' } } }
+  }
+}
+const outcome = <T>(work: Promise<T>) =>
+  work.then(
+    (value) => ({ value, error: undefined }),
+    (error: unknown) => ({ value: undefined, error })
+  )
+
+type Api = Awaited<ReturnType<typeof setup>>
+type Subject = {
+  ts: Machine
+  status: () => Promise<unknown>
+  serve: (port: number) => { ensure: () => Promise<unknown>; withdraw: () => Promise<void> }
+}
+// The same questions, whichever way the command is reached.
+async function states({ ts, status, serve }: Subject, api: Api) {
+  ts.set({ down: true })
+  assert.deepEqual(await status(), { state: 'stopped' })
+  ts.set({ down: false, backend: 'Stopped' })
+  assert.deepEqual(await status(), { state: 'stopped' })
+  ts.set({ backend: 'NeedsLogin', authUrl: 'https://login.tailscale.com/a/1a2b3c' })
+  assert.deepEqual(await status(), {
+    state: 'login',
+    url: 'https://login.tailscale.com/a/1a2b3c'
+  })
+  for (const authUrl of [
+    'https://login.tailscale.com.example.net/a/1a2b3c',
+    'https://login.tailscale.com@example.net/a/1a2b3c',
+    'http://login.tailscale.com/a/1a2b3c'
+  ]) {
+    ts.set({ authUrl })
+    assert.deepEqual(await status(), { state: 'login', url: undefined })
+  }
+  await assert.rejects(serve(7443).ensure(), (error) => {
+    assert.ok(error instanceof api.TailscaleBlocked)
+    return error.tailscale.state === 'login'
+  })
+  ts.set({ backend: 'Starting', authUrl: '' })
+  await assert.rejects(status(), refusal('unavailable'))
+  ts.set({ backend: 'Running' })
+  assert.deepEqual(await status(), { state: 'ready', host, account: 'ada@example.com' })
+
+  // HTTPS is off for the network. The command that would serve prints where to allow it, and waits.
+  ts.set({ https: false, consent: consentUrl })
+  assert.deepEqual(await status(), { state: 'consent' })
+  const started = Date.now()
+  const { error } = await outcome(serve(7443).ensure())
+  assert.ok(error instanceof api.TailscaleBlocked)
+  assert.deepEqual(error.tailscale, { state: 'consent', url: consentUrl })
+  assert.ok(!error.message.includes('login.tailscale.com'))
+  assert.ok(Date.now() - started < 10_000)
+  assert.equal(ts.waiting(), false)
+  assert.deepEqual(ts.state().serve, {})
+  ts.set({ https: true, consent: '' })
+}
+async function serving({ ts, serve }: Subject) {
+  ts.set({ serve: theirs })
+  await assert.rejects(serve(8443).ensure(), refusal('conflict'))
+  await assert.rejects(serve(5432).ensure(), refusal('conflict'))
+  assert.deepEqual(ts.state().serve, theirs)
+
+  const address = { url: `https://${host}:7443/`, listen: { host: '127.0.0.1', port: 7443 } }
+  assert.deepEqual(await serve(7443).ensure(), address)
+  assert.deepEqual(await serve(7443).ensure(), address)
+  const ours = { Handlers: { '/': { Proxy: 'http://127.0.0.1:7443' } } }
+  assert.deepEqual(ts.state().serve, {
+    TCP: { ...theirs.TCP, 7443: { HTTPS: true } },
+    Web: { ...theirs.Web, [host + ':7443']: ours }
+  })
+
+  await serve(8443).withdraw()
+  await serve(5432).withdraw()
+  await serve(7443).withdraw()
+  await serve(7443).withdraw()
+  assert.deepEqual(ts.state().serve, theirs)
+}
+
+test('Tailscale on this computer: every state, and a command that waits', async (t) => {
+  const api = await setup(t)
+  const ts = machine(api.home, 'here')
+  const subject = { ts, status: api.tailscaleHere, serve: api.serveHere }
+  if (process.platform !== 'darwin') {
+    process.env.PATH = tools(api.home)
+    assert.deepEqual(await api.tailscaleHere(), { state: 'missing' })
+    await assert.rejects(api.serveHere(7443).ensure(), (error) => {
+      assert.ok(error instanceof api.TailscaleBlocked)
+      return error.tailscale.state === 'missing'
+    })
+    await api.serveHere(7443).withdraw()
+  }
+  process.env.PATH = ts.dir
+  await states(subject, api)
+
+  // A command that says nothing and never ends is a failure, and so is an address to another host.
+  ts.set({ hang: 'before' })
+  const started = Date.now()
+  await assert.rejects(api.serveHere(7443).ensure(), (error) => {
+    assert.ok(!(error instanceof api.TailscaleBlocked))
+    return refusal('unavailable')(error)
+  })
+  assert.ok(Date.now() - started < 10_000)
+  assert.equal(ts.waiting(), false)
+  // It did its work and then never returned: what is served decides.
+  ts.set({ hang: 'after' })
+  assert.equal((await api.serveHere(7443).ensure()).url, `https://${host}:7443/`)
+  ts.set({ hang: '', serve: {} })
+})
+
+test('Tailscale Serve on this computer leaves what others serve alone', async (t) => {
+  const api = await setup(t)
+  const ts = machine(api.home, 'here')
+  process.env.PATH = ts.dir
+  await serving({ ts, status: api.tailscaleHere, serve: api.serveHere })
+
+  ts.set({ operator: false })
+  const { error } = await outcome(api.serveHere(7443).ensure())
+  assert.ok(error instanceof AccessFault)
+  assert.ok(error.message.includes('sudo tailscale set --operator=$USER'))
+  assert.deepEqual(ts.state().serve, theirs)
+
+  // An address to allow it that is not Tailscale's own is not passed on.
+  ts.set({
+    operator: true,
+    https: false,
+    consent: 'https://login.tailscale.com.example.net/f/serve'
+  })
+  const blocked = await outcome(api.serveHere(7443).ensure())
+  assert.ok(blocked.error instanceof api.TailscaleBlocked)
+  assert.deepEqual(blocked.error.tailscale, { state: 'consent', url: undefined })
+})
+
+test('Tailscale on an SSH machine gives the same answers, whatever else it prints', async (t) => {
+  const api = await setup(t)
+  const ts = machine(api.home, 'there')
+  const path = tools(api.home)
+  // A channel that greets, and a line made to look like an answer.
+  const through = (inner: Guest): Guest => ({
+    run: async (script, input, timeoutMs) =>
+      'Last login: Tue\r\n\x1b[2J\x00nodia-0000000000000000 ran 0 e30= \n' +
+      (await inner.run(script, input, timeoutMs)) +
+      '\nnodia-0000000000000000 missing\nlogout\n'
+  })
+  assert.deepEqual(await api.tailscaleThere(through(localGuest(api.home, { PATH: path }))), {
+    state: 'missing'
+  })
+  const guest = through(localGuest(api.home, { PATH: `${ts.dir}:${path}` }))
+  const subject = {
+    ts,
+    status: () => api.tailscaleThere(guest),
+    serve: (port: number) => api.serveThere(guest, port)
+  }
+  await states(subject, api)
+  await serving(subject)
+
+  ts.set({ noise: true, login: 'ada\x1b[31m@example.com' })
+  assert.deepEqual(await subject.status(), { state: 'ready', host, account: undefined })
+  await subject.serve(7443).ensure()
+  await subject.serve(7443).withdraw()
+  assert.deepEqual(ts.state().serve, theirs)
+  ts.set({ dnsName: `box\x1b[31m.tail1234.ts.net.` })
+  await assert.rejects(subject.status(), refusal('unavailable'))
+  // More peers than fit: the answer comes from the short form, which has no account name.
+  ts.set({ noise: false, dnsName: host + '.', login: 'ada@example.com', peers: 3000 })
+  assert.deepEqual(await subject.status(), { state: 'ready', host, account: undefined })
+  ts.set({ flood: true })
+  await assert.rejects(subject.status(), refusal('unavailable'))
+  await assert.rejects(subject.serve(7443).ensure(), refusal('unavailable'))
+
+  // A machine that cannot be reached is not one without Tailscale.
+  const offline: Guest = { run: () => Promise.reject(new Error('exit 255')) }
+  await assert.rejects(api.tailscaleThere(offline), refusal('unavailable'))
+})
