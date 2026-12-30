@@ -62,13 +62,16 @@ export class Session {
     )
   }
   // Closes the channel, or only its terminals, as soon as a new revision or the clock takes access away.
+  // Says whether its terminals are still open to it.
   recheck() {
     try {
-      if (!this.mayAttach()) this.detachAll()
+      if (this.mayAttach()) return true
+      this.detachAll()
     } catch (error) {
       this.detachAll()
       this.channel?.close(error instanceof AccessFault ? error.code : 'closed')
     }
+    return false
   }
   private mayAttach() {
     const callers = this.callers()
@@ -171,7 +174,8 @@ export class Session {
       const hint = () => {
         mine.timer = undefined
         mine.hinted = Date.now()
-        this.channel?.emit({ event: 'chat.changed', terminal, life })
+        // Its access may have run out since it began to follow.
+        if (this.recheck()) this.channel?.emit({ event: 'chat.changed', terminal, life })
       }
       peer.onmessage = (message) => {
         // A hint that would come too soon waits, and stands for all that follow it.
