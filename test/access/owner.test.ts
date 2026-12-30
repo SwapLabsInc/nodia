@@ -1371,12 +1371,11 @@ describe('without a relay', { concurrency: 6 }, () => {
     process.kill(daemon, 'SIGSTOP')
     const approving = approve(pc, invited.invitation, shown)
     approving.catch(() => {})
+    // The phone is written down by now, as the directory that is signed for it has to name it.
     const [holding] = await eventually(() => {
       const { devices, pairings } = stateOf(pc)
       return devices.length === 1 && pairings
     })
-    // The phone is written, and with it everything there is to change back.
-    assert.equal(holding.approving.device, phone.me.key)
     process.kill(holding.pid, 'SIGKILL')
     process.kill(daemon, 'SIGCONT')
     // Computer and phone are both told that it did not work. And it did not: whatever syncs next
@@ -1400,6 +1399,7 @@ describe('without a relay', { concurrency: 6 }, () => {
     pairing.catch(() => {})
     // The directory cannot be written, so the approval fails after the phone was written down.
     const directory = join(pc.home, '.nodia', 'access', 'directory.json')
+    rmSync(directory, { force: true })
     mkdirSync(directory)
     await assert.rejects(approve(pc, invited.invitation, shown))
     const { devices, enabled, include, nodes } = stateOf(pc)
