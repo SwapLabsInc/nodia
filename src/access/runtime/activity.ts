@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { connect, type Channel } from '../protocol/channel'
 import type { RelayLink } from '../protocol/relay-client'
 import type { Pipe } from '../protocol/pipe'
-import type { Params } from '../protocol/schema'
+import { AccessFault, type Params } from '../protocol/schema'
 import type { HostInfo } from './host'
 import type { LocalPeer } from '../local/peer'
 import type { Replica } from './replica'
@@ -114,11 +114,16 @@ export class ActivityReporter {
     for (const [terminal, report] of [...this.pending]) {
       this.sequence = Math.max(this.sequence + 1, Date.now())
       durable(join(this.dir, 'sequence'), String(this.sequence))
-      await this.channel.call('activity', {
-        ...this.replica.saved.target,
-        ...report,
-        sequence: this.sequence
-      })
+      try {
+        await this.channel.call('activity', {
+          ...this.replica.saved.target,
+          ...report,
+          sequence: this.sequence
+        })
+      } catch (error) {
+        // An authority that does not keep this workspace refuses its reports, and always will.
+        if (!(error instanceof AccessFault) || error.code === 'unavailable') throw error
+      }
       if (this.pending.get(terminal) === report) this.pending.delete(terminal)
     }
   }

@@ -151,12 +151,18 @@ export async function hostTerminal(dir: string, spec: Launch) {
   })
   let finish: () => void
   const finished = new Promise<void>((resolve) => (finish = resolve))
+  // Nobody is to come back to it once it was told to stop.
+  let stopping = false
   child.on('close', (code) => {
     exited = true
     exitCode = code ?? undefined
-    save()
+    try {
+      save()
+    } catch {
+      // A full disk. Whoever asks this process still hears how the program ended.
+    }
     announce()
-    setTimeout(finish, keepExitedMs)
+    setTimeout(finish, stopping ? 0 : keepExitedMs)
   })
 
   function resize(next: { cols: number; rows: number }) {
@@ -225,6 +231,8 @@ export async function hostTerminal(dir: string, spec: Launch) {
         }
         return {}
       case 'stop':
+        stopping = true
+        if (exited) finish()
         child.kill('SIGHUP')
         setTimeout(() => child.kill('SIGKILL'), 3000).unref()
         return {}

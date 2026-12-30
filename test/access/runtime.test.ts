@@ -1046,6 +1046,76 @@ test('a program at the computer is shown to its last line, however slowly that i
   assert.equal(code, 0)
   assert.equal(said.length, 900_000 + 'END\r\n'.length)
   assert.ok(said.endsWith('9END\r\n'))
+
+  // More than is kept while nobody reads cannot be shown whole, and that is said.
+  const flood = spawn(
+    process.execPath,
+    [program, 'agent', workspace, '--', 'sh', '-c', 'printf %3000000s; echo END'],
+    { env: envs.get(node.home), stdio: ['pipe', 'pipe', 'pipe'] }
+  )
+  t.after(() => flood.kill('SIGKILL'))
+  const over = once(flood, 'close')
+  let warned = ''
+  let shown = ''
+  flood.stderr.on('data', (chunk) => (warned += chunk))
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  flood.stdout.on('data', (chunk) => (shown += chunk))
+  await over
+  assert.ok(shown.length < 3_000_000 && shown.endsWith('END\r\n'))
+  assert.match(warned, /missing here/)
+})
+
+test('typing at the computer takes a terminal back with its first word, and removing leaves nothing', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const desk = spawn(
+    process.execPath,
+    [join(node.home, '.nodia-runtime', workspace, 'runtime.cjs'), 'agent', workspace, '--', 'cat'],
+    { env: envs.get(node.home), stdio: ['pipe', 'pipe', 'ignore'] }
+  )
+  t.after(() => desk.kill('SIGKILL'))
+  let said = ''
+  desk.stdout.on('data', (chunk) => (said += chunk))
+  const p = await w.phone(who)
+  const task = await eventually(async () => (await p.channel.call('terminal.list', {})).at(0))
+  await p.attach(task)
+  // Somebody takes over on the phone, and then a few lines are pasted at the computer.
+  const { terminal, life } = task
+  await eventually(async () => {
+    desk.stdin.write('ready\n')
+    return said.includes('ready')
+  })
+  assert.equal((await p.channel.call('terminal.claim', { terminal, life })).writer, 'you')
+  for (const line of ['first', 'second', 'third']) {
+    desk.stdin.write(line + '\n')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  await eventually(() => said.includes('third'))
+  // Once as it was typed and once from the program, each in its place.
+  assert.deepEqual(
+    said.match(/first|second|third/g)?.filter((word, i, all) => all.indexOf(word) === i),
+    ['first', 'second', 'third']
+  )
+
+  // One program is running, one has ended, and a daemon hangs. None of them outlives the workspace.
+  await p.channel.call('terminal.create', { kind: 'shell', ...size }).then(async (shell) => {
+    await p.attach(shell)
+    await p.write(shell, 'exit\n')
+  })
+  process.kill(daemonPid(node.home, node.target), 'SIGSTOP')
+  await w.run(node, 'remove')
+  await eventually(() => {
+    const mine = execFileSync('/bin/sh', [
+      '-c',
+      'ps -eo args | grep -F "$1" || true',
+      '-',
+      node.home
+    ])
+    return !/daemon|host/.test(mine.toString().replace(/grep.*/g, ''))
+  })
 })
 
 test('a phone that leaves or loses its access while a terminal is being opened gets none', async () => {
