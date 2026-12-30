@@ -1347,7 +1347,11 @@ describe('without a relay', { concurrency: 6 }, () => {
     await sees(signIn)
     await eventually(() => visited().includes(signIn))
     const allow = 'https://login.tailscale.com/f/serve?node=nABC123CNTRL'
-    ts.set({ backend: 'Running', authUrl: '', https: false, consent: allow })
+    // Signed in, and the network wants the machine approved first: said, and waited for Enter.
+    ts.set({ backend: 'NeedsMachineAuth', authUrl: '' })
+    await sees('has not approved one yet')
+    ts.set({ backend: 'Running', https: false, consent: allow })
+    child.stdin.write('\n')
     // HTTPS not allowed for the network yet: the same, with the address that asking to serve gives.
     await sees(allow)
     await eventually(() => visited().includes(allow))

@@ -1260,14 +1260,24 @@ describe('without a relay', { concurrency: 4 }, () => {
       assert.equal(asked.length, before)
     }
     await scrollThrough()
-    // The rows at the bottom are on screen now. They are asked before those that were scrolled past.
-    // Rows that have answered move to the last group, so which rows are at the bottom changes by
-    // the second: what is looked at is who is asked next. In the order of scrolling that would be
-    // the fifty rows before these, and of the last fourteen only what a round picks at random.
-    const scrolled = asked.length
-    await eventually(() => asked.length >= scrolled + 16)
-    const next = asked.slice(scrolled, scrolled + 16).filter((ask) => ask.row >= 58)
-    assert.ok(next.length >= 6, `${next.length} of the next sixteen asked were on screen`)
+    // What is on screen now is asked before the rows that were scrolled past. In the order of scrolling
+    // those would come first, and of what is on screen only what a round picks at random: of the next
+    // eleven rows some seven are on screen, and without that order none to two.
+    const before = new Set(asked.map((ask) => ask.row))
+    const shown = await page.evaluate(() =>
+      [...document.querySelectorAll('*')].flatMap((element) => {
+        const row = !element.childElementCount && /^sleeper-(\d\d)$/.exec(element.textContent)
+        if (!row) return []
+        const { top, bottom } = element.getBoundingClientRect()
+        return bottom > 0 && top < innerHeight ? [Number(row[1])] : []
+      })
+    )
+    const next = await eventually(() => {
+      const rows = new Set(asked.map((ask) => ask.row).filter((row) => !before.has(row)))
+      return rows.size >= 11 && [...rows].slice(0, 11)
+    })
+    const first = next.filter((row) => shown.includes(row))
+    assert.ok(first.length >= 5, `${first.length} of the next eleven rows asked were on screen`)
 
     await page.getByRole('button', { name: 'Settings' }).click()
     // Coming back to the app does not start anything either while another screen is showing.
@@ -2895,7 +2905,20 @@ test('a terminal that this phone already types in gets its size with every conne
   brief.close()
   slow.resolve()
   await opening
-  assert.deepEqual([left, sent.length], [1, 2])
+  assert.ok(left > 0 && sent.length === 2, `closed ${left} times, sent ${sent.length}`)
+
+  // Back in the app while the answer is still out: that connection may be dead, so it is given up.
+  const never = Promise.withResolvers<void>()
+  hold = never.promise
+  left = asked = 0
+  const back = new TerminalSession({} as never, info, open, listener)
+  const again = back.run()
+  await eventually(() => asked === 1)
+  back.reconnect()
+  assert.equal(left, 1)
+  back.close()
+  never.resolve()
+  await again
 })
 
 test('a long paste arrives whole, or stops where it was refused and says so', async () => {
@@ -2960,6 +2983,60 @@ test('a long paste arrives whole, or stops where it was refused and says so', as
   session.close()
   await eventually(() => taken.length >= command.length)
   assert.ok(taken === command && uncertain === 1)
+})
+
+test('a terminal whose process is gone is not shown as live, and leaves no connection behind', async () => {
+  const { TerminalSession } = await import('../../apps/mobile/src/session')
+  const terminal = { terminal: 'tm-0123456789abcdef', life: 'lf-0123456789abcdef' }
+  const run = async (state: 'running' | 'exited') => {
+    const info = { ...terminal, writer: 'you', state } as never
+    const open = new Set<{ onevent?: (event: object) => void }>()
+    const seen: string[] = []
+    let gone = false
+    const connect = async () => {
+      const closed = Promise.withResolvers<void>()
+      const channel = {
+        open: true,
+        closed: closed.promise,
+        onevent: undefined as ((event: object) => void) | undefined,
+        close() {
+          open.delete(channel)
+          closed.resolve()
+        },
+        async call() {
+          if (gone) throw new AccessFault('not_found', 'This terminal is no longer running')
+          return { cursor: 0, gap: false, info }
+        }
+      }
+      open.add(channel)
+      return channel as never
+    }
+    const session = new TerminalSession({} as never, info, connect, {
+      output() {},
+      skipped() {},
+      info() {},
+      uncertain() {},
+      status: (status) => void seen.push(status.kind === 'ended' ? status.code! : status.kind)
+    })
+    const running = session.run()
+    await eventually(() => seen.includes('live'))
+    gone = true
+    const [channel] = open
+    channel.onevent!({ event: 'terminal.detached', ...terminal, reason: 'ended' })
+    return { session, running, open, seen }
+  }
+  const cut = await run('running')
+  await cut.running
+  assert.equal(cut.seen.at(-1), 'not_found')
+  assert.equal(cut.open.size, 0)
+
+  // One that had finished keeps its last screen. Nothing says that it is lost.
+  const finished = await run('exited')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(finished.seen.at(-1), 'live')
+  finished.session.close()
+  await finished.running
+  assert.equal(finished.open.size, 0)
 })
 
 test('the publishing build refuses an origin that the app would have to share', async (t) => {

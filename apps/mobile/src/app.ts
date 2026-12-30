@@ -1538,13 +1538,13 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
       copy.hidden = true
       const describeState = () => {
         const { writer, state: running, exitCode } = session.info
-        if (state.kind === 'ended')
-          return state.code === 'revoked'
-            ? 'This phone was removed. Its access has ended.'
-            : state.code === 'not_found'
-              ? 'This program is no longer there.'
-              : state.reason
+        if (state.kind === 'ended' && state.code === 'revoked')
+          return 'This phone was removed. Its access has ended.'
+        if (state.kind === 'ended' && state.code === 'unauthorized')
+          return 'This phone may only see the list now.'
         if (running === 'exited') return `Finished with code ${exitCode ?? 'unknown'}.`
+        if (state.kind === 'ended')
+          return state.code === 'not_found' ? 'This program is no longer there.' : state.reason
         if (running === 'lost') return 'Cut off when its machine stopped.'
         if (state.kind === 'connecting') return 'Connecting…'
         if (state.kind === 'refused') return refusedLine
@@ -1760,11 +1760,12 @@ async function waking(row: Row) {
       }
     }
     async function begin(status: Reply<'authority', 'status'>) {
+      // First of all, so that a second tap finds no button.
+      fill(body, waiting('Starting…'))
       const operation = 'op-' + hex(random(16))
       // Kept before anything is sent. After a reload the phone asks about this one, and starts no other.
       const open = { ...((await load('wake')) ?? {}), [key]: operation }
       await keep((store) => store.put(open, 'wake'))
-      fill(body, waiting('Starting…'))
       const channel = await network.authority()
       try {
         await channel.call('wake', {

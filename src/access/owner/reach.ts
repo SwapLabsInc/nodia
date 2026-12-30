@@ -64,6 +64,11 @@ const waiting: Record<Exclude<Tailscale['state'], 'ready'>, Record<Where, string
     machine: 'Tailscale on its machine is not running. Start it there, then run nodia access sync.',
     here: 'Tailscale on this computer is not running. Start it, then run nodia access sync.'
   },
+  approval: {
+    machine:
+      'Your Tailscale network has not approved its machine yet. Approve it in the Tailscale admin console, then run nodia access sync.',
+    here: 'Your Tailscale network has not approved this computer yet. Approve it in the Tailscale admin console, then run nodia access sync.'
+  },
   login: {
     machine: 'Tailscale on its machine is not signed in. Run nodia pair for the steps to sign in.',
     here: 'Tailscale on this computer is not signed in. Sign in, then run nodia access sync.'

@@ -311,13 +311,14 @@ export class Channel<S extends Surface = Surface> {
       const params = spec.params.safeParse(p)
       if (!params.success) throw new AccessFault('invalid')
       if (this.serving >= 32) throw new AccessFault('limit')
-      this.serving++
-      try {
-        const result = await handler(params.data)
-        if (this.open) this.write({ i, r: spec.result.parse(result) })
-      } finally {
-        this.serving--
+      // Only what takes time counts. A burst of output is confirmed by as many small requests, and
+      // the key that is to stop it comes right behind them.
+      let result = handler(params.data)
+      if (result instanceof Promise) {
+        this.serving++
+        result = await result.finally(() => this.serving--)
       }
+      if (this.open) this.write({ i, r: spec.result.parse(result) })
     } catch (error) {
       // Only deliberate faults explain themselves. Anything else could quote local paths or keys.
       const fault = error instanceof AccessFault ? error : new AccessFault('unavailable')

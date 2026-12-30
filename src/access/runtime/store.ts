@@ -116,7 +116,12 @@ export class Clock {
   }
   now() {
     this.highest = Math.max(this.highest, Date.now())
-    if (this.highest - this.written > 60_000) this.save()
+    if (this.highest - this.written > 60_000)
+      try {
+        this.save()
+      } catch {
+        // A full disk ends nobody's access. This process goes on knowing the time.
+      }
     return this.highest
   }
   save() {

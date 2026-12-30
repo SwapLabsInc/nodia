@@ -604,6 +604,8 @@ async function states({ ts, status, serve }: Subject, api: Api) {
   assert.deepEqual(await status(), { state: 'stopped' })
   ts.set({ down: false, backend: 'Stopped' })
   assert.deepEqual(await status(), { state: 'stopped' })
+  ts.set({ backend: 'NeedsMachineAuth' })
+  assert.deepEqual(await status(), { state: 'approval' })
   ts.set({ backend: 'NeedsLogin', authUrl: 'https://login.tailscale.com/a/1a2b3c' })
   assert.deepEqual(await status(), {
     state: 'login',
