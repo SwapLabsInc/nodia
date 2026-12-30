@@ -1,28 +1,31 @@
 import { randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { basename } from 'node:path'
+import { scheduleSync } from '../access/owner/schedule'
 import { Fault } from '../errors'
 import { git } from '../seed-plan'
 import { manifest } from './config'
-import { container, dockerTarget } from './docker'
+import { contained, container, dockerTarget, here, there } from './docker'
 import { luxor, luxorTarget } from './luxor'
-import { execute, withSeed, type Provider } from './provider'
+import { execute, ssh, withSeed, word, type Command, type Provider } from './provider'
 import { inventory, locked, lookup, remove, save, type Entry, type Target } from './registry'
-import type { PortableRequest, Up } from './schema'
+import { host, type PortableRequest, type Up } from './schema'
 import { bareMetal, sshTarget } from './ssh'
 
 export const providers = [
   { provider: 'docker', pause: true, charges: false },
-  { provider: 'ssh', pause: false, charges: false },
+  { provider: 'ssh', pause: true, charges: false },
   { provider: 'luxor', pause: true, charges: true }
 ]
 
 function backend({ target, workspaceId }: Entry, size?: string): Provider {
   switch (target.provider) {
     case 'docker':
-      return container(target, workspaceId)
+      return container(here, target, workspaceId)
     case 'ssh':
-      return bareMetal(target, workspaceId)
+      return contained(target)
+        ? container(there(target.host), target, workspaceId)
+        : bareMetal(target, workspaceId)
     case 'luxor':
       return luxor(target, workspaceId, size)
   }
@@ -59,7 +62,7 @@ async function prepare(r: Up): Promise<Target> {
       charges(r.acceptCharges)
       return luxorTarget()
     default:
-      return dockerTarget()
+      return { provider: 'docker', ...dockerTarget() }
   }
 }
 
@@ -129,6 +132,16 @@ export function selected(name: string, expected?: string) {
 export async function portable(request: PortableRequest) {
   if (request.method === 'providers.list') return providers
   if (request.method === 'portable.list') return inventory().map(summary)
+  try {
+    return await act(request)
+  } finally {
+    // Also after a failure. A resume that could not put the ports out again has started the
+    // workspace all the same, and phones would go on seeing it paused.
+    scheduleSync()
+  }
+}
+
+async function act(request: PortableRequest) {
   if (!('name' in request)) throw new Fault('invalid_request')
   return locked(request.name, async () => {
     if (request.method === 'portable.up') return up(request)
@@ -141,7 +154,9 @@ export async function portable(request: PortableRequest) {
     }
     if (entry.state === 'creating' || entry.state === 'setting-up') throw new Fault('incomplete')
     if (!provider.pause || !provider.resume)
-      throw new Error('This provider does not support pause or resume.')
+      throw new Error(
+        'This workspace runs without a container and cannot pause. Destroy it and run nodia up again for one that can.'
+      )
     if (request.method === 'portable.pause') {
       await provider.pause()
       entry.state = 'paused'
@@ -151,8 +166,53 @@ export async function portable(request: PortableRequest) {
       entry.state = 'running'
     }
     save(entry)
+    // That it runs is on record now. Whether its ports are out again is a matter of its own.
+    if (request.method === 'portable.resume') await provider.published?.()
     return summary(entry)
   })
+}
+
+// Builds one noninteractive command that checks first that the workspace is ours. Nothing here
+// waits for a machine: the check travels with the command, and the lock is gone before either runs.
+export function guestCommand(name: string, expected: string, script: string) {
+  return locked(name, async () => backend(selected(name, expected)).command(script))
+}
+
+// Runs on the machine that holds the workspace's container, after the same identity check.
+export function hostCommand(name: string, expected: string, script: string) {
+  return locked(name, async () => {
+    const provider = backend(selected(name, expected))
+    return (provider.host ?? provider.command)(script)
+  })
+}
+
+// Runs on a machine by its SSH name alone. A container that is gone cannot be asked for its
+// machine any more, and what was set up beside it still has to be taken away.
+export function machineCommand(machine: string, script: string): Command {
+  if (!host.safeParse(machine).success)
+    throw new Error('Pass --host with a trusted SSH alias or user@host.')
+  return ssh(machine, script)
+}
+
+// The loopback port a new container reserves for phone access, checked against what is published.
+// It answers within `limit` milliseconds, and within ten seconds at most.
+export async function accessPort(name: string, expected: string, limit?: number) {
+  const provider = await locked(name, async () => backend(selected(name, expected)))
+  return provider.port?.(limit)
+}
+
+export async function runInteractive(
+  named: string | undefined,
+  script: (workspace: string, quote: (word: string) => string) => string
+) {
+  const name = named ?? defaultName()
+  const cmd = await locked(name, async () => {
+    const entry = selected(name)
+    if (!named && entry.project !== projectRoot())
+      throw new Error('This name belongs to another project. Use --name to select it explicitly.')
+    return backend(entry).command(script(entry.workspaceId, word), true)
+  })
+  return execute(cmd, { interactive: true }).code
 }
 
 export async function run(name: string, expected: string, script?: string) {

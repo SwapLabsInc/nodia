@@ -198,14 +198,31 @@ workspace checkpoint takes precedence over these optimizations.
 
 ## Runtime and cost controls
 
-Each VM starts with a 15-minute provider deadline. A client reports workspace
-activity through the CLI. Each report of user input or active chat work keeps
-that VM running for another 15 minutes, even across the four-hour limit.
-Without client activity, guest builds can renew idle time only up to that
-limit. Explicit extension adds four hours and keeps idle expiry enabled.
-A resume from paused starts a new window. An SSH connection alone does not renew it. No client daemon or concurrency limit is
-required. The managed hub gets the same initial timeout on its next start.
-Nodia sets and verifies the deadline again on each successful create and resume.
+**While this computer is on**, a client such as Orca reports activity every 30 seconds. User input or
+an active chat keeps a VM running for another 15 minutes, even across the four-hour limit. A build in
+the VM renews the idle time up to that limit. After 15 idle minutes the VM is paused, with a warning two
+minutes before. Explicit extension adds four hours. A resume or reconnect by hand starts a new window.
+An SSH connection alone does not renew it. This holds whether or not the local AgentBox hub answers.
+
+With [phone access](access.md), terminals that a phone or `nodia agent` started count as well. Typing, and
+Claude while it reports work, are worth 15 minutes each time, across the limit too. Claude in one step that
+takes longer, and a command after `nodia agent --`, count like a build. Codex does not say when it works, so
+without typing or a chat in Orca its VM is paused after 15 minutes.
+
+**Once this computer is gone**, asleep or closed, nobody decides any more, and the provider pauses the VM
+at its own deadline: 4 hours after the last check, or the time you choose.
+
+```sh
+nodia away          # the choice, and what it can cost
+nodia away 2h       # 15m, 1h, 2h, 4h, 8h or 12h
+```
+
+An idle VM is billed for that time too: a medium one costs about $1.33 in 4 hours and $3.99 in 12. A VM
+made from the command line without a client that reports activity runs for the chosen time as well. When
+this computer comes back, each VM whose time ran out meanwhile gets two minutes, once, in which its chats
+can reconnect. With [phone access](access.md) the VM is asked first, and an agent that reported work or
+somebody who typed on a phone in the last 15 minutes keeps it running, across the limit too. A choice that cannot be read never counts as "no limit": creating and
+resuming stop until you choose again, and running VMs keep the 15-minute rule.
 
 | `--size` | vCPU | RAM | Disk | Estimated USD/hour |
 | --- | ---: | ---: | ---: | ---: |
@@ -305,7 +322,21 @@ installations lack the managed worktree and reference extensions.
 
 **Paid recovery.** A checkpoint can contain credentials, ignored files,
 agent history and SSH keys. Keep it private. Allow space for a second checkout.
-After approval, create a checkpoint on a running VM and inspect
+
+```sh
+nodia checkpoint create --accept-snapshot        # of this project's running VM
+nodia checkpoint list                            # --all shows every VM that has checkpoints
+nodia pause
+nodia checkpoint restore cp-… --accept-charges   # starts a new VM, the old one stays paused
+nodia checkpoint delete cp-… --confirm
+```
+
+Pass `--name NAME` or `--workspace ws-…` for another workspace, such as one that Orca made. Without its
+flag each command explains itself, contacts nothing and exits 2. The same `restore` always returns the VM
+that it made. After a refusal you can simply run it again. After an unknown outcome Nodia waits a few
+minutes and looks for the VM first. `--again` makes another VM from the same checkpoint.
+
+Over the API, after approval, create a checkpoint on a running VM and inspect
 `checkpoint.list` with the same target. Pause the source before restoring.
 
 ```ts
@@ -369,8 +400,20 @@ schemas](../src/contract.ts) for all required fields.
   Refresh the plan after `plan_changed`. The Node SDK reports progress via
   `onProgress`. Only the final JSON result goes to stdout.
 
+  `launch.approval` also covers `launch.awayMs`, how long the VM may run after
+  this computer goes away. `launch.notes` are the sentences to show before
+  creating, `launch.consent` the text to confirm (absent when there is nothing
+  to confirm), and `launch.blocked` why it cannot start and which method helps.
+  Sizes carry a ready `label` and `summary`.
+
   `setup.status` includes these capabilities, readiness, `nextAction`, and
-  whether changing credentials requires disconnecting hub users.
+  whether changing credentials requires disconnecting hub users. Without a
+  plan, and unless a login is needed, `remediation` says what to do.
+- `settings.list` returns what a person can choose, each with a label, details,
+  value, revision and choices. `settings.set` takes `id`, `value`, the
+  `revision` that was shown and `accept: true`, which accepts what `detail`
+  says. An empty value means that the saved one is damaged. Choosing repairs it.
+  `power.get` and `power.set` reach the running time alone.
 - `auth.login` accepts `login: {browser: true}` or `login: {token: "..."}`.
   Both login and logout require an explicit `disconnect` boolean. Keep tokens
   off command lines and out of logs. Obtain user consent for `acceptPlugin`
@@ -404,6 +447,21 @@ for unconfirmed activity. Fleet results can report partial failures through
 `error` and `failures` even when the request succeeded. Display the returned
 `warning`, `deadline`, and allowed actions. Use `fleet.pause`, `fleet.pauseAll`,
 `fleet.reconnect`, `fleet.extend`, and `fleet.destroy` with the fields described below.
+
+Rows carry `label`, the name a person gave the workspace, `stateLabel` in words and,
+for a VM that can be reached now, `sshCommand`.
+
+### Orca recipe
+
+`node nodia.cjs` without arguments and with `ORCA_VM_MODE` set to `create`, `suspend`,
+`resume` or `destroy` speaks Orca's recipe protocol. The context comes in
+`ORCA_VM_INSTANCE_ID`, `ORCA_WORKSPACE_NAME` and, for a create, `ORCA_NODIA_LAUNCH`:
+JSON with the optional fields `size`, `approval`, `awayMs` and `trustedRepository`.
+The lifecycle payload comes on stdin, one JSON result goes to stdout for create and
+resume, and stderr has progress and fixed sentences only. A create makes its plan again
+and stops with `plan_changed` before anything is charged when the approval is not that
+plan's, or is missing and the plan needs consent. In the VM, `/usr/local/bin/nodia-doctor`
+prints finished checks of Git access as one line of JSON.
 
 ### Legacy fleet CLI
 

@@ -1,13 +1,25 @@
 {
   "compilerOptions": {
-    "lib": ["ES2023"],
-    "target": "ES2023",
+    "lib": [
+      "ES2024"
+    ],
+    "target": "ES2024",
     "module": "preserve",
     "strict": true,
     "allowJs": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ],
+    "resolveJsonModule": true
   },
-  "include": ["src"]
+  "include": [
+    "src",
+    "test/access"
+  ],
+  "exclude": [
+    "test/access/app.test.ts",
+    "test/access/browser.ts"
+  ]
 }

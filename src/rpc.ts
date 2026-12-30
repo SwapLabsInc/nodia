@@ -1,4 +1,7 @@
 import { launchSetup, configureAcceleration, updateRelay } from './launch'
+import { access } from './access/owner'
+import { scheduleSync } from './access/owner/schedule'
+import { power } from './power'
 import { portable } from './workspaces/service'
 import { request, type Login } from './contract'
 import { z } from 'zod'
@@ -6,6 +9,7 @@ import { failure, Fault } from './errors'
 import { machineFor, machineName, workspaceId as logicalId } from './identity'
 import { activity, monitor } from './fleet'
 import { onboard, capabilities } from './setup'
+import { settings } from './settings'
 import { resources } from './policy'
 
 export type WorkspaceCommand = {
@@ -19,10 +23,19 @@ export type WorkspaceCommand = {
   login?: Login
   borrowCredentials?: string[]
   ref?: string
+  // The running time that was approved for a new VM. Without it the setting is read.
+  awayMs?: number
+  label?: string
 }
 type Workspace = (input: WorkspaceCommand) => Promise<unknown>
 
 async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
+  // Phones learn about it afterwards. The caller never waits for that and never sees it fail.
+  async function changed(input: WorkspaceCommand) {
+    const result = await workspace(input)
+    scheduleSync()
+    return result
+  }
   switch (r.method) {
     case 'providers.list':
     case 'portable.list':
@@ -31,6 +44,29 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
     case 'portable.resume':
     case 'portable.destroy':
       return portable(r)
+    case 'access.pair.start': {
+      const result = await access(r)
+      if (r.link !== false || !result || typeof result !== 'object') return result
+      const { link: _, ...shown } = result as { link?: string }
+      return shown
+    }
+    case 'access.capabilities':
+    case 'access.pair.status':
+    case 'access.pair.approve':
+    case 'access.pair.cancel':
+    case 'access.devices.list':
+    case 'access.devices.revoke':
+    case 'access.list':
+    case 'access.enroll':
+    case 'access.sync':
+    case 'access.disable':
+      return access(r)
+    case 'power.get':
+    case 'power.set':
+      return power(r)
+    case 'settings.list':
+    case 'settings.set':
+      return settings(r)
     case 'capabilities':
       return capabilities()
     case 'workspace.identify':
@@ -90,28 +126,37 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
         'name' in r.target ? machineName(r.target.name) : machineFor(r.target.workspaceId)
       if (r.method === 'workspace.create') {
         const size = resources(r.size)
-        if (r.setup) await launchSetup(r.setup.approval, r.size)
-        return workspace({
+        const approved = r.setup && (await launchSetup(r.setup.approval, r.size, r.setup.awayMs))
+        return changed({
           mode: 'create',
           name,
           size,
+          awayMs: approved?.awayMs,
+          label: r.label,
           trustedRepository: r.trustedRepository,
           borrowCredentials: r.borrowing?.agents,
           operationId: r.operationId
         })
       }
       if (r.method === 'workspace.cancel')
-        return workspace({ mode: 'destroy', name, operationId: r.operationId })
+        return changed({ mode: 'destroy', name, operationId: r.operationId })
       if (r.method === 'checkpoint.list' || r.method === 'checkpoint.remove')
         return workspace({ mode: r.method, name, ref: 'ref' in r ? r.ref : undefined })
       const [boxId, sandboxId] = r.expected.split('.')
-      return workspace({
+      const lifecycle = [
+        'workspace.pause',
+        'workspace.resume',
+        'workspace.restore',
+        'workspace.destroy'
+      ]
+      return (lifecycle.includes(r.method) ? changed : workspace)({
         mode: r.method.replace(/^workspace\./, ''),
         name,
         expected: { boxId, sandboxId },
         ref: 'ref' in r ? r.ref : undefined,
         agent: 'agent' in r ? r.agent : undefined,
         login: r.method === 'credentials.install' ? r.login : undefined,
+        label: r.method === 'workspace.resume' ? r.label : undefined,
         ...(r.method === 'workspace.restore'
           ? { operationId: r.operationId, size: resources(r.size) }
           : {})
@@ -146,6 +191,12 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
     readOnly = [
       'providers.list',
       'portable.list',
+      'power.get',
+      'settings.list',
+      'access.capabilities',
+      'access.pair.status',
+      'access.devices.list',
+      'access.list',
       'capabilities',
       'setup.status',
       'workspace.list',

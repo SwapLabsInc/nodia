@@ -142,3 +142,78 @@ test('the client refuses a successful response with conflicting SSH instance ide
     /Invalid Nodia result/
   )
 })
+
+// A computer of its own whose programs cannot reach the outside.
+function offline(t) {
+  const cache = join(homedir(), '.cache')
+  mkdirSync(cache, { recursive: true })
+  const home = mkdtempSync(join(cache, 'nodia-rpc-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const guard = join(home, 'offline.cjs')
+  writeFileSync(
+    guard,
+    `for (const name of ['http2', 'tls'])
+  require('node:' + name).connect = () => {
+    throw new Error('A test tried to reach the network')
+  }`
+  )
+  const env = { HOME: home, PATH: process.env.PATH, NODE_OPTIONS: '--require ' + guard }
+  return (args, input = '', more = {}) =>
+    spawnSync(process.execPath, ['dist/nodia.cjs', ...args], {
+      input,
+      encoding: 'utf8',
+      timeout: 10000,
+      env: { ...env, ...more }
+    })
+}
+
+test('settings answer a signed-out person, and refuse a change that is stale or not accepted', (t) => {
+  const run = offline(t)
+  const call = (request) =>
+    JSON.parse(run(['rpc'], JSON.stringify({ version: 1, ...request })).stdout)
+  const { settings, problem } = call({ method: 'settings.list' }).result
+  assert.deepEqual([settings.map((s) => s.id), problem], [['away'], undefined])
+  const [{ revision }] = settings
+  const change = { method: 'settings.set', id: 'away', value: '1h', revision, accept: true }
+  for (const wrong of [
+    { accept: false },
+    { accept: undefined },
+    { value: '1 h' },
+    { revision: 'x' }
+  ])
+    assert.equal(call({ ...change, ...wrong }).error.code, 'invalid_request')
+  assert.equal(call({ method: 'power.get' }).result.awayMs, 4 * 60 * 60_000)
+  assert.equal(call(change).result.settings[0].value, '1h')
+  // The same revision again is somebody who has not seen that change.
+  assert.equal(call({ ...change, value: '2h' }).error.code, 'plan_changed')
+  assert.equal(call({ method: 'power.get' }).result.awayMs, 60 * 60_000)
+})
+
+test('the built file is the recipe of a VM only when Orca says so, and a create asks for whole fields', (t) => {
+  const run = offline(t)
+  const usage = run([])
+  assert.equal(usage.status, 0)
+  assert.equal(run(['--help'], '', { ORCA_VM_MODE: 'destroy' }).stdout, usage.stdout)
+  const context = { ORCA_VM_MODE: 'destroy', ORCA_VM_INSTANCE_ID: 'one' }
+  for (const [more, input] of [
+    [{ ORCA_VM_MODE: 'restart' }, '{}'],
+    [{ ORCA_VM_INSTANCE_ID: '' }, '{}'],
+    [{}, ''],
+    [{}, JSON.stringify({ schemaVersion: 1, mode: 'destroy', instanceId: 'two' })],
+    [{}, JSON.stringify({ schemaVersion: 2, mode: 'destroy', instanceId: 'one' })]
+  ]) {
+    const refused = run([], input, { ...context, ...more })
+    assert.deepEqual([refused.status, refused.stdout], [1, ''])
+    assert.match(refused.stderr, /^[A-Za-z ]+\n$/)
+  }
+  const create = { method: 'workspace.create', target: { name: 'demo' }, operationId: 'new' }
+  const accepted = { acceptPlugin: true, acceptCharges: true }
+  for (const wrong of [
+    { label: 'two\nlines' },
+    { label: 'x'.repeat(81) },
+    { setup: { ...accepted, awayMs: 5 } },
+    { setup: { ...accepted, approval: 'yes' } },
+    { setup: { approval: 'a'.repeat(64) } }
+  ])
+    assert.equal(rpc({ ...create, ...wrong }).error.code, 'invalid_request')
+})

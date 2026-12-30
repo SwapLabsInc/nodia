@@ -74,7 +74,7 @@ fi
 remote_refs() {
   "$ctl" git fetch --cwd /workspace -- --nodia-refs "$@" || {
     code=$?
-    if [[ $code != 2 ]]; then echo 'Nodia: check Git access and restart the managed AgentBox hub after upgrading.' >&2; fi
+    if [[ $code != 2 ]]; then echo 'Nodia: check Git access. After an upgrade, restart the local service that Luxor needs on your computer.' >&2; fi
     return "$code"
   }
 }
@@ -96,7 +96,7 @@ if [[ $op == push ]]; then
     flags=("--nodia-branch=$branch" "${flags[@]}")
   fi
   "$ctl" git push --cwd "$top" -- "${flags[@]}" || {
-    echo 'Nodia: check push permissions. For linked worktrees, restart the managed AgentBox hub after upgrading.' >&2
+    echo 'Nodia: check push permissions. For linked worktrees, restart the local service that Luxor needs on your computer after an upgrade.' >&2
     exit 1
   }
   # Single-branch seeds need an explicit mapping to recognize the new upstream.

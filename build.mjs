@@ -3,9 +3,11 @@ import { z } from 'zod'
 import { chmod, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
+import { buildApp } from './apps/mobile/build.mjs'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
-const outfile = resolve(process.argv[2] || resolve(root, 'dist'), 'nodia.cjs')
+const outdir = resolve(process.argv[2] || resolve(root, 'dist'))
+const outfile = resolve(outdir, 'nodia.cjs')
 const image = process.argv[3]
   ? z
       .strictObject({
@@ -28,12 +30,29 @@ const hook = await build({
   packages: 'external',
   write: false
 })
+const program = {
+  absWorkingDir: root,
+  platform: 'node',
+  target: 'node22',
+  format: 'cjs',
+  bundle: true,
+  minifySyntax: true,
+  minifyWhitespace: true,
+  legalComments: 'none'
+}
+const runtime = await build({
+  ...program,
+  entryPoints: [resolve(root, 'src/access/runtime/main.ts')],
+  write: false
+})
 await build({
   define: {
     NODIA_GIT_SHIM: JSON.stringify(await readFile(resolve(root, 'src/git-shim.sh'), 'utf8')),
     NODIA_IMAGE_STEPS: JSON.stringify(steps),
     NODIA_RELEASE_IMAGE: JSON.stringify(image),
-    NODIA_SEED_MODULE: JSON.stringify(hook.outputFiles[0].text)
+    NODIA_SEED_MODULE: JSON.stringify(hook.outputFiles[0].text),
+    // The CLI ships as one file, so the guest program travels inside it.
+    NODIA_RUNTIME: JSON.stringify(runtime.outputFiles[0].text)
   },
   absWorkingDir: root,
   entryPoints: [resolve(root, 'src/main.ts')],
@@ -46,3 +65,21 @@ await build({
 })
 await chmod(outfile, 0o755)
 console.log(outfile)
+
+// Embedders such as Orca pass an output directory and only need the CLI above.
+if (!process.argv[2]) {
+  await build({
+    ...program,
+    entryPoints: {
+      'nodia-relay': resolve(root, 'src/access/relay/main.ts'),
+      'nodia-authority': resolve(root, 'src/access/authority/main.ts'),
+      'nodia-store': resolve(root, 'src/access/cold/main.ts')
+    },
+    outdir,
+    outExtension: { '.js': '.cjs' }
+  })
+  const app = resolve(outdir, 'mobile')
+  const { version } = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'))
+  const { bytes } = await buildApp(app, { version })
+  console.log(app + ' (' + Math.round(bytes / 1024) + ' KB)')
+}
