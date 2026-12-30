@@ -241,6 +241,7 @@ export const untold = (state = read()) =>
 // and is taken back now, or it did and nobody was told: then this says so, instead of a failure
 // that would leave a member nobody knows of.
 async function cutOff(invitation: string) {
+  if (!configured()) return
   const mine = (state: State) => state.pairings?.find((p) => p.invitation === invitation)
   // A process that was killed is there for a moment longer, for whoever started it.
   for (let waited = 0; waited < 20; waited++) {
