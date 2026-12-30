@@ -131,11 +131,15 @@ function retire(state: State, found: Found) {
   const { home } = state
   const used = Object.values(state.addresses ?? {}).some((a) => a.made.kind === 'luxor')
   if (home && (phoneAccess(state) === 'off' || !used)) {
-    // Wherever a move left it: with the machine it was on, or with the one it was going to.
-    for (const instance of new Set([home.instance, home.tried]))
-      if (instance) leave(state, { kind: 'luxor', instance, slug: home.slug, port: home.port ?? 1 })
+    forsake(state, home)
     delete state.home
   }
+}
+// Wherever a move left the shared address: with the machine it was on, or with the one it was
+// going to. Taking an address away asks for no port, so any number will do where none is known.
+function forsake(state: State, home: NonNullable<State['home']>) {
+  for (const instance of new Set([home.instance, home.tried]))
+    if (instance) leave(state, { kind: 'luxor', instance, slug: home.slug, port: home.port ?? 1 })
 }
 
 // Somebody else may be using the workspace for a moment. That is no answer about its port.
@@ -216,10 +220,11 @@ async function plan(candidate: Candidate, before?: Address): Promise<Plan> {
 }
 
 // Makes the address of one workspace, or finds the one it has. What it needs to be taken away again
-// is on disk before anything is asked for. Throws whatever stopped it.
+// is on disk before anything is asked for. Throws whatever stopped it, and makes nothing where an
+// address stopped being wanted meanwhile.
 // `asked` is a person going through the steps before a phone is paired: the address is made
 // whatever is wanted right now, and the next pass takes it away again if nobody was paired.
-export async function expose(candidate: Candidate, asked = false): Promise<string> {
+export async function expose(candidate: Candidate, asked = false): Promise<string | undefined> {
   const { workspace } = candidate
   const before = read().addresses?.[workspace]
   const { made, listen, beside } = await plan(candidate, before)
@@ -241,7 +246,7 @@ export async function expose(candidate: Candidate, asked = false): Promise<strin
     s.leaving = s.leaving?.filter((other) => !same(other, made))
     return true
   })
-  if (!recorded) throw new AccessFault('unavailable', failed)
+  if (!recorded) return
   const { url } = await publisher(made, beside).ensure()
   await change((s) => {
     const kept = s.addresses?.[workspace]
@@ -272,7 +277,7 @@ async function attempt(candidate: Candidate) {
 }
 
 // Runs every lane at once and the tasks of one lane in order, a few lanes at a time.
-async function lanes(work: Map<string, (() => Promise<void>)[]>) {
+export async function lanes(work: Map<string, (() => Promise<unknown>)[]>) {
   const queue = [...work.values()]
   await Promise.all(
     Array.from({ length: Math.min(together, queue.length) }, async () => {
@@ -382,10 +387,7 @@ export async function forget() {
   await change((s) => {
     for (const address of Object.values(s.addresses ?? {})) leave(s, address.made)
     delete s.addresses
-    const { home } = s
-    for (const instance of new Set([home?.instance, home?.tried]))
-      if (home && instance)
-        leave(s, { kind: 'luxor', instance, slug: home.slug, port: home.port ?? 1 })
+    if (s.home) forsake(s, s.home)
     delete s.home
     for (const { invitation } of s.pairings ?? []) endPairing(s, invitation)
   })

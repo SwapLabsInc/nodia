@@ -24,7 +24,7 @@ import { changeDelegations, delegations } from '../fence'
 import { refreshLocal, wantedDelegations } from './authority'
 import { ticketsFor } from './tickets'
 import { discover, targetFor, type Candidate, type FleetReader, type Found } from './inventory'
-import { endPairing, homeOf, reach, serving, within } from './reach'
+import { endPairing, homeOf, lanes, reach, serving, within } from './reach'
 import {
   change,
   included,
@@ -496,12 +496,16 @@ async function settle(candidate: Candidate, again: boolean) {
 }
 // Where no phone is paired and none is being paired, no runtime stays behind: an invitation that
 // came to nothing, or a workspace that could not be reached when phone access was turned off.
-async function vacate(found: Found) {
+// `orphans` are workspaces an invitation was setting up when it ended. Its process may have gone
+// after the program was copied there and before that was written down here.
+async function vacate(found: Found, orphans: string[]) {
   const state = read()
-  if (state.enabled || state.pairings?.length || !state.nodes.length) return
+  if (state.enabled || state.pairings?.length) return
   const gone: string[] = []
-  await Promise.all(
-    state.nodes.map(async (node) => {
+  const running = (workspace: string) =>
+    found.candidates.find((c) => c.workspace === workspace && c.running)
+  await Promise.all([
+    ...state.nodes.map(async (node) => {
       const candidate = found.candidates.find((c) => c.workspace === node.workspace)
       const { workspace, incarnation, generation, key } = node
       // One that is paused is asked when it runs again. One that no longer exists has nothing left.
@@ -511,8 +515,13 @@ async function vacate(found: Found) {
         () => gone.push(key),
         () => {}
       )
+    }),
+    ...orphans.map(async (workspace) => {
+      const candidate = running(workspace)
+      if (candidate && !state.nodes.some((n) => n.workspace === workspace))
+        await remove(candidate.guest(), targetFor(state, candidate)).catch(() => {})
     })
-  )
+  ])
   if (gone.length)
     await change((s) => void (s.nodes = s.nodes.filter((n) => !gone.includes(n.key))))
 }
@@ -523,6 +532,8 @@ export type SyncOptions = {
   force?: boolean
   // What was found a moment ago, for a caller that has just looked.
   found?: Found
+  // Workspaces that an invitation was setting up when it ended.
+  orphans?: string[]
 }
 // One full pass: look, set up what is running, give it an address, publish, deliver, and note who
 // confirmed it.
@@ -531,9 +542,13 @@ export async function sync(options: SyncOptions = {}) {
     'sync',
     async () => {
       const found = options.found ?? (await discover(read(), options.fleet))
+      const orphans = [...(options.orphans ?? [])]
       await change((s) => {
         // The process of an invitation is gone. Nobody will be paired through what it set up.
-        for (const { invitation } of abandoned(s)) endPairing(s, invitation)
+        for (const { invitation, workspace } of abandoned(s)) {
+          if (workspace) orphans.push(workspace)
+          endPairing(s, invitation)
+        }
         reconcile(s, found)
       })
       const asked = (c: Candidate) =>
@@ -544,15 +559,20 @@ export async function sync(options: SyncOptions = {}) {
         await settle(candidate, options.workspaces !== undefined)
       await reach(found, installed)
       // A runtime listens where it was last told to. An address that is new, moved or gone is told
-      // to it the same way.
-      for (const candidate of found.candidates.filter((c) => c.running && installed(c)))
-        await settle(candidate, false)
+      // to it the same way, and one that cannot be told right now holds up nobody else.
+      await lanes(
+        new Map(
+          found.candidates
+            .filter((c) => c.running && installed(c))
+            .map((c) => [c.workspace, [() => settle(c, false)]])
+        )
+      )
       await change((s) => reconcile(s, found))
       const snapshot = await publish(options.force)
       if (snapshot) await distribute(snapshot, guests)
       // Leases change hands only once somebody is paired, as they did before invitations published.
       if (snapshot && read().enabled) await delegate(found, guests)
-      await vacate(found)
+      await vacate(found, orphans)
       const state = await change((s) => settleRevocations(s))
       return { enrollment: enrollmentOf(state, found), replication: replication(state) }
     },
@@ -664,6 +684,10 @@ export async function revoke(device: string) {
 
 // An invitation is over. Whatever was set up for it alone is undone, unless a phone is paired by now.
 export async function conclude(invitation: string) {
-  await change((s) => endPairing(s, invitation))
-  await sync().catch(() => {})
+  const workspace = await change((s) => {
+    const over = s.pairings?.find((p) => p.invitation === invitation)
+    endPairing(s, invitation)
+    return over?.workspace
+  })
+  await sync({ orphans: workspace ? [workspace] : [] }).catch(() => {})
 }

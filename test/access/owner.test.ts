@@ -1109,5 +1109,25 @@ describe('without a relay', { concurrency: true }, () => {
     assert.deepEqual(ts.served(), [port])
     await pc.rpc({ method: 'access.sync' })
     await nothingLeft(pc, ts, port)
+
+    // The other half way: the program is copied into the workspace, and the command is gone
+    // before it has written down that it did so.
+    const other = await ready(t)
+    const node = join(other.pc.hosts, 'one', 'bin', 'node')
+    writeFileSync(
+      node,
+      `#!/bin/sh\ncase " $* " in *" enroll "*) sleep 60;; esac\nexec "${process.execPath}" "$@"\n`
+    )
+    chmodSync(node, 0o755)
+    other.pc.rpc({ method: 'access.pair.start', include: 'all' }).catch(() => {})
+    await eventually(() =>
+      existsSync(join(other.pc.hosts, 'one', '.nodia-runtime', other.workspaceId, 'runtime.cjs'))
+    )
+    other.pc.cut()
+    rmSync(node)
+    assert.deepEqual(stateOf(other.pc).nodes, [])
+    await other.pc.rpc({ method: 'access.sync' })
+    assert.deepEqual(runtimes(other.pc, 'one'), [])
+    assert.deepEqual(stateOf(other.pc).pairings ?? [], [])
   })
 })
