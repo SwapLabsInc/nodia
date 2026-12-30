@@ -24,13 +24,18 @@ export type Engine = {
   // Goes in front of a script, so that it finds `docker` where the session's PATH does not reach.
   path: string
   docker: (args: string[], terminal?: boolean) => Command
-  // A script on the machine that has the engine, outside every container.
-  shell: (script: string, terminal?: boolean) => Command
+  // A script on the machine that has the engine, outside every container. It finds `words` in
+  // "$1" and after. On this computer they are arguments of their own, which no quoting makes
+  // longer: one argument has a limit, and a quote inside quotes takes four times its room.
+  shell: (script: string, terminal?: boolean, words?: string[]) => Command
 }
 export const here: Engine = {
   path: '',
   docker: (args) => ({ program: 'docker', args }),
-  shell: (script) => ({ program: '/bin/sh', args: ['-c', script] })
+  shell: (script, _terminal, words = []) => ({
+    program: '/bin/sh',
+    args: ['-c', script, 'sh', ...words]
+  })
 }
 // `docker --host ssh://` would connect with options of its own. Ours have to apply.
 export const there = (host: string): Engine => ({
@@ -38,7 +43,8 @@ export const there = (host: string): Engine => ({
   path: usual,
   docker: (args, terminal) =>
     ssh(host, usual + 'exec docker ' + args.map(word).join(' '), terminal),
-  shell: (script, terminal) => ssh(host, script, terminal)
+  shell: (script, terminal, words = []) =>
+    ssh(host, (words.length ? `set -- ${words.map(word).join(' ')}\n` : '') + script, terminal)
 })
 
 export type Place = { socket: string; container?: string }
@@ -264,8 +270,9 @@ ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')
       const terminal = tty && process.stdin.isTTY
       const exec = ['docker', ...at, 'exec', '-i', ...(terminal ? ['-t'] : [])].map(word).join(' ')
       return engine.shell(
-        `${verified(true)}exec ${exec} "$key" /bin/sh${script === undefined ? '' : ' -c ' + word(script)}`,
-        terminal
+        `${verified(true)}exec ${exec} "$key" /bin/sh${script === undefined ? '' : ' -c "$1"'}`,
+        terminal,
+        script === undefined ? [] : [script]
       )
     },
     async host(script) {

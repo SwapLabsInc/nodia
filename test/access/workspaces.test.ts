@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, describe, test, type TestContext } from 'node:test'
-import { stage, type Stage } from './container-host'
+import { imageOf, local, stage, up, type Stage } from './container-host'
 import { computer, type Computer } from './owner-computer'
 
 // Undone in reverse, so that what a step needs is still there when it is undone.
@@ -69,5 +69,13 @@ describe('workspaces', { concurrency: true }, () => {
     assert.match(failed.stderr, /full control/)
     // Once for a machine is enough.
     assert.doesNotMatch((await pc.nodia(command, { cwd })).stderr, /full control/)
+  })
+
+  test('a long script made mostly of quotes runs in a workspace on this computer', async (t) => {
+    const { pc } = owner(t)
+    await up(local(pc, true), 'shop', imageOf(world))
+    const script = `printf %s "${"'".repeat(90_000)}" | wc -c`
+    const ran = await pc.nodia(['run', '--name', 'shop', '--', script])
+    assert.deepEqual([ran.code, ran.stdout.trim()], [0, '90000'], ran.stderr)
   })
 })
