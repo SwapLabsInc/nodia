@@ -71,7 +71,10 @@ async function world(clock = true) {
   if (clock) mock.timers.enable({ apis: ['Date'], now: t0 })
   const machines: Machine[] = []
   const changes: string[] = []
-  const hubState = { refusesPause: false, down: false }
+  // A hub can be gone, refuse a pause, or accept a request and never answer it: every request,
+  // or the ones whose address ends like this.
+  const hubState = { refusesPause: false, down: false, hangs: '' }
+  const cloud = { listFails: false }
 
   const session = (m: Machine) => {
     const view = {
@@ -109,6 +112,13 @@ async function world(clock = true) {
         const script = command.join(' ')
         const done = (answer: Answer) => ({ ...answer, stdout: Buffer.from(answer.stdout ?? '') })
         if (script.includes('agentbox-git')) return done({ exitCode: 0, status: 'SUCCEEDED' })
+        // A guest that never answers is only ever left by the caller giving up.
+        if (m.hung) {
+          m.asked.push('nothing')
+          return new Promise<never>((_, reject) =>
+            options?.signal?.addEventListener('abort', () => reject(options.signal!.reason))
+          )
+        }
         if (script.includes('ps -eo')) {
           m.asked.push('build')
           if (m.brokenBuild) throw new Error('The VM did not answer')
@@ -116,11 +126,6 @@ async function world(clock = true) {
         }
         if (!script.includes('runtime.cjs" activity "$1"')) throw new Error('Unexpected command')
         m.asked.push('activity')
-        // A guest that never answers is only ever left by the caller giving up.
-        if (m.hung)
-          return new Promise<never>((_, reject) =>
-            options?.signal?.addEventListener('abort', () => reject(options.signal!.reason))
-          )
         // The runtime lives under the ID of the workspace, which a restored machine does not share.
         const known = script.endsWith(' nodia ws-' + (m.logical ?? m.name).slice(6))
         const guestNow = Date.now() + m.guestAhead
@@ -134,13 +139,18 @@ async function world(clock = true) {
   }
   Object.assign(LuxorSandbox.prototype as object, {
     get: async (id: string) => session(machines.find((m) => m.sandbox === id)!),
-    list: async () => machines.map(session),
+    async list() {
+      if (cloud.listFails) throw new Error('The provider did not answer')
+      return machines.map(session)
+    },
     close() {}
   })
 
   // The local AgentBox hub: the only thing here that pauses a VM on this computer's behalf.
   const hub = createServer((request, response) => {
     if (hubState.down) return void request.socket.destroy()
+    if (hubState.hangs && (hubState.hangs === 'all' || request.url!.endsWith(hubState.hangs)))
+      return
     const [, box, action] = /^\/api\/v1\/boxes\/(\w+)(?:\/(\w+))?$/.exec(request.url!) ?? []
     const m = machines.find((m) => m.box === box && !m.unlisted)
     const row = (m: Machine) => ({
@@ -175,6 +185,9 @@ async function world(clock = true) {
     changes,
     power,
     hub: hubState,
+    cloud,
+    // How long a tick waits. A case may shorten it so that it need not wait as long as Orca would.
+    patience: fleet.patience,
     // What a person does to one machine from Orca.
     act: (action: 'extend' | 'reconnect', m: Machine, limitAt?: number) =>
       ask({ action, id: m.key, limitAt }),
@@ -357,6 +370,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     clockless.runtime = says({ active: true })
     clockless.clockless = true
     hung.hung = true
+    w.patience.probeMs = 1000
     // Typing that is too old to count takes nothing away from what a running build earns.
     build.building = true
     build.runtime = quiet.runtime
@@ -377,7 +391,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     for (const m of stopped) {
       assert.equal(row(last, m).state, 'PAUSED')
       assert.equal(m.stoppedBy, 'computer')
-      assert.equal(m.asked[0], 'activity')
+      assert.equal(m.asked[0], m.hung ? 'nothing' : 'activity')
     }
     assert.equal(w.changes.length, stopped.length)
     assert.deepEqual(last.failures, [])
@@ -390,14 +404,23 @@ const cases: Record<string, (w: World) => Promise<void>> = {
   },
 
   async hubless(w) {
-    const [quiet, chat, build, orphan] = [1, 2, 3, 4].map(w.machine)
+    const [quiet, chat, build, orphan, held] = [1, 2, 3, 4, 5].map(w.machine)
     build.building = true
     // The hub has lost this one. The provider still runs it, and the local record says whose it is.
     orphan.unlisted = true
+    held.deadline = t0 + 8 * hour
+    await w.delegate(held)
     const first = await w.tick(chat)
     assert.deepEqual(first.failures, [])
     near(quiet.deadline, t0 + 4 * hour)
     near(orphan.deadline, t0 + idle)
+
+    // The provider cannot list its machines, and the hub is fine. That is no reason to cut any
+    // deadline short: each one is bounded as it is.
+    w.cloud.listFails = true
+    await assert.rejects(w.tick(chat))
+    near(quiet.deadline, t0 + 4 * hour)
+    w.cloud.listFails = false
 
     // The hub is gone, as after a restart of this computer. Orca keeps asking.
     w.hub.down = true
@@ -423,12 +446,108 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     assert.equal(chat.stoppedBy, 'provider')
     assert.equal(build.state, 'RUNNING')
     assert.deepEqual(w.changes, [])
+    // A machine that an authority keeps stays that authority's, with or without a hub.
+    assert.deepEqual([held.state, held.updates, held.asked], ['RUNNING', 0, []])
 
     // With the hub back, a machine that is still running has its chosen time again.
     w.hub.down = false
     const back = await w.tick()
     assert.deepEqual(back.failures, [])
     near(build.deadline, Date.now() + 4 * hour)
+  },
+
+  async stalled(w) {
+    const [chat, quiet, other, second] = [1, 2, 3, 4].map(w.machine)
+    await w.tick(chat, second)
+    near(quiet.deadline, t0 + 4 * hour)
+    // The hub accepts every request and answers none. With the patience that ships, this tick
+    // still ends well inside the 45 seconds that Orca gives it, and has looked after everybody.
+    w.hub.hangs = 'all'
+    w.pass(beat)
+    const started = performance.now()
+    await assert.rejects(w.tick(chat, second))
+    assert(performance.now() - started < 30_000)
+    for (const m of [chat, second]) near(m.deadline, Date.now() + idle)
+    for (const m of [quiet, other]) near(m.deadline, t0 + idle)
+    // Fifteen minutes in, the idle ones are ended. They are not left with 224 minutes to go. The
+    // hub is waited for once in a tick: not again for the second chat, and not for its list.
+    w.patience.hubMs = 1000
+    w.pass(idle - beat)
+    const again = performance.now()
+    await assert.rejects(w.tick(chat, second))
+    assert(performance.now() - again < 2700)
+    w.pass(beat)
+    assert.deepEqual([quiet.stoppedBy, other.stoppedBy], ['provider', 'provider'])
+    for (const m of [chat, second]) {
+      assert.equal(m.state, 'RUNNING')
+      near(m.deadline, Date.now() + idle - beat)
+    }
+    // With no chat there is nobody to ask the hub about, and the same holds: one short wait, and
+    // the machines whose time has run out are ended.
+    w.pass(idle)
+    const alone = performance.now()
+    await assert.rejects(w.tick())
+    assert(performance.now() - alone < 5000)
+    w.pass(beat)
+    assert.deepEqual([chat.stoppedBy, second.stoppedBy], ['provider', 'provider'])
+  },
+
+  async onebox(w) {
+    w.patience.hubMs = 1000
+    const [chat, stuck, fine] = [1, 2, 3].map(w.machine)
+    await w.tick(chat)
+    // The hub lists its machines as always and never answers for one of them.
+    w.hub.hangs = '/boxes/box2'
+    w.pass(beat)
+    const started = performance.now()
+    const result = await w.tick(chat)
+    // One wait, and nobody is asked about anything after it.
+    assert(performance.now() - started < 3000)
+    assert(result.failures.some((f) => f.id === stuck.key))
+    near(stuck.deadline, t0 + idle)
+    w.pass(idle - beat)
+    await w.tick(chat)
+    w.pass(beat)
+    assert.equal(stuck.stoppedBy, 'provider')
+    assert.equal(fine.state, 'PAUSED')
+    assert.equal(chat.state, 'RUNNING')
+  },
+
+  async slow(w) {
+    w.phoneAccess()
+    Object.assign(w.patience, { tickMs: 4000, hubMs: 300, pauseMs: 1500, probeMs: 400 })
+    const [first, second] = [1, 2].map(w.machine)
+    await w.tick()
+    // The hub vouches for both and never answers a pause.
+    w.hub.hangs = '/pause'
+    w.pass(idle)
+    let started = performance.now()
+    const unpaused = await w.tick()
+    // It is waited for once. After that the provider ends what has run out, and says so.
+    assert(performance.now() - started < 2700)
+    assert.deepEqual(unpaused.failures.map((f) => f.id).sort(), [first.key, second.key])
+    w.pass(beat)
+    assert.deepEqual([first.stoppedBy, second.stoppedBy], ['provider', 'provider'])
+
+    // Seven guests that never answer cannot all be asked in one tick. Those it has no time for are
+    // put off and said to be, never paused unasked, and the tick still ends in time.
+    w.hub.hangs = ''
+    const many = [3, 4, 5, 6, 7, 8, 9].map(w.machine)
+    for (const m of many) m.hung = true
+    await w.tick()
+    w.pass(idle)
+    started = performance.now()
+    const cut = await w.tick()
+    assert(performance.now() - started < 4000 + 1500)
+    const waiting = cut.failures.filter((f) => f.code === 'busy').map((f) => f.id)
+    for (const m of many) assert.equal(m.state === 'RUNNING', waiting.includes(m.key))
+    // Each one takes two questions of 400 ms, and the last one asked has to fit in what is left.
+    assert(many.length - waiting.length <= 4 && waiting.length < many.length)
+    for (let ticks = 0; many.some((m) => m.state === 'RUNNING'); ticks++) {
+      assert(ticks < 5)
+      w.pass(beat)
+      await w.tick()
+    }
   },
 
   // Runs on the real clock: the authority that answers lives outside this process.
@@ -615,6 +734,9 @@ const titles = {
   unreadable: 'a choice that cannot be read leaves the local rule and the shortest bound',
   astray: 'a refused pause falls to the provider, and a lease from a jumped clock is cut back',
   hubless: 'without the hub the local rule still holds, enforced by the provider alone',
+  stalled: 'a hub that accepts and never answers does not switch the local rule off',
+  onebox: 'a hub that never answers for one machine costs one short wait',
+  slow: 'a tick ends in time whatever it waits for, and puts off what it cannot ask',
   returned: 'a person who reconnects to a VM that ran past its window starts a new one'
 }
 for (const [name, title] of Object.entries(titles))

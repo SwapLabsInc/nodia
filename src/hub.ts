@@ -50,7 +50,9 @@ function bakeStage(jobId: string) {
 
 class MissingBox extends Error {}
 
-export function localHub() {
+// `limitMs` is for a caller that cannot wait as long as the hub may take. Each of its requests
+// then gives up after that time at the latest.
+export function localHub(limitMs = Infinity) {
   const port = Number(process.env.AGENTBOX_RELAY_PORT ?? 8787)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid AgentBox port')
   let token: string
@@ -62,7 +64,9 @@ export function localHub() {
   if (!token) throw new Fault('hub', 'Missing local AgentBox hub token')
 
   async function api(path: string, body?: object, signal?: AbortSignal, remove = false) {
-    const timeout = AbortSignal.timeout(body && path.startsWith('/boxes/') ? 330000 : 150000)
+    const timeout = AbortSignal.timeout(
+      Math.min(limitMs, body && path.startsWith('/boxes/') ? 330000 : 150000)
+    )
     const response = await fetch(`http://127.0.0.1:${port}/api/v1${path}`, {
       method: remove ? 'DELETE' : body ? 'POST' : 'GET',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
