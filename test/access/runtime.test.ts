@@ -1,16 +1,51 @@
 import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { createServer, type AddressInfo } from 'node:net'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo, type Socket as Tcp } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { utf8 } from '../../src/access/protocol/bytes'
-import { deliver, install, remove, status, type Guest } from '../../src/access/enroll'
+import { random, toBase64, utf8 } from '../../src/access/protocol/bytes'
+import {
+  deliver,
+  install,
+  remove,
+  status,
+  type Guest,
+  type GuestActivity
+} from '../../src/access/enroll'
+import { accept } from '../../src/access/protocol/channel'
+import { routeId } from '../../src/access/protocol/keys'
+import { invitationLink, mailboxForSecret } from '../../src/access/protocol/pairing'
+import type { Pipe } from '../../src/access/protocol/pipe'
 import { connectRelay } from '../../src/access/protocol/relay-client'
-import { AccessFault, type Snapshot, type Target } from '../../src/access/protocol/schema'
+import {
+  AccessFault,
+  directly,
+  type Bodies,
+  type Snapshot,
+  type Target
+} from '../../src/access/protocol/schema'
+import { sign } from '../../src/access/protocol/signed'
+import { forReader, openEnvelope, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { startRelay } from '../../src/access/relay/server'
-import { bundle, daemonPid, eventually, localGuest, Phone, reached, scratch, sweep } from './guest'
-import { actor, network, targetOf, type Actor } from './network'
+import {
+  bundle,
+  daemonPid,
+  directSnapshot,
+  eventually,
+  freePort,
+  knock,
+  localGuest,
+  Phone,
+  reached,
+  scratch,
+  socketTo,
+  sweep,
+  type Placed
+} from './guest'
+import { actor, day, network, targetOf, type Actor } from './network'
+import { defaultApp, pairPhone } from './owner-computer'
 
 const code = (expected: string) => (error: unknown) => {
   assert.ok(error instanceof AccessFault, String(error))
@@ -54,6 +89,45 @@ async function world(t: TestContext, count = 1, options: { websocket?: boolean }
   return { relay, net, nodes, snapshot, phone, url }
 }
 const size = { cols: 80, rows: 24 }
+
+const envs = new Map<string, NodeJS.ProcessEnv>()
+// Runtimes that answer at addresses of their own. No relay runs anywhere.
+async function alone(t: TestContext, count = 1) {
+  bundle()
+  const net = await network([])
+  const nodes: (Node & Placed & { url: string })[] = []
+  for (let i = 1; i <= count; i++) {
+    const home = scratch()
+    t.after(() => sweep(home))
+    const guest = localGuest(home)
+    const target = targetOf(i)
+    const port = await freePort()
+    const url = `http://127.0.0.1:${port}/`
+    const installed = await install(guest, {
+      network: net.id,
+      owner: net.owner.me.key,
+      target,
+      direct: { listen: { host: '127.0.0.1', port }, url, origins: ['https://app.example/'] }
+    })
+    nodes.push({ guest, home, target, me: { key: installed.node }, seal: installed.seal, url })
+    envs.set(home, guest.env)
+  }
+  const snapshot = (revision: number, input: Omit<Parameters<typeof directSnapshot>[2], 'nodes'>) =>
+    directSnapshot(net, revision, { ...input, nodes })
+  const phones: Phone[] = []
+  t.after(() => phones.forEach((p) => p.close()))
+  async function phone(who: Actor, node = nodes[0], ms?: number) {
+    const p = new Phone(who)
+    phones.push(p)
+    const ticket = await net.ticket(who.me.key, 'device')
+    return reached(() => p.connect({ url: node.url, ticket }, node.me.key, node.target), ms)
+  }
+  const run = (n: Node, command: string) =>
+    n.guest.run(
+      `node "$HOME/.nodia-runtime/${n.target.workspace}/runtime.cjs" ${command} ${n.target.workspace}`
+    )
+  return { net, nodes, snapshot, phone, run }
+}
 
 for (const websocket of [true, false])
   test(`a phone rejoins the same live program after the first client is gone${websocket ? '' : ', over HTTP only'}`, async (t) => {
@@ -249,8 +323,23 @@ test('a runtime with an address of its own needs no relay, and forwards for nobo
   await p.attach(shell)
   await p.write(shell, 'echo "direct $((6*7))"\n')
   await p.sees(/direct 42/)
+  // A sibling may call this runtime here. Nobody can find it or reach it through this address.
+  const calling = await connectRelay({
+    url,
+    identity: sibling.me,
+    ticket: await net.ticket(sibling.me.key, 'node')
+  })
+  t.after(() => calling.close())
+  const link = await connectRelay({ url, identity: phone.me, ticket })
+  t.after(() => link.close())
+  assert.deepEqual(await link.peers(), [{ peer: node, role: 'node' }])
+  await assert.rejects(link.open(sibling.me.key), code('unavailable'))
   await assert.rejects(
-    connectRelay({ url, identity: sibling.me, ticket: await net.ticket(sibling.me.key, 'node') }),
+    connectRelay({
+      url,
+      identity: sibling.me,
+      ticket: await net.ticket(sibling.me.key, 'authority')
+    }),
     code('unauthorized')
   )
 })
@@ -387,4 +476,493 @@ test('installation refuses what it cannot run and leaves neighbours alone', asyn
   await remove(guest, targetOf(1, 2))
   assert.equal((await status(guest, one)).installed, false)
   assert.equal((await status(guest, two)).installed, true)
+})
+
+test('a phone pairs through a workspace and opens a terminal there, with no relay anywhere', async (t) => {
+  const w = await alone(t)
+  const { net } = w
+  const [node] = w.nodes
+  await deliver(node.guest, node.target, await w.snapshot(1, {}))
+  const until = Date.now() + 60_000
+  // What the owner's computer brings: a key and a route made up for this one invitation, and the
+  // owner's word that this workspace may hold its mailbox.
+  async function invitation(by = net.owner, change: Partial<Bodies['mailbox-pass']> = {}) {
+    const [me, signer] = await Promise.all([actor(), actor()])
+    const route = await routeId(signer.me.key)
+    const secret = toBase64(random(32))
+    const mailbox = await mailboxForSecret(secret)
+    const issued = { route, peer: me.me.key, issuedAt: Date.now(), expiresAt: until }
+    return {
+      identity: me.me,
+      secret,
+      mailbox,
+      ticket: await sign('route-ticket', { ...issued, role: 'owner' }, signer.me),
+      pass: await sign('mailbox-pass', { ...issued, mailbox, ...change }, by.me)
+    }
+  }
+  type Invited = Awaited<ReturnType<typeof invitation>>
+  const lodge = ({ secret: _secret, ...hello }: Invited, incoming?: (pipe: Pipe) => void) =>
+    connectRelay({ url: node.url, ...hello, incoming })
+  // The owner's half of pairing, with the person who compares the two numbers left out.
+  const approve = (pipe: Pipe) =>
+    void accept<'pairing'>(pipe, net.owner.me, (device) => {
+      let seal = ''
+      return {
+        welcome: { software: 'test' },
+        callers: () => ['candidate'],
+        handlers: {
+          'pair.begin': (begun) => {
+            seal = begun.seal
+            return { nonce: toBase64(random(32)), network: net.id }
+          },
+          'pair.reveal': async () => {
+            const admitted = await w.snapshot(2, {
+              devices: [{ me: { key: device }, seal } as Actor]
+            })
+            await deliver(node.guest, node.target, admitted)
+            return { owner: net.owner.me.key, snapshot: forReader(admitted, device) }
+          }
+        }
+      }
+    }).catch(() => {})
+
+  const good = await invitation()
+  const host = await lodge(good, approve)
+  t.after(() => host.close())
+  const newcomer = await actor()
+  const link = invitationLink(defaultApp, {
+    v: 1,
+    meet: node.url,
+    mailbox: good.mailbox,
+    owner: net.owner.me.key,
+    secret: good.secret,
+    expiresAt: until
+  })
+  const { view } = await pairPhone(newcomer, { link }, () => {})
+  assert.equal(view.revision, 2)
+  // The address it was paired through is all the new phone needs to open the workspace.
+  const [row] = view.rows
+  const [way] = directly(view.routes, row.direct![0])
+  const p = new Phone(newcomer)
+  t.after(() => p.close())
+  await reached(() => p.connect({ url: way.relay, ticket: way.ticket }, row.node!, node.target))
+  const shell = await p.channel.call('terminal.create', { kind: 'shell', ...size })
+  await p.attach(shell)
+  await p.write(shell, 'echo "paired $((6*7))"\n')
+  await p.sees(/paired 42/)
+
+  const stranger = await actor()
+  const other = await invitation()
+  const refused: [Invited, string][] = [
+    [await invitation(stranger), 'unauthorized'],
+    [await invitation(net.owner, { mailbox: other.mailbox }), 'unauthorized'],
+    [await invitation(net.owner, { peer: stranger.me.key }), 'unauthorized'],
+    [await invitation(net.owner, { route: net.route }), 'unauthorized'],
+    [await invitation(net.owner, { expiresAt: Date.now() - 1 }), 'expired']
+  ]
+  for (const [bad, expected] of refused) await assert.rejects(lodge(bad), code(expected))
+  // A route of somebody's own making gets nowhere without the owner's word.
+  const { pass: _pass, secret: _secret, ...bare } = other
+  await assert.rejects(connectRelay({ url: node.url, ...bare }), code('unauthorized'))
+
+  // A member of the network finds the workspace here, and never the computer that is pairing.
+  const member = await connectRelay({ url: node.url, identity: newcomer.me, ticket: way.ticket })
+  t.after(() => member.close())
+  assert.deepEqual(await member.peers(), [{ peer: node.me.key, role: 'node' }])
+  await assert.rejects(member.open(good.identity.key), code('unavailable'))
+  // A candidate reaches the mailbox it was invited to, and its host reaches nothing at all.
+  const candidate = await connectRelay({
+    url: node.url,
+    identity: stranger.me,
+    mailbox: good.mailbox
+  })
+  t.after(() => candidate.close())
+  await assert.rejects(candidate.open(node.me.key), code('unavailable'))
+  await assert.rejects(host.open(node.me.key), code('unavailable'))
+  await assert.rejects(host.peers(), code('unavailable'))
+})
+
+test('strangers crowding a workspace keep no paired phone out and disturb no terminal', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const [first, second] = await Promise.all([actor(), actor()])
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [first, second] }))
+  const open = await w.phone(first)
+  const shell = await open.channel.call('terminal.create', { kind: 'shell', ...size })
+  await open.attach(shell, 0)
+  await open.write(
+    shell,
+    'stty -echo; i=0; while :; do i=$((i+1)); echo "line $i."; sleep 0.02; done\n'
+  )
+  await open.sees(/line 5\./)
+
+  // They all arrive from this machine, as everybody does behind one proxy, and never say who they are.
+  const crowd = new Set<ReturnType<typeof socketTo>>()
+  const stranger = () => {
+    const ws = socketTo(node.url)
+    crowd.add(ws)
+    ws.on('error', () => {})
+    ws.on('close', () => crowd.delete(ws))
+  }
+  for (let i = 0; i < 300; i++) stranger()
+  const more = setInterval(stranger, 5)
+  t.after(() => {
+    clearInterval(more)
+    for (const ws of crowd) ws.terminate()
+  })
+  await new Promise((resolve) => setTimeout(resolve, 500))
+
+  const started = Date.now()
+  const late = await w.phone(second, node, 3000)
+  assert.ok(Date.now() - started < 2000, `connecting took ${Date.now() - started} ms`)
+  assert.equal((await late.channel.call('terminal.list', {})).length, 1)
+  const lines = () => [...open.output.matchAll(/line (\d+)\./g)].map((m) => Number(m[1]))
+  const reached = lines().length
+  await eventually(() => lines().length > reached + 25)
+  assert.deepEqual(open.gaps, [])
+  assert.deepEqual(
+    lines(),
+    Array.from({ length: lines().length }, (_, i) => i + 1)
+  )
+})
+
+test('runtimes with only addresses of their own pass a directory on at once, past a sibling that never answers', async (t) => {
+  const w = await alone(t, 3)
+  // Takes the connection and says nothing, like a machine that was paused a moment ago.
+  const held = new Set<Tcp>()
+  let dialled = 0
+  const silent = createServer((socket) => {
+    dialled++
+    held.add(socket)
+    socket.on('error', () => {})
+    // Reading is how it notices that the other side has let go.
+    socket.resume().on('close', () => held.delete(socket))
+  }).listen(0, '127.0.0.1')
+  await once(silent, 'listening')
+  t.after(() => {
+    for (const socket of held) socket.destroy()
+    silent.close()
+  })
+  const { port } = silent.address() as AddressInfo
+  const absent = [{ key: (await actor()).me.key, direct: [`http://127.0.0.1:${port}/`] }]
+  const one = await w.snapshot(1, { absent })
+  for (const n of w.nodes) await deliver(n.guest, n.target, one)
+  // Whom a runtime asks is left to chance, so one publication proves little. Several do.
+  for (let revision = 2; revision <= 9; revision++) {
+    const at = w.nodes[revision % 3]
+    await deliver(at.guest, at.target, await w.snapshot(revision, { absent }))
+    const started = Date.now()
+    await eventually(async () => {
+      const all = await Promise.all(w.nodes.map((n) => status(n.guest, n.target)))
+      return all.every((s) => s.version?.revision === revision)
+    })
+    assert.ok(Date.now() - started < 3000, `revision ${revision} took ${Date.now() - started} ms`)
+  }
+  // A newer revision does not wait behind the sibling that is not answering. Whoever was still
+  // being waited for when it arrived is let go of at once.
+  const [a, b, c] = w.nodes
+  await deliver(a.guest, a.target, await w.snapshot(10, { absent }))
+  await eventually(() => held.size > 0)
+  const waitedFor = [...held]
+  await deliver(a.guest, a.target, await w.snapshot(11, { absent }))
+  const arrived = Date.now()
+  await eventually(() => !waitedFor.some((socket) => held.has(socket)))
+  assert.ok(Date.now() - arrived < 1500, `still waiting after ${Date.now() - arrived} ms`)
+  // One that was stopped asks when it is started. Nobody has to deliver to it.
+  await w.run(c, 'stop')
+  await deliver(a.guest, a.target, await w.snapshot(12, { absent }))
+  await eventually(async () => (await status(b.guest, b.target)).version?.revision === 12)
+  await w.run(c, 'start')
+  await eventually(async () => (await status(c.guest, c.target)).version?.revision === 12)
+  // Nobody stayed connected for this, or is still waiting for the sibling that never answered.
+  // Each address is left with the runtime it belongs to.
+  assert.ok(dialled > 0)
+  await eventually(() => held.size === 0)
+  for (const n of w.nodes)
+    await eventually(async () => {
+      const health = (await (await fetch(n.url + 'healthz')).json()) as { connections: number }
+      return health.connections === 1
+    })
+})
+
+test('after a revocation a phone that was away gets in on the older route, and the revoked one on none', async (t) => {
+  const w = await alone(t, 2)
+  const { net } = w
+  const [told, other] = w.nodes
+  const [revoked, away] = await Promise.all([actor(), actor()])
+  const one = await w.snapshot(1, { devices: [revoked, away] })
+  for (const n of w.nodes) await deliver(n.guest, n.target, one)
+  // What each phone holds from before, and all that the one that was away will ever have heard.
+  const old = {
+    revoked: await net.ticket(revoked.me.key, 'device'),
+    away: await net.ticket(away.me.key, 'device')
+  }
+  const live = await w.phone(revoked, other)
+
+  // The owner revokes one phone and moves to a new route. The older route stays for a while, for
+  // whoever has not heard, and both now say who is no longer welcome.
+  const fresh = await actor()
+  const route = await routeId(fresh.me.key)
+  const gone = [revoked.me.key]
+  const routes = async (peer: string, role: 'device' | 'node') => {
+    const issued = { route, peer, role, issuedAt: Date.now(), expiresAt: Date.now() + day }
+    const newer = { ticket: await sign('route-ticket', issued, fresh.me) }
+    const older = { ticket: await net.ticket(peer, role) }
+    if (role === 'device') return [newer, older]
+    return [
+      {
+        ...newer,
+        denials: await sign('route-denials', { route, revision: 1, peers: gone }, fresh.me)
+      },
+      { ...older, denials: await net.denials(1, gone) }
+    ]
+  }
+  const two = await w.snapshot(2, { devices: [away], revoked: gone, routes })
+  // Only one runtime is told. Its sibling does not know the new route yet, and hears all the same.
+  await deliver(told.guest, told.target, two)
+  await eventually(async () => (await status(other.guest, other.target)).version?.revision === 2)
+  // Whichever notices first ends it: the runtime, or its own server at the door.
+  assert.match(await live.channel.closed, /relay|peer|closed|revoked/)
+
+  const p = new Phone(away)
+  t.after(() => p.close())
+  await reached(() => p.connect({ url: other.url, ticket: old.away }, other.me.key, other.target))
+  const { snapshot } = await p.channel.call('directory.fetch', { have: { epoch: 1, revision: 1 } })
+  assert.equal(snapshot!.manifest.body, two.manifest.body)
+  const turnedAway = (url: string) =>
+    connectRelay({ url, identity: revoked.me, ticket: old.revoked }).then(
+      (link) => void link.close(),
+      (error) => error instanceof AccessFault && error.code === 'revoked'
+    )
+  for (const n of w.nodes) await eventually(() => turnedAway(n.url))
+
+  // Once the owner stops listing the older route, a ticket for it leads nowhere any more.
+  const waiting = await connectRelay({ url: other.url, identity: away.me, ticket: old.away })
+  const left = new Promise<string>((resolve) => (waiting.onclose = resolve))
+  const three = await w.snapshot(3, {
+    devices: [away],
+    revoked: gone,
+    routes: async (peer, role) => (await routes(peer, role)).slice(0, 1)
+  })
+  await deliver(other.guest, other.target, three)
+  assert.equal(await left, 'expired')
+  await assert.rejects(
+    connectRelay({ url: other.url, identity: away.me, ticket: old.away }),
+    code('unauthorized')
+  )
+  const verified = await verifySnapshot(snapshot, net.owner.me.key, away.me.key)
+  const view = await openEnvelope('device', verified, away.me.key, away.keys.seal)
+  const again = new Phone(away)
+  t.after(() => again.close())
+  await reached(() =>
+    again.connect({ url: other.url, ticket: view.routes[0].ticket }, other.me.key, other.target)
+  )
+})
+
+// The process that owns one terminal: the parent of the program it started.
+function hostOf(terminal: string) {
+  const inside = execFileSync('/bin/sh', [
+    '-c',
+    `grep -lz "^NODIA_TERMINAL=.*/t/${terminal.slice(3)}.sock$" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; true`
+  ])
+    .toString()
+    .split('\n')
+    .filter(Boolean)
+    .map(Number)
+  const parents = inside.map((pid) =>
+    Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))![1])
+  )
+  return parents.find((pid) => !inside.includes(pid))!
+}
+
+test('activity is answered by the terminals themselves, whatever state the rest is in', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const activity = async (): Promise<GuestActivity> => JSON.parse(await w.run(node, 'activity'))
+  const elsewhere = scratch()
+  t.after(() => sweep(elsewhere))
+  assert.equal(
+    await localGuest(elsewhere).run(
+      `node "${process.env.NODIA_TEST_RUNTIME}" activity ${workspace}`
+    ),
+    '{"active":false}\n'
+  )
+  assert.deepEqual(await activity(), { active: false })
+
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const p = await w.phone(who)
+  const shell = await p.channel.call('terminal.create', { kind: 'shell', ...size })
+  await p.attach(shell)
+  const onPhone = Date.now()
+  await p.write(shell, 'echo typed\n')
+  // Somebody typing is not a program at work.
+  const typed = await activity()
+  assert.equal(typed.active, false)
+  assert.ok(typed.inputAt! >= onPhone && typed.inputAt! <= Date.now())
+  // A terminal that has stopped answering is not taken for work. With no other terminal there,
+  // nothing is at work, and the answer still comes in time.
+  const silent = hostOf(shell.terminal)
+  process.kill(silent, 'SIGSTOP')
+  const asked = Date.now()
+  assert.deepEqual(await activity(), { active: false })
+  assert.ok(Date.now() - asked < 3000, `answering took ${Date.now() - asked} ms`)
+  process.kill(silent, 'SIGCONT')
+
+  // A task started from the person's own keyboard, which then types into it.
+  const dir = join(node.home, '.nodia-runtime', workspace)
+  const desk = spawn(
+    process.execPath,
+    [join(dir, 'runtime.cjs'), 'agent', workspace, '--', 'sleep', '300'],
+    { env: envs.get(node.home), stdio: ['pipe', 'ignore', 'ignore'] }
+  )
+  t.after(() => desk.kill('SIGKILL'))
+  await eventually(async () => (await activity()).active)
+  const atDesk = Date.now()
+  desk.stdin.write('x')
+  await eventually(async () => ((await activity()).inputAt ?? 0) >= atDesk)
+
+  await w.run(node, 'stop')
+  assert.equal((await status(node.guest, node.target)).running, false)
+  const down = await activity()
+  assert.equal(down.active, true)
+  assert.ok(down.inputAt! >= atDesk)
+  // Asking started nothing.
+  assert.equal((await status(node.guest, node.target)).running, false)
+
+  // Nor does it hide the terminals that do answer.
+  process.kill(silent, 'SIGSTOP')
+  const started = Date.now()
+  assert.deepEqual(await activity(), down)
+  assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
+})
+
+test('work is reported to the authority over a relay that was switched on after the address', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  await deliver(node.guest, node.target, await w.snapshot(1, {}))
+  // The runtime is at its own address first, and nowhere else.
+  await eventually(async () => JSON.parse(await w.run(node, 'status')).connected === 1)
+  const relay = await startRelay({ origins: ['https://app.example'] })
+  t.after(() => relay.close())
+  const at = `http://127.0.0.1:${relay.port}/`
+  const authority = await actor()
+  const heard: string[] = []
+  const listening = await connectRelay({
+    url: at,
+    identity: authority.me,
+    ticket: await w.net.ticket(authority.me.key, 'authority'),
+    incoming: (pipe) =>
+      void accept<'authority'>(pipe, authority.me, () => ({
+        welcome: { software: 'test' },
+        callers: () => ['node'],
+        handlers: {
+          activity: ({ kind }) => {
+            heard.push(kind)
+            return { epoch: 1, protected: 'active' }
+          }
+        }
+      })).catch(() => {})
+  })
+  t.after(() => listening.close())
+  await deliver(
+    node.guest,
+    node.target,
+    await w.snapshot(2, {
+      authority: authority.me.key,
+      routes: async (peer, role) => [{ relay: at, ticket: await w.net.ticket(peer, role) }]
+    })
+  )
+  const desk = spawn(
+    process.execPath,
+    [
+      join(node.home, '.nodia-runtime', workspace, 'runtime.cjs'),
+      'agent',
+      workspace,
+      '--',
+      'sleep',
+      '300'
+    ],
+    { env: envs.get(node.home), stdio: ['pipe', 'ignore', 'ignore'] }
+  )
+  t.after(() => desk.kill('SIGKILL'))
+  await eventually(() => heard.includes('working'))
+})
+
+test('a runtime whose process is wedged is replaced when it is started, and its terminals stay', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const before = await w.phone(who)
+  const shell = await before.channel.call('terminal.create', { kind: 'shell', ...size })
+  // It holds its lock and answers nothing, as a version before this one could while stopping.
+  const pid = daemonPid(node.home, node.target)
+  process.kill(pid, 'SIGSTOP')
+  rmSync(join(node.home, '.nodia-runtime', node.target.workspace, 'control.sock'))
+  await w.run(node, 'start')
+  assert.notEqual(daemonPid(node.home, node.target), pid)
+  const after = await w.phone(who)
+  const [listed] = await after.channel.call('terminal.list', {})
+  assert.equal(listed.life, shell.life)
+  assert.equal(listed.state, 'running')
+})
+
+test('reinstalling with another address, another name or none takes effect and ends no terminal', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const before = await w.phone(who)
+  const shell = await before.channel.call('terminal.create', { kind: 'shell', ...size })
+  await before.attach(shell)
+  await before.write(shell, 'echo pid=$$\n')
+  const [, pid] = await before.sees(/pid=(\d+)/)
+
+  const ticket = await w.net.ticket(who.me.key, 'device')
+  const input = { network: w.net.id, owner: w.net.owner.me.key, target: node.target }
+  // The first time, a newer program arrives together with the new address.
+  ;(globalThis as { NODIA_RUNTIME?: string }).NODIA_RUNTIME = bundle() + '\n// newer'
+  const port = await freePort()
+  const moved = `http://127.0.0.1:${port}/`
+  const answer = (url: string, name: string) =>
+    knock(url, who.me, ticket, name).catch(() => undefined)
+  const there = {
+    listen: { host: '127.0.0.1', port },
+    url: 'https://two.example/',
+    origins: ['https://app.example/']
+  }
+  const again = await install(node.guest, {
+    ...input,
+    direct: { ...there, also: ['https://home.example/'] }
+  })
+  assert.equal(again.node, node.me.key)
+  // Nothing was delivered again. The runtime answers where it was told to, by the names it has now:
+  // its own, and a second one that leads to the same port.
+  assert.equal(await eventually(() => answer(moved, 'two.example')), 'welcome')
+  assert.equal(await answer(moved, 'home.example'), 'welcome')
+  assert.equal(await answer(moved, 'elsewhere.example'), 'unauthorized')
+  assert.equal(await answer(moved, `127.0.0.1:${port}`), 'welcome')
+  assert.equal(await answer(moved, new URL(node.url).host), 'unauthorized')
+  assert.equal(await answer(node.url, new URL(node.url).host), undefined)
+  const after = new Phone(who)
+  t.after(() => after.close())
+  await reached(() => after.connect({ url: moved, ticket }, node.me.key, node.target))
+  const [listed] = await after.channel.call('terminal.list', {})
+  assert.equal(listed.life, shell.life)
+  await after.attach(listed)
+  await after.write(listed, 'echo again=$$\n')
+  assert.equal((await after.sees(/again=(\d+)/))[1], pid)
+
+  // The second name can be taken away again while the first stays.
+  await install(node.guest, { ...input, direct: there })
+  assert.equal(await eventually(() => answer(moved, 'two.example')), 'welcome')
+  assert.equal(await answer(moved, 'home.example'), 'unauthorized')
+
+  await install(node.guest, input)
+  await eventually(async () => (await answer(moved, `127.0.0.1:${port}`)) === undefined)
+  assert.equal((await status(node.guest, node.target)).running, true)
+  process.kill(Number(pid), 0)
 })

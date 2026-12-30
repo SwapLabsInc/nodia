@@ -8,6 +8,7 @@ import { exits, runDaemon } from './daemon'
 import { hostTerminal, launch } from './host'
 import { dial } from '../local/peer'
 import { directory, enroll, runningPid, software } from './store'
+import { working } from './working'
 
 const program = resolve(process.argv[1])
 const [mode, argument, ...rest] = process.argv.slice(2)
@@ -40,22 +41,36 @@ while :; do
   if [ $delay -lt 60 ]; then delay=$((delay * 2)); fi
 done`
 
-async function start() {
-  const dir = directory(workspace())
-  if (runningPid(join(dir, 'daemon.pid')) === undefined) {
-    spawn('/bin/sh', ['-c', supervisor, process.execPath, program, workspace()], {
+async function start(id = workspace()) {
+  const dir = directory(id)
+  const lock = join(dir, 'daemon.pid')
+  const supervise = () =>
+    spawn('/bin/sh', ['-c', supervisor, process.execPath, program, id], {
       cwd: dir,
       detached: true,
       stdio: 'ignore'
     }).unref()
-  }
-  const until = Date.now() + 15_000
-  while (Date.now() < until) {
-    const status = await ask({ do: 'status' }, workspace(), 3000).catch(() => undefined)
+  let before = runningPid(lock)
+  if (before === undefined) supervise()
+  const began = Date.now()
+  while (Date.now() < began + 15_000) {
+    const status = await ask({ do: 'status' }, id, 3000).catch(() => undefined)
     if (status) return status
+    // A process that was there before and has answered nothing for this long is not going to. An
+    // earlier version could hang while stopping, for one. It is replaced. Terminals are not its
+    // children, so they stay.
+    if (before !== undefined && Date.now() - began > 5000 && runningPid(lock) === before) {
+      process.kill(before, 'SIGKILL')
+      for (let i = 0; i < 20 && runningPid(lock) !== undefined; i++) await pause(50)
+      before = undefined
+      if (runningPid(lock) === undefined) supervise()
+    }
     await pause(100)
   }
-  throw new AccessFault('unavailable', 'The workspace runtime did not start')
+  throw new AccessFault(
+    'unavailable',
+    'The workspace runtime did not start. Run nodia access enroll again.'
+  )
 }
 
 async function stop(id = workspace()) {
@@ -68,12 +83,24 @@ async function main(): Promise<unknown> {
   switch (mode) {
     case 'enroll': {
       const input = JSON.parse(await text(process.stdin))
-      const path = join(directory(target.parse(input.target).workspace), 'identity.json')
+      const id = target.parse(input.target).workspace
+      const path = join(directory(id), 'identity.json')
       const before = existsSync(path) ? readFileSync(path, 'utf8') : undefined
       const result = await enroll(input)
-      // A process still using the previous binding ends here. Terminals live in their own processes.
-      if (before !== undefined && before !== readFileSync(path, 'utf8'))
-        await stop(input.target.workspace)
+      // A process still using the previous binding or address ends here, and one that was running
+      // comes back with the new one. Terminals live in their own processes.
+      if (before !== undefined && before !== readFileSync(path, 'utf8')) {
+        const lock = join(directory(id), 'daemon.pid')
+        const running = runningPid(lock) !== undefined
+        await stop(id)
+        // Taking the old process for the new one would report an address that is not in effect.
+        if (runningPid(lock) !== undefined)
+          throw new AccessFault(
+            'unavailable',
+            'The workspace runtime did not stop. Run nodia access enroll again.'
+          )
+        if (running) await start(id)
+      }
       return result
     }
     case 'apply': {
@@ -91,6 +118,8 @@ async function main(): Promise<unknown> {
       return start()
     case 'stop':
       return stop().then(() => ({}))
+    case 'activity':
+      return working(workspace())
     case 'remove': {
       await stop()
       const dir = directory(workspace())

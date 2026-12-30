@@ -1,17 +1,17 @@
 import { chmodSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
-import { accept, connect, type Channel } from '../protocol/channel'
+import { accept } from '../protocol/channel'
 import { limits } from '../protocol/limits'
 import type { Pipe } from '../protocol/pipe'
-import type { RelayLink } from '../protocol/relay-client'
-import { AccessFault, directly, relayed, snapshot } from '../protocol/schema'
+import { AccessFault, relayed, snapshot } from '../protocol/schema'
 import { startRelay, type Relay } from '../relay/server'
 import { ActivityReporter, activityIntervals } from './activity'
-import { Links, routeOf } from '../local/links'
+import { Links, ticketOf } from '../local/links'
 import { LocalPeer } from '../local/peer'
 import { Replica } from './replica'
 import { Session } from './session'
+import { compareWithSiblings } from './siblings'
 import { directory, fingerprint, load, software, takeLock } from './store'
 import { Terminals } from './terminals'
 
@@ -42,7 +42,7 @@ export async function runDaemon(workspace: string, program: string) {
     dir,
     replica,
     terminals,
-    () => links.live()[0],
+    () => links.live(),
     process.env.NODIA_TEST_INTERVAL_MS
       ? {
           input: Number(process.env.NODIA_TEST_INTERVAL_MS),
@@ -62,6 +62,8 @@ export async function runDaemon(workspace: string, program: string) {
     // Sockets, grants and queued input from before the pause are not to be trusted now.
     links.reconnect('suspended')
     for (const session of [...sessions]) session.channel?.close('suspended')
+    // What was published during the pause is asked for now, not at the next repair.
+    void reconcile()
     return true
   }
   function fresh() {
@@ -100,60 +102,39 @@ export async function runDaemon(workspace: string, program: string) {
       session.channel?.emit({ event: 'directory.version', version: replica.version })
     }
     dial()
-    void reconcile()
+    void reconcile(true)
   }
 
   function dial() {
     const given = replica.mine?.routes ?? []
-    const own = direct ? directly(given, `http://127.0.0.1:${direct.port}/`) : []
+    // On every route, so that its own server knows each one's denials and a phone that still holds
+    // a ticket for an older one finds this runtime there.
+    const own = direct
+      ? given.map((r) => ({ ...r, relay: `http://127.0.0.1:${direct!.port}/` }))
+      : []
     links.set([...relayed(given), ...own])
   }
 
-  // Compares revisions with a few siblings and lets go again. Nobody stays connected for this.
-  let reconciling = false
+  // One round at a time. A newer revision does not wait behind a sibling that is not answering: it
+  // ends the round in progress and starts the next.
+  let round: AbortController | undefined
   let again = false
-  async function reconcile() {
-    if (reconciling) return void (again = true)
-    reconciling = true
+  let stopping = false
+  async function reconcile(urgent = false) {
+    if (stopping) return
+    if (round) {
+      again = true
+      if (urgent) round.abort()
+      return
+    }
     try {
       do {
         again = false
-        for (const link of links.live()) {
-          if (!replica.current) continue
-          const nodes = (await link.peers().catch(() => [])).filter((p) => p.role === 'node')
-          const chosen = nodes
-            .map((p) => ({ p, order: Math.random() }))
-            .sort((a, b) => a.order - b.order)
-            .slice(0, 3)
-          for (const { p } of chosen)
-            if (await compare(link, p.peer).catch(() => false)) again = true
-        }
-      } while (again)
+        round = new AbortController()
+        await compareWithSiblings(replica, links.live(), round.signal, changed).catch(() => {})
+      } while (again && !stopping)
     } finally {
-      reconciling = false
-    }
-  }
-  async function compare(link: RelayLink, peer: string) {
-    const channel: Channel<'runtime'> = await connect(await link.open(peer), replica.me, {
-      surface: 'runtime',
-      audience: peer,
-      network: saved.network
-    })
-    try {
-      const theirs = await channel.call('directory.version', {})
-      const ours = replica.version
-      if (theirs.epoch !== ours.epoch) return false
-      if (theirs.revision > ours.revision) {
-        const { snapshot: found } = await channel.call('directory.fetch', { have: ours })
-        if (found && (await replica.store(found))) {
-          changed()
-          return true
-        }
-      } else if (theirs.revision < ours.revision)
-        await channel.call('directory.publish', { snapshot: replica.share()! })
-      return false
-    } finally {
-      channel.close()
+      round = undefined
     }
   }
 
@@ -196,22 +177,31 @@ export async function runDaemon(workspace: string, program: string) {
   chmodSync('control.sock', 0o600)
 
   if (saved.direct) {
-    const { listen, origins, url } = saved.direct
+    const { listen, origins, url, also = [] } = saved.direct
     direct = await startRelay({
       ...listen,
       origins: origins.map((o) => new URL(o).origin),
-      // Its public address, and the loopback one that this runtime itself uses.
-      names: [new URL(url).host, `127.0.0.1:${listen.port}`],
+      // Its public addresses, and the loopback one that this runtime itself uses.
+      names: [...[url, ...also].map((u) => new URL(u).host), `127.0.0.1:${listen.port}`],
       only: {
         host: replica.me.key,
-        route: () => replica.mine?.routes[0] && routeOf(replica.mine.routes[0])
+        owner: saved.owner,
+        routes: () =>
+          (replica.mine?.routes ?? [])
+            .map(ticketOf)
+            .filter((ticket) => ticket.expiresAt > Date.now())
+            .map((ticket) => ticket.route)
       }
     })
   }
   // It may have been started to be given a directory that includes it again.
   if (replica.retired && replica.current)
     setTimeout(() => replica.retired && ending.resolve(exits.retired), 30_000)
-  else dial()
+  else {
+    dial()
+    // Siblings may be reachable at addresses of their own before, or without, any relay.
+    void reconcile()
+  }
   const timers = [
     setInterval(
       () => {
@@ -232,11 +222,14 @@ export async function runDaemon(workspace: string, program: string) {
   process.once('SIGINT', () => ending.resolve(exits.done))
   const code = await ending.promise
   for (const timer of timers) clearInterval(timer)
+  stopping = true
+  round?.abort()
   activity.close()
   for (const session of [...sessions]) session.channel?.close('stopping')
   links.close()
   control.close()
-  await direct?.close()
+  // Whatever a visitor still holds open must not keep this process, and its lock, from going.
+  await Promise.race([direct?.close(), new Promise((resolve) => setTimeout(resolve, 2000))])
   rmSync('control.sock', { force: true })
   rmSync(join(dir, 'daemon.pid'), { force: true })
   return code

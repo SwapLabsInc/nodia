@@ -2,11 +2,12 @@ import { retryDelay } from '../protocol/limits'
 import type { Identity } from '../protocol/keys'
 import type { Pipe } from '../protocol/pipe'
 import { connectRelay, type RelayLink } from '../protocol/relay-client'
-import type { Endpoint, Route } from '../protocol/schema'
+import type { Bodies, Endpoint, Route } from '../protocol/schema'
 
 type Dialled = { route: Endpoint; link?: RelayLink; attempt: number; stopped: boolean }
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-export const routeOf = (route: Route) => (JSON.parse(route.ticket.body) as { route: string }).route
+export const ticketOf = (route: Route) => JSON.parse(route.ticket.body) as Bodies['route-ticket']
+export const routeOf = (route: Route) => ticketOf(route).route
 
 // Keeps a host registered on every route it was given, for as long as it runs.
 export class Links {

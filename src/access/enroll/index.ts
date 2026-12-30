@@ -101,31 +101,45 @@ export async function install(
     network: string
     owner: string
     target: Target
-    // Serves this one runtime at an address the operator already exposes over TLS.
-    direct?: { listen: { host: string; port: number }; url: string; origins: string[] }
+    // Serves this one runtime at an address the operator already exposes over TLS. `also` lists up
+    // to 4 more addresses that lead to the same port. A phone may come in through any of them.
+    direct?: {
+      listen: { host: string; port: number }
+      url: string
+      also?: string[]
+      origins: string[]
+    }
   }
 ): Promise<Installed> {
   const bundle = Buffer.from(runtimeBundle())
   const digest = createHash('sha256').update(bundle).digest('hex')
   const start = base(input.target.workspace)
+  let restart = false
   if (lastLine(await guest.run(start + probe + have, undefined, 30_000)) !== digest) {
     // Replacing the program restarts only the network side. Open terminals are separate processes.
     const upload = `set -eu
 cat > "$file.new"
 [ "$(sha256sum "$file.new" | cut -d' ' -f1)" = ${digest} ] || { rm -f "$file.new"; echo 'nodia-refused copy'; exit 0; }
-if [ -f "$file" ]; then "$node" "$file" stop ${input.target.workspace} >/dev/null 2>&1 || true; fi
+was=stopped
+if [ -f "$file" ]; then
+  if "$node" "$file" status ${input.target.workspace} 2>/dev/null | grep -q '"running":true'; then was=running; fi
+  "$node" "$file" stop ${input.target.workspace} >/dev/null 2>&1 || true
+fi
 mv -f "$file.new" "$file"
-echo ok`
-    lastLine(await guest.run(start + upload, bundle, 120_000))
+echo $was`
+    restart = lastLine(await guest.run(start + upload, bundle, 120_000)) === 'running'
   }
   const { network, owner, direct } = input
-  return command(
+  const installed = await command(
     guest,
     input.target,
     z.object({ node: key, seal: key, software: z.string().max(40) }),
     'enroll',
     { network, owner, target: input.target, direct }
   )
+  // What was running before the program was replaced runs again, with whatever was installed now.
+  if (restart) await command(guest, input.target, z.object({}), 'start')
+  return installed
 }
 // Writes a revision to disk, starts the supervised process if needed, and returns what is stored.
 export async function deliver(guest: Guest, target: Target, snapshot: Snapshot): Promise<Version> {

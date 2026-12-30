@@ -15,6 +15,8 @@ export type ServerOptions = CoreOptions & {
   trustProxy?: boolean
   // Simulates a network that blocks upgrades.
   websocket?: boolean
+  // How long one request may take to send its body.
+  bodyMs?: number
 }
 type Encoded = { t: string } | { b: string }
 type Session = {
@@ -27,26 +29,43 @@ type Session = {
   wake?: () => void
   resume?: () => void
   paused: boolean
+  // Requests that have not been answered yet, and those of them whose body is still arriving.
+  open: number
+  reading: Set<IncomingMessage>
 }
 
 const batchBytes = 512 * 1024
 const pollMs = 20_000
+// Before a connection has a role it has one hello to send, which with a full list of denials is
+// less than half of this. A poll or an ending says next to nothing.
+const helloBytes = 64 * 1024
+const wordBytes = 1024
+// A poll, a batch on its way, an ending, and one of them tried again.
+const openPerSession = 4
+// A sender gives up on its own request after this long.
+const bodyMs = 15_000
 
 export async function startRelay(options: ServerOptions) {
   const core = new RelayCore(options)
   const sessions = new Map<string, Session>()
   const starts = new Map<string, { tokens: number; at: number }>()
+  // Sessions that have ended, oldest first.
+  const ended: string[] = []
 
+  // An embedded server has somebody's proxy in front of it. What that says about a visitor is only
+  // ever used to share the room for strangers fairly, never to refuse anyone.
   function address(request: IncomingMessage) {
-    const forwarded = options.trustProxy && request.headers['x-forwarded-for']
+    const forwarded = (options.trustProxy || options.only) && request.headers['x-forwarded-for']
     return (
-      (typeof forwarded === 'string' && forwarded.split(',').at(-1)?.trim()) ||
+      (typeof forwarded === 'string' && forwarded.split(',').at(-1)?.trim().slice(0, 64)) ||
       request.socket.remoteAddress ||
       'unknown'
     )
   }
-  // One bucket per address for new connections, before any signature is checked.
+  // One bucket per address for new connections, before any signature is checked. Where every
+  // visitor may share one address that would lock the owner out, so the core's own pool decides.
   function admitted(from: string) {
+    if (options.only) return true
     const now = core.now()
     const bucket = starts.get(from) ?? { tokens: 60, at: now }
     bucket.tokens = Math.min(60, bucket.tokens + (now - bucket.at) / 1000)
@@ -62,13 +81,29 @@ export async function startRelay(options: ServerOptions) {
     if (response.destroyed || response.writableEnded) return
     response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
   }
-  async function body(request: IncomingMessage) {
+  // An answer that also lets go of the connection, and with it of a body that was not read to its
+  // end. Node would otherwise keep the socket and wait for the rest.
+  function refuse(response: ServerResponse, status: number) {
+    const { socket } = response
+    if (response.destroyed || response.writableEnded || response.headersSent)
+      return void socket?.destroy()
+    response.setHeader('connection', 'close')
+    response.once('finish', () => socket?.destroy())
+    reply(response, status)
+  }
+  async function body(request: IncomingMessage, most: number) {
     const chunks: Buffer[] = []
     let size = 0
-    for await (const chunk of request) {
-      size += chunk.length
-      if (size > 2 * batchBytes) throw new Error('Too large')
-      chunks.push(chunk)
+    // What trickles in is not waited for, however little memory it holds by itself.
+    const late = setTimeout(() => request.destroy(), options.bodyMs ?? bodyMs)
+    try {
+      for await (const chunk of request) {
+        size += chunk.length
+        if (size > most) throw new Error('Too large')
+        chunks.push(chunk)
+      }
+    } finally {
+      clearTimeout(late)
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
   }
@@ -81,7 +116,9 @@ export async function startRelay(options: ServerOptions) {
       sent: [],
       cursor: 0,
       queued: 0,
-      paused: false
+      paused: false,
+      open: 0,
+      reading: new Set()
     }
     const live = session as Session
     const connection = core.accept({
@@ -98,8 +135,12 @@ export async function startRelay(options: ServerOptions) {
       close: () => {
         live.resume?.()
         live.wake?.()
-        // Leave the last frames readable for one more poll.
+        // Nothing that was still being sent to this session is of any use now.
+        for (const request of live.reading) request.destroy()
+        // Leave the last frames readable for one more poll. Where nothing limits how fast strangers
+        // come and go, only the latest of them get that.
         setTimeout(() => sessions.delete(id), 5000).unref()
+        if (options.only && ended.push(id) > 256) sessions.delete(ended.shift()!)
       },
       buffered: () => live.queued,
       pause: (paused) => {
@@ -145,14 +186,23 @@ export async function startRelay(options: ServerOptions) {
   }
 
   async function post(path: string, request: IncomingMessage, response: ServerResponse) {
-    const data = await body(request)
     if (path === 'session') {
+      await body(request, wordBytes)
       if (!admitted(address(request))) return reply(response, 429)
       const session = begin(request)
       return session ? reply(response, 200, { session }) : reply(response, 503)
     }
+    // All of this before anything is read. Memory is held only for a session that is alive, for a
+    // few requests at a time, and for no more than its connection has earned.
     const session = sessions.get(request.headers.authorization?.replace(/^Bearer /, '') ?? '')
-    if (!session) return reply(response, 401)
+    if (!session) return refuse(response, 401)
+    if (session.connection.gone && path !== 'poll') return refuse(response, 410)
+    if (session.open >= openPerSession) return refuse(response, 429)
+    session.open++
+    response.once('close', () => session.open--)
+    const most = path !== 'send' ? wordBytes : session.connection.role ? 2 * batchBytes : helloBytes
+    session.reading.add(request)
+    const data = await body(request, most).finally(() => session.reading.delete(request))
     session.heard = core.now()
     if (path === 'poll') {
       const { cursor } = data
@@ -202,7 +252,7 @@ export async function startRelay(options: ServerOptions) {
     }
     const path = /^\/v1\/([a-z]{3,8})$/.exec(request.url ?? '')?.[1]
     if (request.method !== 'POST' || !path) return reply(response, 404)
-    post(path, request, response).catch(() => reply(response, 400))
+    post(path, request, response).catch(() => refuse(response, 400))
   })
   server.headersTimeout = 10_000
   server.requestTimeout = 30_000
@@ -214,7 +264,11 @@ export async function startRelay(options: ServerOptions) {
     handleProtocols: (offered) => (offered.has('nodia.relay.1') ? 'nodia.relay.1' : false)
   })
   server.on('upgrade', (request, socket, head) => {
-    const refuse = (status: string) => socket.end(`HTTP/1.1 ${status}\r\nconnection: close\r\n\r\n`)
+    // Node has let go of this socket by now. Without these two, a visitor who is turned away could
+    // end the process by hanging up, or keep it from stopping by never closing its own side.
+    socket.on('error', () => socket.destroy())
+    const refuse = (status: string) =>
+      socket.end(`HTTP/1.1 ${status}\r\nconnection: close\r\n\r\n`, () => socket.destroy())
     if (options.websocket === false) return refuse('426 Upgrade Required')
     if (request.url !== '/v1/connect') return refuse('404 Not Found')
     if (!allowed(request.headers.origin)) return refuse('403 Forbidden')
@@ -222,12 +276,16 @@ export async function startRelay(options: ServerOptions) {
     sockets.handleUpgrade(request, socket, head, (ws) => serve(ws, request))
   })
   function serve(ws: WebSocket, request: IncomingMessage) {
-    const connection = core.accept({
+    // First, because a socket that was turned away can still fail.
+    ws.on('error', () => connection?.end('disconnected'))
+    const connection: Connection | undefined = core.accept({
       send: (frame) => ws.send(frame),
       close: (reason) => {
         ws.close(4000, reason)
-        // A peer that ignores the close handshake does not keep its socket.
-        setTimeout(() => ws.terminate(), 2000).unref()
+        // A peer that ignores the close handshake does not keep its socket. At an embedded server,
+        // where nothing limits how fast strangers arrive, one that proved nothing hardly at all.
+        const stranger = options.only && !connection?.role
+        setTimeout(() => ws.terminate(), stranger ? 250 : 2000).unref()
       },
       buffered: () => ws.bufferedAmount,
       pause: (paused) => (paused ? ws.pause() : ws.resume()),
@@ -239,7 +297,6 @@ export async function startRelay(options: ServerOptions) {
       connection.receive(binary ? new Uint8Array(data as Buffer) : data.toString())
     )
     ws.on('close', () => connection.end('disconnected'))
-    ws.on('error', () => connection.end('disconnected'))
   }
 
   const sweep = setInterval(() => {

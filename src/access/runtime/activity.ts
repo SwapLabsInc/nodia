@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { connect, type Channel } from '../protocol/channel'
 import type { RelayLink } from '../protocol/relay-client'
+import type { Pipe } from '../protocol/pipe'
 import type { Params } from '../protocol/schema'
 import type { HostInfo } from './host'
 import type { LocalPeer } from '../local/peer'
@@ -26,7 +27,7 @@ export class ActivityReporter {
     private dir: string,
     private replica: Replica,
     private terminals: Terminals,
-    private link: () => RelayLink | undefined,
+    private links: () => RelayLink[],
     private intervals = activityIntervals
   ) {
     const path = join(dir, 'sequence')
@@ -93,10 +94,14 @@ export class ActivityReporter {
   private async flush() {
     if (!this.pending.size) return
     const key = this.replica.mine?.authority
-    const link = this.link()
-    if (!key || !link) return
+    if (!key) return
     if (!this.channel?.open) {
-      this.channel = await connect(await link.open(key), this.replica.me, {
+      // The authority is not at every address this runtime is registered at, and never at its own.
+      let pipe: Pipe | undefined
+      for (const link of this.links())
+        if ((pipe = await link.open(key).catch(() => undefined))) break
+      if (!pipe) return
+      this.channel = await connect(pipe, this.replica.me, {
         surface: 'authority',
         audience: key,
         network: this.replica.saved.network
