@@ -66,21 +66,33 @@ type Message = Record<string, unknown>
 type Sent = { state: 'started' | 'waiting' }
 type How = 'started' | 'halted' | 'refused' | 'lost'
 type Pending = { viewer: Viewer; id: unknown; ask: Ask; timer: NodeJS.Timeout }
+// Whose message it is, and until when that phone may open terminals here as far as is known.
+const sender = z.object({ by: z.string(), until: z.number() })
+type Sender = z.infer<typeof sender>
+// A message that the agent was given. `waited` when it had to wait for that first.
+type Handed = { text: string; waited?: Sender; doomed?: boolean }
 
 const startingMs = 30_000
+// A request and the agent's waiting belong together. Either may come this much before the other.
+const togetherMs = 2_000
 const mostStrikes = 5
 // One request is open and eight wait behind it.
 const mostAsks = 9
 const keptSends = 256
+const keptHanded = 16
 const adapterSays = new Set<unknown>(fromAdapter.options.map((option) => option.shape.do.value))
 // A test cannot wait as long as a person may.
 const within = (ms: number) => Math.min(ms, Number(process.env.NODIA_TEST_CHAT_MS ?? ms))
-const unsent = (how: How) =>
+const unsent = (how: Exclude<How, 'started'>) =>
   how === 'halted'
     ? new AccessFault('conflict', 'It was stopped at the computer and waits for input there')
     : how === 'refused'
       ? new AccessFault('invalid', 'This cannot be sent from here')
       : new AccessFault('unavailable', 'This may not have arrived')
+const takenBack = () => new AccessFault('not_found', 'This message was taken back')
+const notTaken = 'The agent did not take this message from a phone:'
+const notConfirmed =
+  'The agent was given this message from a phone and never said so. It may not have run:'
 
 // The conversation of the agent in one terminal: what its adapter reports is kept here, and phones
 // read it, send into it and answer its requests through the daemon. `typed` counts as a person's input.
@@ -92,15 +104,28 @@ function chatOf(spec: Launch, typed: () => void) {
   let status: ChatStatus = planned ? 'starting' : 'none'
   let why: ChatWhy | undefined = spec.chat ? spec.chat.why : 'agent'
   let turn: string | undefined
-  // The turn that a phone told to stop. Its end is then not somebody at the computer.
+  // The turn that was told to stop from here. Its end is then not somebody at the computer.
   let stopped: string | undefined
   let halted = false
-  // The one message that the adapter has and has not confirmed.
-  let out: { send: string; timer: NodeJS.Timeout; done: (how: How) => void } | undefined
-  // The waiting message, once it went out. Unconfirmed, it is never sent a second time.
-  let handed: string | undefined
+  // Who sent the message that waits.
+  let from: Sender | undefined
+  // The one message that the adapter was just given, until it says what became of it or time is up.
+  let out:
+    | { send: string; timer: NodeJS.Timeout; stated: boolean; confirm: PromiseWithResolvers<Sent> }
+    | undefined
+  // Every message that the agent has and has said nothing about. It may still begin.
+  const handed = new Map<string, Handed>()
+  // A message that was stopped before it began has begun. Its turn ends as soon as it has a name.
+  let abortBy = 0
+  // Whether a request belonged to the wait that is going on, whether a phone has answered one since
+  // the agent last went on, and when a wait ended that had no request.
+  let claimed = false
+  let answered = false
+  let unclaimed = 0
+  let apart: NodeJS.Timeout | undefined
   const readers = new Set<Viewer>()
   const asks: Pending[] = []
+  // What became of each message, for whoever sends it again after a lost reply.
   const sends = new Map<string, Promise<Sent>>()
 
   // Says only that there is something to read, and not again before it was read.
@@ -127,6 +152,19 @@ function chatOf(spec: Launch, typed: () => void) {
     pending.viewer.peer.close()
   }
   const settleAll = () => [...asks].forEach((pending) => settle(pending))
+  // A request without an agent that waits is given a moment, and so is the rest of them when the
+  // agent goes on: two were asked at once, or the wait is only now on its way.
+  function pair() {
+    if (status === 'waiting') claimed ||= asks.length > 0
+    if (status !== 'waiting' && asks.length)
+      apart ??= setTimeout(() => {
+        apart = undefined
+        settleAll()
+        flush()
+        changed()
+      }, within(togetherMs))
+    else apart = void clearTimeout(apart)
+  }
 
   function remember(send: string, reply: Promise<Sent>) {
     // Whoever asked has its own copy of a refusal. This one only waits for a repetition.
@@ -134,42 +172,75 @@ function chatOf(spec: Launch, typed: () => void) {
     sends.set(send, reply)
     if (sends.size > keptSends) sends.delete(sends.keys().next().value!)
   }
-  function submit(send: string, text: string, done: (how: How) => void = () => {}) {
-    const timer = setTimeout(() => sent(send, 'lost'), within(chatLimits.confirmMs))
-    out = { send, timer, done }
-    adapter!.peer.send({ chat: 'submit', send, text } satisfies ToAdapter)
+  const refused = (send: string, fault: AccessFault) => remember(send, Promise.reject(fault))
+  // The message that waits leaves its place, and whoever sends it again hears why.
+  function take(fault: AccessFault) {
+    const waiting = journal.waiting
+    journal.waiting = from = undefined
+    if (waiting) refused(waiting.send, fault)
+    return waiting
   }
-  // The agent would run a message that it queued itself right after a stop. So the message waits
-  // here, and goes out only to an agent that is idle and has confirmed everything before.
+  const note = (about: string, text: string) =>
+    journal.upsert({ kind: 'note', text: `${about}\n\n${text}` }, Date.now())
+  function abort(ending: string) {
+    stopped = ending
+    adapter?.peer.send({ chat: 'abort', turn: ending } satisfies ToAdapter)
+  }
+  function submit(send: string, text: string, waited?: Sender) {
+    const confirm = Promise.withResolvers<Sent>()
+    const timer = setTimeout(() => sent(send, 'lost'), within(chatLimits.confirmMs))
+    remember(send, confirm.promise)
+    handed.set(send, { text, waited })
+    if (handed.size > keptHanded) handed.delete(handed.keys().next().value!)
+    out = { send, timer, confirm, stated: false }
+    adapter!.peer.send({ chat: 'submit', send, text } satisfies ToAdapter)
+    return confirm.promise
+  }
+  // The agent would run a message that it queued itself right after a stop. So a message goes out
+  // only to an agent that is idle, asks nothing, and has said what became of the one before.
+  const free = () => status === 'idle' && !halted && !out && !asks.length && adapter !== undefined
   function flush() {
     const waiting = journal.waiting
-    if (!waiting || waiting.send === handed || out || halted || status !== 'idle' || !adapter)
-      return
-    handed = waiting.send
-    submit(waiting.send, waiting.text)
+    if (!waiting || !free()) return
+    const by = from
+    if (!by || by.until <= Date.now()) return void take(takenBack())
+    journal.waiting = from = undefined
+    void submit(waiting.send, waiting.text, by)
   }
+  // What the agent says became of a message, or `lost` when it has said nothing in time.
   function sent(send: string, how: How) {
-    if (!sends.has(send)) return
+    const given = handed.get(send)
+    if (!given) return
     const mine = out?.send === send ? out : undefined
     if (mine) {
       clearTimeout(mine.timer)
       out = undefined
     }
-    const waits = journal.waiting?.send === send
+    let fate: Sent | AccessFault = how === 'started' ? { state: 'started' } : unsent(how)
+    if (how !== 'lost') handed.delete(send)
     if (how === 'started') {
-      if (waits) journal.waiting = undefined
-      // Its turn has begun, whether or not the agent has said so yet.
-      if (status === 'idle') status = 'working'
-      halted = false
-      remember(send, Promise.resolve({ state: 'started' }))
-    } else if (how === 'halted') {
-      halted = true
-      if (waits) handed = undefined
-    } else if (how === 'refused' && waits) journal.waiting = undefined
-    mine?.done(how)
+      if (mine) halted = false
+      // Its turn has begun, unless the agent has said so itself since it was given the message.
+      if (mine && !mine.stated && status === 'idle') status = 'working'
+      // It was stopped before it began. Unless the turn that was stopped still runs, it has begun
+      // one of its own, which is known by now or will be in a moment.
+      if (given.doomed && turn !== undefined && turn !== stopped) abort(turn)
+      else if (given.doomed && turn === undefined) abortBy = Date.now() + within(togetherMs)
+    } else if (how === 'halted' && given.waited && !journal.waiting) {
+      // The agent has dropped it. It waits again, until the agent has worked.
+      journal.waiting = { send, text: given.text, at: Date.now() }
+      from = given.waited
+      fate = { state: 'waiting' }
+    } else if (given.waited) note(how === 'lost' ? notConfirmed : notTaken, given.text)
+    if (how === 'halted') halted = true
+    const reply = fate instanceof AccessFault ? Promise.reject<Sent>(fate) : Promise.resolve(fate)
+    remember(send, reply)
+    mine?.confirm.resolve(reply)
     flush()
     changed()
   }
+  // Nothing more will be heard about the message that was just given.
+  const giveUp = () => out && sent(out.send, 'lost')
 
   function hears(viewer: Viewer, { id: _id, ...message }: Message) {
     const parsed = fromAdapter.safeParse(message)
@@ -186,30 +257,44 @@ function chatOf(spec: Launch, typed: () => void) {
       viewer.chat = 'adapter'
       why = undefined
       if (said.session !== session) {
-        // Another conversation. Nothing that was meant for the one before reaches it.
-        const unconfirmed = out?.send
+        // Another conversation. Nothing that was meant for the one before reaches it, and what the
+        // agent says later about a message of the one before is not about this one.
         session = said.session
-        journal = new Journal('ch-' + hex(random(8)))
-        ;[status, turn, stopped, handed, halted] = ['idle', undefined, undefined, undefined, false]
+        take(new AccessFault('stale_target', 'This conversation is over'))
+        giveUp()
+        handed.clear()
         settleAll()
-        if (unconfirmed) sent(unconfirmed, 'lost')
+        journal = new Journal('ch-' + hex(random(8)))
+        ;[status, turn, stopped, halted] = ['idle', undefined, undefined, false]
+        ;[abortBy, unclaimed, claimed, answered] = [0, 0, false, false]
       }
     } else if (said.do === 'chat.entry') journal.upsert(said, Date.now())
     else if (said.do === 'chat.state') {
-      // Whatever it asked has been answered where it runs.
-      if (status === 'waiting' && said.status !== 'waiting') settleAll()
+      // Its own turn, as far as can be told: idle says nothing about a message that was just given.
+      if (out && said.status !== 'idle') out.stated = true
+      if (status === 'waiting' && said.status !== 'waiting') {
+        // It goes on because a phone answered, or else what it asked first has been answered where
+        // it runs. A wait that no request belonged to may have had one that is still on its way.
+        if (!answered && asks.length) settle(asks[0])
+        else if (!claimed) unclaimed = Date.now()
+        claimed = answered = false
+      }
       status = said.status
       turn = status === 'idle' ? undefined : (said.turn ?? turn)
       if (said.turn !== undefined && said.turn !== stopped) stopped = undefined
       if (status !== 'idle') halted = false
+      if (turn !== undefined && turn === said.turn && Date.now() < abortBy) abort(turn)
+      if (said.turn !== undefined) abortBy = 0
       flush()
     } else if (said.do === 'chat.ended') {
       settleAll()
       const ordered = stopped !== undefined && (said.turn ?? stopped) === stopped
       if (ordered) stopped = undefined
       else if (said.how === 'aborted') halted = true
+      if (said.turn === undefined || said.turn === turn) turn = undefined
       if (said.text) journal.upsert({ kind: 'note', text: said.text }, Date.now())
     } else sent(said.send, said.how)
+    pair()
     changed()
     return {}
   }
@@ -217,8 +302,18 @@ function chatOf(spec: Launch, typed: () => void) {
   // From the hook that waits. It is answered once, now or when the request is settled.
   function wants(viewer: Viewer, { id, ...message }: Message) {
     const parsed = request.safeParse(message)
+    // The hook of a wait that the computer has answered already comes too late.
+    const late = status !== 'waiting' && Date.now() - unclaimed < within(togetherMs)
+    if (late) unclaimed = 0
     // Without an adapter nobody here would learn that the computer has answered.
-    if (!parsed.success || viewer.chat || !adapter || status === 'ended' || asks.length >= mostAsks)
+    if (
+      !parsed.success ||
+      viewer.chat ||
+      late ||
+      !adapter ||
+      status === 'ended' ||
+      asks.length >= mostAsks
+    )
       return void viewer.peer.send({ answer: { is: 'none' }, re: id } satisfies Settled & Message)
     viewer.chat = 'ask'
     const pending: Pending = {
@@ -227,10 +322,13 @@ function chatOf(spec: Launch, typed: () => void) {
       ask: asked('as-' + hex(random(8)), parsed.data, Date.now()),
       timer: setTimeout(() => {
         settle(pending)
+        pair()
+        flush()
         changed()
       }, within(chatLimits.askMs))
     }
     asks.push(pending)
+    pair()
     changed()
   }
 
@@ -265,34 +363,30 @@ function chatOf(spec: Launch, typed: () => void) {
         const before = sends.get(p.send)
         if (before) return before.then((was) => ({ ...was, duplicate: true }))
         current(p)
+        const by = sender.parse(message)
         if (!adapter || status === 'ended')
           throw new AccessFault('unavailable', 'Nothing follows this conversation now')
         if (halted) throw unsent('halted')
         let reply: Promise<Sent>
-        if (status === 'idle' && !out && !journal.waiting) {
-          const sending = Promise.withResolvers<Sent>()
-          reply = sending.promise
-          submit(p.send, p.text, (how) =>
-            how === 'started' ? sending.resolve({ state: 'started' }) : sending.reject(unsent(how))
-          )
-        } else {
+        if (free() && !journal.waiting) reply = submit(p.send, p.text)
+        else {
           if (journal.waiting) throw new AccessFault('limit', 'One message is waiting already')
           journal.waiting = { send: p.send, text: p.text, at: Date.now() }
-          reply = Promise.resolve({ state: 'waiting' })
+          from = by
+          remember(p.send, (reply = Promise.resolve({ state: 'waiting' })))
         }
-        remember(p.send, reply)
         typed()
         changed()
         return reply.then((now) => ({ ...now, duplicate: false }))
       }
       case 'chat.unsend': {
         const p = current(params('chat.unsend', message))
-        const waiting = journal.waiting
-        if (waiting?.send !== p.send || out?.send === p.send)
+        // Only while it waits here. Whoever gets a text back sends it again.
+        if (journal.waiting?.send !== p.send)
           throw new AccessFault('not_found', 'This message has gone out')
-        journal.waiting = undefined
+        const { text } = take(takenBack())!
         changed()
-        return { text: waiting.text }
+        return { text }
       }
       case 'chat.answer': {
         const p = current(params('chat.answer', message))
@@ -301,7 +395,9 @@ function chatOf(spec: Launch, typed: () => void) {
         if (!open.ask.answerable || !fits(open.ask, p.answer))
           throw new AccessFault('invalid', 'This cannot be answered from here')
         settle(open, p.answer)
+        answered = true
         typed()
+        pair()
         changed()
         return {}
       }
@@ -310,13 +406,24 @@ function chatOf(spec: Launch, typed: () => void) {
         if (!adapter) throw new AccessFault('unavailable', 'Nothing follows this conversation now')
         // A turn that is over needs no stopping, and no later one was meant.
         if (p.turn !== turn) return {}
-        const waiting = journal.waiting
-        // Whoever stops the agent does not mean to start it again.
-        journal.waiting = undefined
-        stopped = turn
-        adapter.peer.send({ chat: 'abort', turn } satisfies ToAdapter)
+        // Whoever stops the agent does not mean to start it again: not with the message that
+        // waits, and not with one that the agent has already and may still begin.
+        const waiting = take(takenBack())
+        for (const given of handed.values()) given.doomed = true
+        abort(p.turn)
         changed()
         return { text: waiting?.text }
+      }
+      // From the daemon, when the directory changes and as time passes: until when each key may
+      // open terminals here. A message waits no longer than its sender may.
+      case 'chat.access': {
+        const may = z.record(z.string(), z.number()).parse(message.may)
+        if (!from) return {}
+        from.until = may[from.by] ?? 0
+        if (from.until > Date.now()) return {}
+        take(takenBack())
+        changed()
+        return {}
       }
     }
     throw new AccessFault('invalid')
@@ -334,22 +441,26 @@ function chatOf(spec: Launch, typed: () => void) {
         clearTimeout(pending.timer)
         asks.splice(asks.indexOf(pending), 1)
       }
-      if (viewer !== adapter) return pending && changed()
-      adapter = undefined
-      if (status === 'ended') return
-      // What reported the agent is gone, so nothing more is known of it.
-      status = 'idle'
-      why = 'stopped'
-      turn = undefined
-      settleAll()
-      if (out) sent(out.send, 'lost')
+      if (viewer === adapter) {
+        adapter = undefined
+        if (status === 'ended') return
+        // What reported the agent is gone, so nothing more is known of it.
+        status = 'idle'
+        why = 'stopped'
+        turn = undefined
+        settleAll()
+        giveUp()
+      } else if (!pending) return
+      pair()
+      flush()
       changed()
     },
     end() {
       ;[status, why, turn, halted] = ['ended', undefined, undefined, false]
-      journal.waiting = undefined
+      take(takenBack())
       settleAll()
-      if (out) sent(out.send, 'lost')
+      giveUp()
+      pair()
       changed()
     }
   }
