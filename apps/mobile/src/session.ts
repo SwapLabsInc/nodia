@@ -97,15 +97,18 @@ export class TerminalSession {
       stream,
       cursor: this.cursor
     })
+    // Left while the answer was on its way. Nobody else knows of this connection.
+    if (this.closed) return channel.close()
     if (gap && this.cursor !== undefined) this.listener.skipped()
     this.cursor = cursor
     ready = true
     this.channel = channel
     for (const [at, bytes] of early) receive(at, bytes)
+    const { size } = this
+    const wasMine = this.info.writer === 'you'
     this.learn(info)
     // The screen may have been turned, or its keyboard opened, while nobody was connected.
-    const { size } = this
-    if (size && (size.cols !== info.cols || size.rows !== info.rows)) this.resize(size)
+    if (size && wasMine && (size.cols !== info.cols || size.rows !== info.rows)) this.resize(size)
   }
   private learn(info: TerminalInfo) {
     const mine = this.info.writer !== 'you' && info.writer === 'you'

@@ -2855,12 +2855,17 @@ test('a terminal that this phone already types in gets its size with every conne
   } as const
   const sent: unknown[] = []
   let closed = () => {}
+  let hold: Promise<void> | undefined
+  let left = 0
+  let asked = 0
   const open = async () =>
     ({
       open: true,
       closed: new Promise<void>((resolve) => (closed = resolve)),
-      close: () => closed(),
+      close: () => (left++, closed()),
       call: async (method: string, params: object) => {
+        asked++
+        await hold
         if (method === 'terminal.resize') sent.push(params)
         return { cursor: 0, gap: false, info }
       }
@@ -2878,6 +2883,19 @@ test('a terminal that this phone already types in gets its size with every conne
   await running
   const { terminal, life } = info
   assert.deepEqual(sent[1], { terminal, life, cols: 40, rows: 30 })
+
+  // Left before the workspace has answered: its connection goes too, and nothing is sent there.
+  const slow = Promise.withResolvers<void>()
+  hold = slow.promise
+  left = asked = 0
+  const brief = new TerminalSession({} as never, info, open, listener)
+  brief.resize({ cols: 40, rows: 30 })
+  const opening = brief.run()
+  await eventually(() => asked === 1)
+  brief.close()
+  slow.resolve()
+  await opening
+  assert.deepEqual([left, sent.length], [1, 2])
 })
 
 test('the publishing build refuses an origin that the app would have to share', async (t) => {
