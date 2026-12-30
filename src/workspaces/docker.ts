@@ -81,6 +81,9 @@ at=\${at#unix://}
 if [ -S "$at" ] && ! { [ -r "$at" ] && [ -w "$at" ]; }; then echo denied; else echo stopped; fi`
 }
 
+export const control = (host: string) =>
+  `Whoever may use Docker on ${host} has full control of that machine.`
+
 function refusal(problem: string, host?: string) {
   const machine = host ?? 'this computer'
   const again = ', then run nodia up again.'
