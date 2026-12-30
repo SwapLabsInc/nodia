@@ -50,9 +50,9 @@ function away(): Setting {
 // Only Luxor knows which of its workspaces the key belongs to, and the choice was made for one of
 // them. A service that Nodia did not start cannot use it, so nothing is offered there.
 async function accelerated(key: string): Promise<Setting | undefined> {
-  const [workspace, hub] = await Promise.all([workspaceOf(key, 8000), hubState()])
+  if ((await hubState()) === 'external') return
+  const workspace = await workspaceOf(key, 8000)
   if (!workspace) throw new Fault('key')
-  if (hub === 'external') return
   const { enabled, revision } = acceleration(workspace)
   return {
     id: 'acceleration',

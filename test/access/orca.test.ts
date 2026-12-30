@@ -595,7 +595,7 @@ if (process.env.NODIA_ORCA_STANDIN) {
       assert(size.label && size.summary.includes(size.cpu))
 
     const made = await w.recipe('create', {
-      name: ' My\u0007 project\n' + 'x'.repeat(100),
+      name: ' My\u0007 project\n' + '🙂'.repeat(100),
       launch: { size: 'small', approval: launch.approval, awayMs: launch.awayMs },
       cwd: w.pc.project('demo')
     })
@@ -625,7 +625,8 @@ if (process.env.NODIA_ORCA_STANDIN) {
     const row = async () =>
       (await w.rpc({ method: 'workspace.list', known: true })).result.machines[0]
     const running = await row()
-    assert.equal(running.label, ('My project ' + 'x'.repeat(100)).slice(0, 80))
+    assert(running.label.startsWith('My project 🙂') && running.label.endsWith('🙂'))
+    assert(running.label.length > 70 && running.label.length <= 80 && running.label.isWellFormed())
     assert.equal(running.instanceId, userData.id)
     assert(running.sshCommand.includes(running.name) && running.stateLabel)
 

@@ -37,10 +37,14 @@ const lifecycle = z.object({
 const record = z.object({ id: z.string().min(1), workspaceId: z.string().min(1).optional() })
 
 // The name a person gave the workspace, as far as it can be shown: no control or direction
-// characters, one line, at most 80 characters.
+// characters, one line, and no longer than a label may be, without cutting a character in two.
 function cleaned(name: string | undefined) {
-  const text = [...(name ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, ' ').trim()]
-  return text.slice(0, 80).join('').trim() || undefined
+  let text = ''
+  for (const character of (name ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, ' ').trim()) {
+    if (text.length + character.length > 80) break
+    text += character
+  }
+  return text.trim() || undefined
 }
 
 async function input() {

@@ -380,8 +380,9 @@ async function costs(client: LuxorSandbox, items: Candidate[]) {
   return result
 }
 
-// The state in words. Only what the provider said is repeated as running or paused. A machine that
-// nothing on this computer manages is called unattached.
+// The state in words. Only what the provider said is repeated as running or paused. A machine
+// that this computer does not manage is called unattached, and one whose records disagree is
+// for a person to look at.
 function stateLabel(vm: Candidate, deadline?: number) {
   const minutes = deadline === undefined ? NaN : Math.ceil((deadline - Date.now()) / 60_000)
   const state: Partial<Record<string, string>> = {
@@ -395,7 +396,8 @@ function stateLabel(vm: Candidate, deadline?: number) {
     TERMINATED: 'Gone'
   }
   const known = state[vm.state ?? '']
-  if (known) return managed(vm) || !vm.state ? known : known + ', unattached'
+  if (known && managed(vm)) return known
+  if (known) return known + (vm.kind === 'conflict' ? ', needs review' : ', unattached')
   if (vm.kind === 'pending') return 'Starting'
   if (vm.kind === 'missing') return 'Not listed by Luxor'
   return vm.kind === 'conflict' ? 'Needs review' : 'Unknown'
