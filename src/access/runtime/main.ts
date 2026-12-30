@@ -41,10 +41,10 @@ while :; do
   if [ $delay -lt 60 ]; then delay=$((delay * 2)); fi
 done`
 
-async function start() {
-  const dir = directory(workspace())
+async function start(id = workspace()) {
+  const dir = directory(id)
   if (runningPid(join(dir, 'daemon.pid')) === undefined) {
-    spawn('/bin/sh', ['-c', supervisor, process.execPath, program, workspace()], {
+    spawn('/bin/sh', ['-c', supervisor, process.execPath, program, id], {
       cwd: dir,
       detached: true,
       stdio: 'ignore'
@@ -52,7 +52,7 @@ async function start() {
   }
   const until = Date.now() + 15_000
   while (Date.now() < until) {
-    const status = await ask({ do: 'status' }, workspace(), 3000).catch(() => undefined)
+    const status = await ask({ do: 'status' }, id, 3000).catch(() => undefined)
     if (status) return status
     await pause(100)
   }
@@ -69,12 +69,17 @@ async function main(): Promise<unknown> {
   switch (mode) {
     case 'enroll': {
       const input = JSON.parse(await text(process.stdin))
-      const path = join(directory(target.parse(input.target).workspace), 'identity.json')
+      const id = target.parse(input.target).workspace
+      const path = join(directory(id), 'identity.json')
       const before = existsSync(path) ? readFileSync(path, 'utf8') : undefined
       const result = await enroll(input)
-      // A process still using the previous binding ends here. Terminals live in their own processes.
-      if (before !== undefined && before !== readFileSync(path, 'utf8'))
-        await stop(input.target.workspace)
+      // A process still using the previous binding or address ends here, and one that was running
+      // comes back with the new one. Terminals live in their own processes.
+      if (before !== undefined && before !== readFileSync(path, 'utf8')) {
+        const running = runningPid(join(directory(id), 'daemon.pid')) !== undefined
+        await stop(id)
+        if (running) await start(id)
+      }
       return result
     }
     case 'apply': {

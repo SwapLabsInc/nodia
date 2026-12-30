@@ -733,3 +733,49 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   assert.deepEqual(await activity(), down)
   assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
 })
+
+test('reinstalling with another address, another name or none takes effect and ends no terminal', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const before = await w.phone(who)
+  const shell = await before.channel.call('terminal.create', { kind: 'shell', ...size })
+  await before.attach(shell)
+  await before.write(shell, 'echo pid=$$\n')
+  const [, pid] = await before.sees(/pid=(\d+)/)
+
+  const ticket = await w.net.ticket(who.me.key, 'device')
+  const input = { network: w.net.id, owner: w.net.owner.me.key, target: node.target }
+  const port = await freePort()
+  const moved = `http://127.0.0.1:${port}/`
+  const answer = (url: string, name: string) =>
+    knock(url, who.me, ticket, name).catch(() => undefined)
+  const again = await install(node.guest, {
+    ...input,
+    direct: {
+      listen: { host: '127.0.0.1', port },
+      url: 'https://two.example/',
+      origins: ['https://app.example/']
+    }
+  })
+  assert.equal(again.node, node.me.key)
+  // Nothing was delivered again. The runtime answers where it was told to, by the names it has now.
+  assert.equal(await eventually(() => answer(moved, 'two.example')), 'welcome')
+  assert.equal(await answer(moved, `127.0.0.1:${port}`), 'welcome')
+  assert.equal(await answer(moved, new URL(node.url).host), 'unauthorized')
+  assert.equal(await answer(node.url, new URL(node.url).host), undefined)
+  const after = new Phone(who)
+  t.after(() => after.close())
+  await reached(() => after.connect({ url: moved, ticket }, node.me.key, node.target))
+  const [listed] = await after.channel.call('terminal.list', {})
+  assert.equal(listed.life, shell.life)
+  await after.attach(listed)
+  await after.write(listed, 'echo again=$$\n')
+  assert.equal((await after.sees(/again=(\d+)/))[1], pid)
+
+  await install(node.guest, input)
+  await eventually(async () => (await answer(moved, `127.0.0.1:${port}`)) === undefined)
+  assert.equal((await status(node.guest, node.target)).running, true)
+  process.kill(Number(pid), 0)
+})
