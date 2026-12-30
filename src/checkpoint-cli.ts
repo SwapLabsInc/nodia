@@ -4,7 +4,6 @@ import { z } from 'zod'
 import { scheduleSync } from './access/owner/schedule'
 import { catalogs, readCatalog, restoreName } from './checkpoints'
 import { refSchema } from './contract'
-import { Fault } from './errors'
 import { localHub } from './hub'
 import { machineFor, workspaceId } from './identity'
 import { resources } from './policy'
@@ -248,20 +247,7 @@ export async function checkpointCli(args: string[], workspace: Workspace): Promi
     const [boxId, sandboxId] = from.split('.')
     const expected = { boxId, sandboxId }
     const result = restored.parse(
-      await workspace({ mode: 'restore', name: logical, expected, ref, operationId, size }).catch(
-        (error) => {
-          if (!(error instanceof Fault) || error.code !== 'pending') throw error
-          // Repeating cannot help here, and must not: the first attempt may have a VM already.
-          throw new Error(
-            [
-              'It is not known whether a VM was started for this restore. Look for',
-              restoreName(logical, ref, operationId),
-              'in AgentBox and in nodia fleet first. This command will not start another one.',
-              'Add --again to start one anyway.'
-            ].join(' ')
-          )
-        }
-      )
+      await workspace({ mode: 'restore', name: logical, expected, ref, operationId, size })
     )
     const current = entry && lookup(entry.name)
     if (current?.workspaceId === id && current.target.provider === 'luxor')

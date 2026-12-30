@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { id, isNodiaName, localHub } from './hub'
 import { arm, exclusive, readLease, resources, saveState } from './policy'
-import { fleet } from './fleet'
+import { fleet, launched } from './fleet'
 import { ensureGitRelay } from './git-relay'
 import { prepare, proxy, withSession } from './ssh'
 import { report } from './launch'
@@ -219,8 +219,31 @@ async function instance(
   if (mode === 'create' || mode === 'destroy') mkdirSync(root, { recursive: true, mode: 0o700 })
   if (mode === 'create') {
     return exclusive(dir, async () => {
-      if (existsSync(dir))
-        throw new Fault('pending', 'Workspace already exists. Check its inventory.')
+      if (existsSync(dir)) {
+        const again = 'then run the same command again.'
+        if (!unsettled())
+          throw new Fault(
+            'pending',
+            restore
+              ? `An earlier attempt left ${name} behind. nodia fleet lists it. Destroy it, ${again}`
+              : 'Workspace already exists. Check its inventory.'
+          )
+        // Nobody learned whether that submission started a VM. Look for it before another try.
+        const there = await launched(name).catch(() => undefined)
+        if (there)
+          throw new Fault(
+            'pending',
+            `An earlier attempt started a VM named ${name} and never attached it. ` +
+              `Destroy it in AgentBox, ${again}`
+          )
+        if (there === undefined)
+          throw new Fault(
+            'pending',
+            `It is still not known whether an earlier attempt started a VM named ${name}: ` +
+              'AgentBox or the provider did not answer. Run the same command again when they do.'
+          )
+        rmSync(dir, { recursive: true, force: true })
+      }
       credentials()
       // Read before anything is started. A VM that cannot be bounded must not come to exist.
       const away = awayMs()
@@ -304,12 +327,26 @@ async function instance(
         if (fast && fast !== 1) schedule(name, fast, sandboxId)
         return { ...ready(boxId, sandboxId), accessScope }
       } catch (error) {
-        if (!jobId)
+        if (!jobId) {
+          // A hub that answered "no" has started nothing, so nothing is left to look for. Its
+          // answer is recognised by the words that `localHub` gives a 4xx reply.
+          if (
+            error instanceof Fault &&
+            error.code === 'hub' &&
+            / HTTP 4\d\d\./.test(error.message)
+          ) {
+            rmSync(dir, { recursive: true, force: true })
+            throw new Fault(
+              'hub',
+              error.message + ' Nothing was started, so the same command can be run again.'
+            )
+          }
           throw new Fault(
             'pending',
-            `Submission status unknown. Check AgentBox for ${name} before retrying.`
+            `It is not known whether a VM named ${name} was started. Run the same command ` +
+              'again: it looks for that VM before it starts another.'
           )
-        else if (boxId) {
+        } else if (boxId) {
           if (!verifiedSandbox || (await hub.box(boxId)) !== verifiedSandbox)
             throw new Fault('stale_instance')
           await hub.action(boxId, 'destroy')
@@ -318,6 +355,16 @@ async function instance(
         throw error
       }
     })
+  }
+
+  // A record of a submission whose outcome nobody learned: no job, no box, only when it was sent.
+  function unsettled() {
+    try {
+      const saved = JSON.parse(readFileSync(state, 'utf8'))
+      return Number.isFinite(saved.pendingAt) && !saved.jobId && !saved.boxId && !saved.sandboxId
+    } catch {
+      return false
+    }
   }
 
   async function cancelJob(jobId: string) {

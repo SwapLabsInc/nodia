@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import http2 from 'node:http2'
@@ -32,9 +33,20 @@ if (process.env.NODIA_STANDIN_CLOUD) {
     ['rm -rf -- "/var/tmp/$1"', ''],
     ['agentbox-git', '']
   ]
+  const cloud = (): Record<string, { state: string; name: string }> =>
+    JSON.parse(readFileSync(process.env.NODIA_STANDIN_CLOUD!, 'utf8'))
   Object.assign(LuxorSandbox.prototype as object, {
+    async list() {
+      note('list')
+      return Object.entries(cloud()).map(([id, { state, name }]) => ({
+        id,
+        state,
+        metadata: { agentbox: 'true', 'agentbox.name': name },
+        release() {}
+      }))
+    },
     async get(id: string) {
-      const state = JSON.parse(readFileSync(process.env.NODIA_STANDIN_CLOUD!, 'utf8'))[id]
+      const { state } = cloud()[id] ?? {}
       if (!state) throw new Error('No such VM')
       note('get ' + id)
       const view = {
@@ -74,6 +86,16 @@ if (process.env.NODIA_STANDIN_CLOUD) {
   async function setup(t: TestContext) {
     const pc = computer()
     t.after(() => pc.close())
+    // The real command line dials the provider as soon as it has any token. Nothing here may.
+    const guard = join(pc.root, 'offline.cjs')
+    writeFileSync(
+      guard,
+      `for (const name of ['http2', 'tls'])
+  require('node:' + name).connect = () => {
+    throw new Error('A test tried to reach the network')
+  }`
+    )
+    pc.env.NODE_OPTIONS = '--require ' + guard
     const cloud = join(pc.root, 'cloud.json')
     const log = join(pc.root, 'sdk.log')
     const boxes: Box[] = []
@@ -81,11 +103,18 @@ if (process.env.NODIA_STANDIN_CLOUD) {
     const projects: string[] = []
     const requests: string[] = []
     const submitted: { name: string; snapshot?: string }[] = []
-    const control = { loseNextSubmission: false }
+    // What the hub does with the next submission, and whether it can list what it has.
+    const control = {
+      next: 'accept' as 'accept' | 'refuse' | 'drop' | 'start and drop',
+      lists: true
+    }
+    let made = 0
     const publish = () =>
       writeFileSync(
         cloud,
-        JSON.stringify(Object.fromEntries(boxes.map((b) => [b.sandboxId, b.state])))
+        JSON.stringify(
+          Object.fromEntries(boxes.map((b) => [b.sandboxId, { state: b.state, name: b.name }]))
+        )
       )
     const hub = createServer(async (request, response) => {
       const url = new URL(request.url!, 'http://hub')
@@ -122,12 +151,17 @@ if (process.env.NODIA_STANDIN_CLOUD) {
       }
       if (kind !== 'boxes') return reply({}, 404)
       if (request.method === 'GET') {
+        if (!id && !control.lists) return reply({}, 500)
         if (!id) return reply({ boxes: boxes.map((b) => ({ ...b, provider: 'tenki' })) })
         return box ? reply({ ...box, provider: 'tenki' }) : reply({}, 404)
       }
       if (!id) {
+        const how = control.next
+        control.next = 'accept'
+        if (how === 'refuse') return reply({ error: 'No capacity' }, 400)
+        if (how === 'drop') return void request.socket.destroy()
         // A new VM. It exists from here on, whether or not the caller ever hears about it.
-        const n = boxes.length + 1
+        const n = ++made
         const projectRoot = projects[Number(body.projectId.slice(1))]
         boxes.push({
           id: 'box' + n,
@@ -138,10 +172,7 @@ if (process.env.NODIA_STANDIN_CLOUD) {
         })
         submitted.push({ name: body.name, snapshot: body.opts.snapshot })
         publish()
-        if (control.loseNextSubmission) {
-          control.loseNextSubmission = false
-          return void request.socket.destroy()
-        }
+        if (how === 'start and drop') return void request.socket.destroy()
         return reply({ jobId: 'job' + n })
       }
       if (!box) return reply({}, 404)
@@ -180,23 +211,31 @@ if (process.env.NODIA_STANDIN_CLOUD) {
         hub.close()
       },
       // A VM that already exists, as Orca or `nodia up` would have left it.
-      vm(letter: string, projectRoot: string) {
-        const n = boxes.length + 1
-        const name = 'nodia-' + letter.repeat(24)
-        boxes.push({ id: 'box' + n, sandboxId: 'sb' + n, name, projectRoot, state: 'RUNNING' })
+      vm(letter: string, projectRoot: string, at = Date.now() + 600_000) {
+        const n = ++made
+        const name = 'nodia-' + letter.padEnd(24, letter)
+        const box = { id: 'box' + n, sandboxId: 'sb' + n, name, projectRoot, state: 'RUNNING' }
+        boxes.push(box)
         publish()
         mkdirSync(join(pc.home, '.nodia', name), { recursive: true })
-        const at = Date.now() + 600_000
         writeFileSync(
           join(pc.home, '.nodia', name, 'state.json'),
           JSON.stringify({ boxId: 'box' + n, sandboxId: 'sb' + n, limitAt: at, idleAt: at })
         )
-        return { workspace: 'ws-' + letter.repeat(24), box: boxes[n - 1] }
+        return { workspace: 'ws-' + name.slice(6), box, state: join(pc.home, '.nodia', name) }
       },
-      async nodia(args: string[], cwd = pc.home) {
+      // The person destroys a VM where the hub shows it.
+      remove(name: string) {
+        boxes.splice(0, boxes.length, ...boxes.filter((b) => b.name !== name))
+        publish()
+      },
+      nodia(args: string[], cwd = pc.home) {
+        return this.run(['checkpoint', ...args], cwd)
+      },
+      async run(args: string[], cwd = pc.home) {
         const child = spawn(
           process.execPath,
-          ['--enable-source-maps', fileURLToPath(import.meta.url), 'checkpoint', ...args],
+          ['--enable-source-maps', fileURLToPath(import.meta.url), ...args],
           { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }
         )
         let stdout = ''
@@ -335,38 +374,66 @@ if (process.env.NODIA_STANDIN_CLOUD) {
     assert.equal((await w.nodia(['constructor', one.ref], project)).code, 1)
     assert.equal(w.submitted.length, 0)
 
-    // The hub starts the VM and its reply is lost. Asking again must not start another.
-    w.control.loseNextSubmission = true
-    assert.equal((await restore(one)).code, 1)
-    assert.equal((await restore(one)).code, 1)
-    assert.equal(w.submitted.length, 1)
+    const attempts = () => w.requests.filter((r) => r === 'POST /api/v1/boxes').length
 
-    // Having looked, the person asks for another one. That answer never reaches them either.
-    const done = await restore(one, '--again')
+    // The hub says no. Nothing was started, so nothing stands in the way of the same command, not
+    // even a hub that cannot list its VMs just then.
+    w.control.next = 'refuse'
+    assert.equal((await restore(one)).code, 1)
+    // That next request is lost before the hub starts anything. The run after it looks, finds
+    // nothing and tries again: this time the VM is started and only the reply is lost.
+    Object.assign(w.control, { next: 'drop', lists: false })
+    assert.equal((await restore(one)).code, 1)
+    assert.equal(attempts(), 2)
+    w.control.lists = true
+    w.control.next = 'start and drop'
+    assert.equal((await restore(one)).code, 1)
+    assert.deepEqual([attempts(), w.submitted.length], [3, 1])
+
+    // Now there is a VM, and no run starts another: not while it is there, and not while the hub
+    // cannot say whether it is. Each time the person is told which VM this is about.
+    const found = await restore(one)
+    w.control.lists = false
+    const blind = await restore(one)
+    w.control.lists = true
+    for (const refused of [found, blind]) {
+      assert.equal(refused.code, 1)
+      assert(refused.stderr.includes(w.submitted[0].name))
+    }
+    assert.notEqual(found.stderr, blind.stderr)
+    assert.equal(attempts(), 3)
+
+    // The person destroys that VM. The same command, a fifth time, is the one that works, and its
+    // answer is lost as well.
+    w.remove(w.submitted[0].name)
+    const done = await restore(one)
     assert.equal(done.code, 0)
     const made = done.json()
     assert.deepEqual(
       [made.instanceId, made.previousInstance, made.started],
       ['box3.sb3', 'box1.sb1', true]
     )
-    const repeated = await restore(one, '--again')
+    const repeated = await restore(one)
     assert.equal(repeated.code, 0)
     assert.deepEqual(repeated.json(), { ...made, started: false })
     // The same words still mean the same VM after it sat idle and was paused.
-    w.boxes[2].state = 'PAUSED'
+    w.boxes.find((b) => b.id === 'box3')!.state = 'PAUSED'
     w.publish()
-    assert.deepEqual((await restore(one, '--again')).json(), repeated.json())
-    assert.equal(w.submitted.length, 2)
+    assert.deepEqual((await restore(one)).json(), repeated.json())
+    assert.equal(attempts(), 4)
 
-    // Another checkpoint is another request. It replaces the VM that is current and paused now.
-    const next = await restore(two)
+    // Only --again asks for another VM from the same checkpoint.
+    const next = await restore(one, '--again')
     assert.equal(next.code, 0)
-    assert.equal(next.json().previousInstance, 'box3.sb3')
+    assert.deepEqual(
+      [next.json().instanceId, next.json().previousInstance, next.json().started],
+      ['box4.sb4', 'box3.sb3', true]
+    )
     assert.deepEqual(
       w.submitted.map((s) => s.snapshot),
-      [one.ref, one.ref, two.ref]
+      [one.ref, one.ref, one.ref]
     )
-    assert.equal(new Set(w.submitted.map((s) => s.name)).size, 3)
+    assert.equal(new Set(w.submitted.map((s) => s.name)).size, 2)
 
     // Nothing ever touched a VM that was replaced, and everything else names the newest one.
     assert.equal(w.requests.filter((r) => /box[13]\/(pause|resume|destroy)/.test(r)).length, 0)
@@ -375,5 +442,18 @@ if (process.env.NODIA_STANDIN_CLOUD) {
       'box4.sb4'
     )
     await eventually(() => w.sdk().includes('sync'))
+  })
+
+  test('a person who resumes a VM that ran past its window starts a new one', async (t) => {
+    const w = await setup(t)
+    // `nodia resume old` means the machine that is named after the hash of "old". Its window ran
+    // out a minute ago and the provider, with a longer deadline, has kept it running.
+    const hash = createHash('sha256').update('old').digest('hex').slice(0, 24)
+    const { state } = w.vm(hash, w.pc.project('demo'), Date.now() - 60_000)
+    const resumed = await w.run(['resume', 'old', '--expect', 'box1.sb1'])
+    assert.equal(resumed.code, 0, resumed.stderr)
+    const lease = JSON.parse(readFileSync(join(state, 'state.json'), 'utf8'))
+    assert(lease.limitAt > Date.now() + 3 * 60 * 60_000)
+    assert.equal(w.requests.filter((r) => r.endsWith('/resume')).length, 0)
   })
 }

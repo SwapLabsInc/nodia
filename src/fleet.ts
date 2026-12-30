@@ -455,6 +455,18 @@ async function renew(client: LuxorSandbox, req: Request) {
   return { pending: [...pending], renewed, failures, seen }
 }
 
+// Whether the hub or the provider knows anything by this name: a job in flight, a box, a VM.
+// Throws when either of them cannot say.
+export async function launched(name: string) {
+  const client = provider()
+  try {
+    const found = (await reconcile(client)).filter((vm) => vm.name === name)
+    return found.some((vm) => vm.kind !== 'pending' || vm.boxId || vm.sandboxId || vm.jobId)
+  } finally {
+    client.close()
+  }
+}
+
 export async function activity(active: string[]) {
   const client = provider()
   try {
