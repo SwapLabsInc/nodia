@@ -1,5 +1,15 @@
+import { randomInt } from 'node:crypto'
 import { z } from 'zod'
-import { attempt, checkout, execute, ssh, word, type Command, type Provider } from './provider'
+import {
+  attempt,
+  checkout,
+  execute,
+  settled,
+  ssh,
+  word,
+  type Command,
+  type Provider
+} from './provider'
 
 // Where `docker` runs: on this computer, or on a machine reached over SSH.
 export type Engine = {
@@ -70,12 +80,22 @@ export function dockerTarget(engine: Engine = here): { socket: string } {
 }
 
 const label = 'io.swaplabs.nodia.workspace'
-const format = `{"id":{{json .Id}},"state":{{json .State.Status}},"labels":{{json .Config.Labels}}}`
+const reserved = 'io.swaplabs.nodia.access-port'
+const format = `{"id":{{json .Id}},"state":{{json .State.Status}},"labels":{{json .Config.Labels}},"ports":{{json .HostConfig.PortBindings}}}`
 const facts = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/),
   state: z.string(),
-  labels: z.record(z.string(), z.string()).nullable()
+  labels: z.record(z.string(), z.string()).nullable(),
+  ports: z
+    .record(z.string(), z.array(z.object({ HostIp: z.string(), HostPort: z.string() })).nullable())
+    .nullable()
 })
+
+// After a restart nobody may be there to start phone access again, so the container does it itself.
+const main = `for dir in "$HOME"/.nodia-runtime/ws-*; do
+  [ -f "$dir/runtime.cjs" ] && node "$dir/runtime.cjs" start "\${dir##*/}" >/dev/null 2>&1
+done
+while :; do sleep 3600; done`
 
 export function container(engine: Engine, target: Place, id: string): Provider {
   const name = 'nodia-' + id
@@ -101,42 +121,68 @@ export function container(engine: Engine, target: Place, id: string): Provider {
   }
   return {
     seed: 'git',
-    async create({ workspace, ports }, seed) {
+    async create({ workspace, ports = [] }, seed) {
       const image = workspace?.image ?? 'node:24-bookworm'
-      const key = execute(
-        cmd(
-          'create',
-          '--label',
-          label + '=' + id,
-          '--name',
-          name,
-          '--init',
-          '--workdir',
-          '/workspace',
-          '--security-opt',
-          'no-new-privileges',
-          '--cap-drop',
-          'ALL',
-          '--pids-limit',
-          '512',
-          '--cpus',
-          String(workspace?.cpu ?? 2),
-          '--memory',
-          (workspace?.memory ?? '4GB').slice(0, -1).toLowerCase(),
-          ...(ports ?? []).flatMap((p) => ['--publish', `127.0.0.1:${p}:${p}`]),
-          '--entrypoint',
-          '/bin/sh',
-          image,
-          '-c',
-          'while :; do sleep 3600; done'
-        ),
-        { timeout: 600000 }
-      ).text
-      if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Cannot verify Docker container ID.')
-      target.container = key
-      inspect()
-      run('start', key)
-      execute(cmd('exec', '-i', key, '/bin/sh', '-c', checkout), { input: seed })
+      const tried = new Set(ports)
+      for (let left = 5; ; left--) {
+        // A phone's address contains this number, so Docker may not pick another after a restart.
+        let access = 20000 + randomInt(10000)
+        while (tried.has(access)) access = 20000 + randomInt(10000)
+        tried.add(access)
+        const key = execute(
+          cmd(
+            'create',
+            '--label',
+            label + '=' + id,
+            '--label',
+            reserved + '=' + access,
+            '--name',
+            name,
+            '--init',
+            '--workdir',
+            '/workspace',
+            '--security-opt',
+            'no-new-privileges',
+            '--cap-drop',
+            'ALL',
+            '--pids-limit',
+            '512',
+            '--cpus',
+            String(workspace?.cpu ?? 2),
+            '--memory',
+            (workspace?.memory ?? '4GB').slice(0, -1).toLowerCase(),
+            ...[...ports, access].flatMap((p) => ['--publish', `127.0.0.1:${p}:${p}`]),
+            // The owner's computer may be off when the machine comes back.
+            ...(engine.host ? ['--restart', 'unless-stopped'] : []),
+            '--entrypoint',
+            '/bin/sh',
+            image,
+            '-c',
+            main
+          ),
+          { timeout: 600000 }
+        ).text
+        if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Cannot verify Docker container ID.')
+        target.container = key
+        inspect()
+        const start = cmd('start', key)
+        const started = attempt(start)
+        // Docker finds out that a port is taken only when the container starts.
+        const taken =
+          started.status !== 0 &&
+          new RegExp(`127\\.0\\.0\\.1:${access}(?!\\d)`).test(started.stderr ?? '')
+        if (!taken) {
+          settled(start, started)
+          break
+        }
+        run('rm', '--force', '--volumes', key)
+        delete target.container
+        if (left === 1)
+          throw new Error(
+            'Five ports in a row were taken. Run nodia destroy --confirm, then nodia up again.'
+          )
+      }
+      execute(cmd('exec', '-i', target.container, '/bin/sh', '-c', checkout), { input: seed })
     },
     async command(script, tty = script === undefined) {
       const { id: key, state } = inspect()
@@ -153,6 +199,26 @@ export function container(engine: Engine, target: Place, id: string): Provider {
         ],
         terminal
       )
+    },
+    async host(script) {
+      inspect()
+      return engine.shell(script)
+    },
+    async port() {
+      const { labels, ports } = inspect()
+      const text = labels?.[reserved]
+      if (text === undefined) return undefined
+      const published = ports?.[text + '/tcp']
+      if (
+        !/^[1-9]\d{3,4}$/.test(text) ||
+        published?.length !== 1 ||
+        published[0].HostIp !== '127.0.0.1' ||
+        published[0].HostPort !== text
+      )
+        throw new Error(
+          'The port this workspace reserved for phone access is not published. Destroy it and run nodia up again.'
+        )
+      return Number(text)
     },
     async pause() {
       const { id: key, state } = inspect()

@@ -171,6 +171,19 @@ export function guestCommand(name: string, expected: string, script: string) {
   return locked(name, async () => backend(selected(name, expected)).command(script))
 }
 
+// Runs on the machine that holds the workspace's container, after the same identity check.
+export function hostCommand(name: string, expected: string, script: string) {
+  return locked(name, async () => {
+    const provider = backend(selected(name, expected))
+    return (provider.host ?? provider.command)(script)
+  })
+}
+
+// The loopback port a new container reserves for phone access, checked against what is published.
+export function accessPort(name: string, expected: string) {
+  return locked(name, async () => backend(selected(name, expected)).port?.())
+}
+
 export async function runInteractive(
   named: string | undefined,
   script: (workspace: string, quote: (word: string) => string) => string

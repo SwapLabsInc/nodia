@@ -17,6 +17,10 @@ export type Provider = {
   create: (manifest: Manifest, seed?: number) => Promise<void>
   // `tty` gives a script the terminal that a plain shell gets.
   command: (script?: string, tty?: boolean) => Promise<Command>
+  // Runs on the machine that holds a container. Without a container the workspace is that machine.
+  host?: (script: string) => Promise<Command>
+  // The loopback port reserved for phone access, where the workspace has one.
+  port?: () => Promise<number | undefined>
   pause?: () => Promise<void>
   resume?: () => Promise<void>
   destroy: () => Promise<void>
