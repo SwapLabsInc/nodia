@@ -171,8 +171,9 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
   return locked('publish', async () => {
     const now = Date.now()
     const before = read()
-    // Before the first phone, the workspace it will be paired through needs a directory to start.
-    if (!before.enabled && !before.pairings?.length) return
+    // Before the first phone only the workspace it will be paired through needs a directory, to
+    // start with. Nothing else is signed for a network that nobody is in yet.
+    if (!before.enabled && !before.pairings?.some((p) => p.workspace)) return
     const { nodes, rows, tombstones, authority, revoked, relay, cold } = before
     const people = before.devices.map(({ until: _until, ...d }) => d)
     const { owner, routing } = await ownerKeys()
@@ -549,7 +550,8 @@ export async function sync(options: SyncOptions = {}) {
       await change((s) => reconcile(s, found))
       const snapshot = await publish(options.force)
       if (snapshot) await distribute(snapshot, guests)
-      if (snapshot) await delegate(found, guests)
+      // Leases change hands only once somebody is paired, as they did before invitations published.
+      if (snapshot && read().enabled) await delegate(found, guests)
       await vacate(found)
       const state = await change((s) => settleRevocations(s))
       return { enrollment: enrollmentOf(state, found), replication: replication(state) }
