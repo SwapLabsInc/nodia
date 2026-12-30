@@ -14,9 +14,26 @@ import {
 } from './provider'
 
 // A session over SSH that is not a terminal often has a shorter PATH than a terminal there, on a
-// Mac above all. These places are looked in after the session's own.
+// Mac above all. These places are looked in when the session's own has no docker.
 const places = ['/usr/local/bin', '/opt/homebrew/bin', '$HOME/.docker/bin', '/usr/bin']
-const usual = `PATH="$PATH:${places.join(':')}"\n`
+const each = places.map((p) => `"${p}"`).join(' ')
+// On a machine that others use too, a docker that one of them put there, or can replace, would run
+// as this account. So one is taken from outside the PATH only when it and its folder belong to root
+// or to the account itself and nobody else may write to them, which is asked again every time.
+const usual = `if ! command -v docker >/dev/null 2>&1; then
+  nodia_own() {
+    set -- $(ls -ldnL "$1" 2>/dev/null)
+    case "$1" in ?????w*|????????w*) return 1;; esac
+    [ "$3" = 0 ] || [ "$3" = "$(id -u)" ]
+  }
+  for place in ${each}; do
+    if [ -x "$place/docker" ] && nodia_own "$place" && nodia_own "$place/docker"; then
+      PATH="$PATH:$place"
+      break
+    fi
+  done
+fi
+`
 
 // Where `docker` runs: on this computer, or on a machine reached over SSH.
 export type Engine = {
@@ -24,13 +41,18 @@ export type Engine = {
   // Goes in front of a script, so that it finds `docker` where the session's PATH does not reach.
   path: string
   docker: (args: string[], terminal?: boolean) => Command
-  // A script on the machine that has the engine, outside every container.
-  shell: (script: string, terminal?: boolean) => Command
+  // A script on the machine that has the engine, outside every container. It finds `words` in
+  // "$1" and after. On this computer they are arguments of their own, which no quoting makes
+  // longer: one argument has a limit, and a quote inside quotes takes four times its room.
+  shell: (script: string, terminal?: boolean, words?: string[]) => Command
 }
 export const here: Engine = {
   path: '',
   docker: (args) => ({ program: 'docker', args }),
-  shell: (script) => ({ program: '/bin/sh', args: ['-c', script] })
+  shell: (script, _terminal, words = []) => ({
+    program: '/bin/sh',
+    args: ['-c', script, 'sh', ...words]
+  })
 }
 // `docker --host ssh://` would connect with options of its own. Ours have to apply.
 export const there = (host: string): Engine => ({
@@ -38,7 +60,8 @@ export const there = (host: string): Engine => ({
   path: usual,
   docker: (args, terminal) =>
     ssh(host, usual + 'exec docker ' + args.map(word).join(' '), terminal),
-  shell: (script, terminal) => ssh(host, script, terminal)
+  shell: (script, terminal, words = []) =>
+    ssh(host, (words.length ? `set -- ${words.map(word).join(' ')}\n` : '') + script, terminal)
 })
 
 export type Place = { socket: string; container?: string }
@@ -54,9 +77,11 @@ function probe(engine: Engine) {
     : `at=$(docker context inspect --format '{{.Endpoints.docker.Host}}'${
         context ? ' -- ' + word(context) : ''
       } 2>/dev/null) || at=`
-  // Something called docker that cannot be run is not the same as no Docker at all.
+  // Something called docker that cannot be run, or that was not taken because another account has
+  // a hand in it, is not the same as no Docker at all.
   const broken = engine.path
-    ? `  for place in ${places.map((p) => `"${p}"`).join(' ')}; do
+    ? `  for place in ${each}; do
+    if [ -x "$place/docker" ]; then echo foreign; exit 0; fi
     if [ -e "$place/docker" ] || [ -L "$place/docker" ]; then echo broken; exit 0; fi
   done
 `
@@ -92,6 +117,8 @@ function refusal(problem: string, host?: string) {
       return `No docker command on ${machine}: install Docker (https://docs.docker.com/engine/install/)${again}`
     case 'broken':
       return `The docker on ${machine} is outside the PATH of an SSH session and cannot be run: repair Docker there${again}`
+    case 'foreign':
+      return `The docker on ${machine} is outside the PATH of an SSH session, and it or its folder belongs to another account or can be changed by one, so it is not run: put a docker that you trust in the PATH of SSH sessions there${again}`
     case 'denied':
       return `Your account on ${machine} may not use Docker: ask its administrator for access${again} Whoever may use Docker on a machine has full control of it.`
     case 'stopped':
@@ -120,7 +147,7 @@ export function dockerTarget(engine: Engine = here): { socket: string } {
 
 const label = 'io.swaplabs.nodia.workspace'
 const reserved = 'io.swaplabs.nodia.access-port'
-const format = `{"id":{{json .Id}},"state":{{json .State.Status}},"labels":{{json .Config.Labels}},"ports":{{json .HostConfig.PortBindings}},"live":{{json .NetworkSettings.Ports}},"network":{{json .HostConfig.NetworkMode}}}`
+const format = `{"id":{{json .Id}},"state":{{json .State.Status}},"failed":{{json .State.Error}},"labels":{{json .Config.Labels}},"ports":{{json .HostConfig.PortBindings}},"live":{{json .NetworkSettings.Ports}},"network":{{json .HostConfig.NetworkMode}},"networks":{{json .NetworkSettings.Networks}}}`
 // The identity on one line, for a script that has to check it without a parser.
 const brief = `{{.Id}} {{.State.Status}} {{index .Config.Labels "${label}"}}`
 const bindings = z
@@ -129,15 +156,23 @@ const bindings = z
 const facts = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/),
   state: z.string(),
+  // Why the last start failed. A container that has run since says nothing here.
+  failed: z.string(),
   labels: z.record(z.string(), z.string()).nullable(),
   ports: bindings,
   live: bindings,
-  network: z.string()
+  // The network it was made on, and those it is on now.
+  network: z.string(),
+  networks: z.record(z.string(), z.unknown()).nullable()
 })
 type Facts = z.infer<typeof facts>
 // Docker names the address it could not bind, and finds that out only when a container starts.
 const taken = (start: Outcome, port: number | string) =>
   start.status !== 0 && new RegExp(`127\\.0\\.0\\.1:${port}(?!\\d)`).test(start.stderr ?? '')
+const on = (found: Facts) => Object.keys(found.networks ?? {})
+// What the engine says of a start that failed while it put the container on its networks. A
+// container that is on none cannot fail there, so one that says this was on a network before.
+const dropped = /network|endpoint/i
 // Whether something the container is set to publish is not out at the moment.
 const unpublished = ({ ports, live }: Facts) =>
   Object.entries(ports ?? {}).some(([port, wanted]) =>
@@ -196,8 +231,37 @@ rest=\${found#* }
 [ "\${rest#* }" = ${word(id)} ] && ${known} || ${refuse('Docker workspace identity mismatch.')}
 ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')}\n` : ''}`
   }
+  const where = engine.host ? ' on ' + engine.host : ''
   const occupied = (port: string) =>
-    `Port ${port}${engine.host ? ' on ' + engine.host : ''} belongs to this workspace and another program is using it. Stop that program, then run nodia resume again.`
+    `Port ${port}${where} belongs to this workspace and another program is using it. Stop that program, then run nodia resume again.`
+  // The network a container was made on, where it is one that a container can join.
+  const made = ({ network }: Facts) =>
+    /^(host|none|container:.*)$/.test(network)
+      ? undefined
+      : network === 'default'
+        ? 'bridge'
+        : network
+  // Those of the networks that the engine does not let the container join.
+  const refused = (key: string, networks: string[]) =>
+    networks.filter((network) => attempt(cmd('network', 'connect', network, key)).status !== 0)
+  // After a start that failed: puts the container back on what that start took it off, at once,
+  // while it is known which networks those were. Says which of them the engine refused.
+  function restored(before: Facts) {
+    let left
+    try {
+      left = on(inspect())
+    } catch {
+      // That the start failed is what there is to say.
+      return ''
+    }
+    const missing = refused(
+      before.id,
+      on(before).filter((network) => !left.includes(network))
+    )
+    return missing.length
+      ? ` That start also took this workspace off ${missing.join(', ')}, and Docker does not let it back on: run "docker network connect NETWORK ${name}"${where} for each.`
+      : ''
+  }
   // Only a machine that may come back while its owner is away restarts containers by itself.
   const policy = engine.host ? 'unless-stopped' : undefined
   return {
@@ -264,8 +328,9 @@ ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')
       const terminal = tty && process.stdin.isTTY
       const exec = ['docker', ...at, 'exec', '-i', ...(terminal ? ['-t'] : [])].map(word).join(' ')
       return engine.shell(
-        `${verified(true)}exec ${exec} "$key" /bin/sh${script === undefined ? '' : ' -c ' + word(script)}`,
-        terminal
+        `${verified(true)}exec ${exec} "$key" /bin/sh${script === undefined ? '' : ' -c "$1"'}`,
+        terminal,
+        script === undefined ? [] : [script]
       )
     },
     async host(script) {
@@ -298,31 +363,45 @@ ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')
       if (state !== 'paused') run('pause', key)
     },
     async resume() {
-      const { id: key, state, labels } = inspect()
+      const found = inspect()
+      const { id: key, state } = found
       if (state === 'paused') run('unpause', key)
       else if (state !== 'running') {
+        // Docker 29 takes a container off a network when a start fails there, and from then on
+        // starts it without: with no port out, if that was its only one. Whoever made that start,
+        // its failure stays on record until the container runs again. Then nothing tells a network
+        // that was lost from one that somebody took the container off on purpose, so this is the
+        // moment to put it back on the one it was made on.
+        const home = made(found)
+        if (home && !on(found).length && dropped.test(found.failed) && refused(key, [home]).length)
+          throw new Error(
+            'This workspace lost its Docker network when a start failed, and Docker does not let it back on. Nothing was started, and your work is still there. Run nodia resume to try once more.'
+          )
         const start = cmd('start', key)
         const started = attempt(start)
-        const port = labels?.[reserved] ?? ''
-        if (/^\d+$/.test(port) && taken(started, port)) throw new Error(occupied(port))
-        settled(blamed(start, started), started)
+        if (started.error || started.status !== 0) {
+          const lost = restored(found)
+          const port = found.labels?.[reserved] ?? ''
+          if (/^\d+$/.test(port) && taken(started, port)) throw new Error(occupied(port) + lost)
+          try {
+            settled(blamed(start, started), started)
+          } catch (error) {
+            throw new Error((error as Error).message + lost)
+          }
+        }
       }
       if (policy) run('update', '--restart', policy, key)
     },
     async published() {
       const found = inspect()
       if (found.state !== 'running' || !unpublished(found)) return
-      // Docker 29 publishes nothing for a container any more once a start failed on a taken port,
-      // though its settings still list every port. Joining its network again brings them back.
-      const network = found.network === 'default' ? 'bridge' : found.network
-      attempt(cmd('network', 'disconnect', network, found.id))
-      const joined = attempt(cmd('network', 'connect', network, found.id))
-      const port = found.labels?.[reserved] ?? ''
-      if (/^\d+$/.test(port) && taken(joined, port)) throw new Error(occupied(port))
-      if (joined.status !== 0 || unpublished(inspect()))
-        throw new Error(
-          'This workspace runs, but Docker did not publish its ports again. Your work is still there: reach it with nodia shell, and run nodia resume to try once more.'
-        )
+      // Somebody may have taken it off every network on purpose, so it is left as it is, and said.
+      const home = made(found)
+      throw new Error(
+        home && !on(found).length
+          ? `This workspace runs, but it is on no Docker network, so its ports are not published. Your work is still there: reach it with nodia shell. To publish them, run "docker network connect ${home} ${name}"${where}, then nodia resume.`
+          : 'This workspace runs, but Docker has not published its ports. Your work is still there: reach it with nodia shell.'
+      )
     },
     async destroy() {
       if (

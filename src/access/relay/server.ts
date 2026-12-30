@@ -23,7 +23,9 @@ type Session = {
   connection: Connection
   heard: number
   applied: number
-  sent: { cursor: number; frame: Encoded; bytes: number }[]
+  // Each frame as a reply will carry it, with the size of that. `bytes` is what the frame itself
+  // holds, which is what the core's limits for a peer that reads slowly are counted in.
+  sent: { cursor: number; json: string; size: number; bytes: number }[]
   cursor: number
   queued: number
   wake?: () => void
@@ -34,6 +36,8 @@ type Session = {
   reading: Set<IncomingMessage>
 }
 
+// The most that the frames of one reply take up as they are sent, encoding and all. A client reads
+// no reply of more than twice this, and one frame is a small part of it.
 const batchBytes = 512 * 1024
 const pollMs = 20_000
 // Before a connection has a role it has one hello to send, which with a full list of denials is
@@ -124,11 +128,10 @@ export async function startRelay(options: ServerOptions) {
     const connection = core.accept({
       send: (frame: Frame) => {
         const bytes = frame.length
-        live.sent.push({
-          cursor: ++live.cursor,
-          frame: typeof frame === 'string' ? { t: frame } : { b: toBase64(frame) },
-          bytes
-        })
+        const encoded: Encoded = typeof frame === 'string' ? { t: frame } : { b: toBase64(frame) }
+        const json = JSON.stringify(encoded)
+        // With the comma that follows it. A tiny frame is mostly encoding.
+        live.sent.push({ cursor: ++live.cursor, json, size: Buffer.byteLength(json) + 1, bytes })
         live.queued += bytes
         live.wake?.()
       },
@@ -173,16 +176,19 @@ export async function startRelay(options: ServerOptions) {
       })
     }
     if (!session.sent.length && session.connection.gone) return reply(response, 410)
-    const frames: Encoded[] = []
+    const frames: string[] = []
     let size = 0
     let last = cursor
     for (const item of session.sent) {
-      if (frames.length && size + item.bytes > batchBytes) break
-      frames.push(item.frame)
-      size += item.bytes
+      if (frames.length && size + item.size > batchBytes) break
+      frames.push(item.json)
+      size += item.size
       last = item.cursor
     }
-    reply(response, 200, { cursor: last, frames })
+    if (response.destroyed || response.writableEnded) return
+    response
+      .writeHead(200, { 'content-type': 'application/json' })
+      .end(`{"cursor":${last},"frames":[${frames.join(',')}]}`)
   }
 
   async function post(path: string, request: IncomingMessage, response: ServerResponse) {

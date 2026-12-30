@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer as createHttp } from 'node:http'
 import { createServer, type AddressInfo, type Socket as Tcp } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -683,6 +684,59 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
       const health = (await (await fetch(n.url + 'healthz')).json()) as { connections: number }
       return health.connections === 1
     })
+})
+
+test('a sibling that answers without end is read no further than a relay would send', async (t) => {
+  const w = await alone(t, 1)
+  // Whoever answers at a sibling's address may have been broken into. This one lets a runtime in
+  // over either transport and then never stops: one message over a WebSocket, one reply over HTTP.
+  // Enough to tell a reader that stops from one that does not, and no danger to this machine.
+  const most = 64 * 1024 * 1024
+  const chunk = Buffer.alloc(256 * 1024, 0x20)
+  let took = 0
+  let asked = 0
+  const held = new Set<Tcp>()
+  const endless = (write: (done: (error?: Error | null) => void) => void) => {
+    let sent = 0
+    const more = (error?: Error | null) => {
+      if (error || sent >= most) return
+      took = Math.max(took, (sent += chunk.length))
+      write(more)
+    }
+    more()
+  }
+  const hostile = createHttp((request, response) => {
+    request.resume()
+    asked++
+    response.on('error', () => {})
+    response.writeHead(200, { 'content-type': 'application/json' })
+    if (request.url !== '/v1/poll') return void response.end('{"session":"s"}')
+    endless((done) => void response.write(chunk, done))
+  })
+  hostile.on('connection', (socket) => {
+    held.add(socket)
+    socket.on('close', () => held.delete(socket))
+  })
+  const { WebSocketServer } = await import('ws')
+  new WebSocketServer({ server: hostile }).on('connection', (ws) => {
+    asked++
+    ws.on('error', () => {})
+    endless((done) => ws.send(chunk, { fin: false, binary: true }, done))
+  })
+  await new Promise<void>((resolve) => hostile.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    for (const socket of held) socket.destroy()
+    hostile.close()
+  })
+  const { port } = hostile.address() as AddressInfo
+  const absent = [{ key: (await actor()).me.key, direct: [`http://127.0.0.1:${port}/`] }]
+  const [node] = w.nodes
+  await deliver(node.guest, node.target, await w.snapshot(1, { absent }))
+  await eventually(() => asked > 0)
+  // It has let go of the sibling, and is none the worse for having asked.
+  await eventually(() => held.size === 0, 30_000)
+  assert.ok(took < 16 * 1024 * 1024, `the runtime took ${took} bytes from one connection`)
+  assert.equal((await status(node.guest, node.target)).version?.revision, 1)
 })
 
 test('after a revocation a phone that was away gets in on the older route, and the revoked one on none', async (t) => {

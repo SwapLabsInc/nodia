@@ -2,7 +2,7 @@ import { parseArgs } from 'node:util'
 import { init } from './config'
 import { upRequest, workspaceName } from './schema'
 import { control } from './docker'
-import { inventory, lookup } from './registry'
+import { lookup, readable } from './registry'
 import { defaultName, portable, projectRoot, run, selected } from './service'
 import { word } from './provider'
 
@@ -113,11 +113,17 @@ export async function cli(mode: string, args: string[]) {
     if (!parsed.success) throw new Error(usage)
     const { host } = parsed.data
     // Said once for each machine, to the person and not to a program: before its first workspace
-    // no record names it.
-    const first =
-      host && !inventory().some((e) => e.target.provider === 'ssh' && e.target.host === host)
-    const result = await portable(parsed.data)
-    if (first) console.error(control(host))
+    // no record names it. A record of another workspace that cannot be read is no reason to stop.
+    const named = () =>
+      readable().some((e) => e.target.provider === 'ssh' && e.target.host === host)
+    const first = host && !named()
+    let result
+    try {
+      result = await portable(parsed.data)
+    } finally {
+      // Also when setting it up failed: its record names the machine from now on.
+      if (first && named()) console.error(control(host))
+    }
     return print(result, values.json)
   }
   const entry = selected(name, values.expect)

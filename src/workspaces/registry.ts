@@ -45,16 +45,44 @@ function file(name: string) {
 export function lookup(name: string) {
   const path = file(name)
   if (!existsSync(path)) return
-  const value = record.parse(JSON.parse(readFileSync(path, 'utf8')))
-  if (value.name !== name) throw new Error('Workspace registry name mismatch')
-  return value
+  let value: unknown
+  try {
+    value = JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    /* Not a record at all. */
+  }
+  const read = record.safeParse(value)
+  if (!read.success) {
+    const version = (value as { version?: unknown } | null)?.version
+    throw new Error(
+      typeof version === 'number' && version > 1
+        ? `A newer Nodia made the record of workspace ${name}. Update Nodia to use it.`
+        : `The record of workspace ${name} is damaged: ${path}. Restore that file, or move it away to use the name again.`
+    )
+  }
+  if (read.data.name !== name) throw new Error('Workspace registry name mismatch')
+  return read.data
 }
+const names = () =>
+  existsSync(root)
+    ? readdirSync(root)
+        .filter((f) => f.endsWith('.json'))
+        .sort()
+        .map((f) => f.slice(0, -5))
+    : []
 export function inventory() {
-  if (!existsSync(root)) return []
-  return readdirSync(root)
-    .filter((f) => f.endsWith('.json'))
-    .sort()
-    .flatMap((f) => lookup(f.slice(0, -5)) ?? [])
+  return names().flatMap((name) => lookup(name) ?? [])
+}
+// Only for a question whose answer no record that cannot be read may hold up. What somebody acts
+// on comes from `inventory`, where a damaged record is an error.
+export function readable() {
+  return names().flatMap((name) => {
+    try {
+      return lookup(name) ?? []
+    } catch {
+      return []
+    }
+  })
 }
 export function locked<T>(name: string, task: () => Promise<T>) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
