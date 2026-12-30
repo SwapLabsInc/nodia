@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
   InboundDisabledError,
+  LuxorSandbox,
   PortLimitExceededError,
   SessionNotFoundError,
-  UnavailableError,
-  type ExposedPort
+  SessionTerminatedError,
+  UnavailableError
 } from '@tenkicloud/sandbox'
-import type { Connect } from '../../src/access/address/luxor'
+import type { Client } from '../../src/access/address/luxor'
 import type { Guest } from '../../src/access/enroll'
 import { AccessFault } from '../../src/access/protocol/schema'
-import { localGuest, scratch, sweep } from './guest'
+import { eventually, localGuest, scratch, sweep } from './guest'
 
 // The modules read HOME when they load. Everything a test starts carries it, so `sweep` finds it.
 const own = { HOME: process.env.HOME, PATH: process.env.PATH }
@@ -25,9 +27,13 @@ async function setup(t: TestContext) {
   })
   process.env.HOME = home
   const address = await import('../../src/access/address')
-  const { connectThrough } = await import('../../src/access/address/luxor')
-  t.after(() => connectThrough())
-  return { home, connectThrough, ...address }
+  const { luxorThrough, limits } = await import('../../src/access/address/luxor')
+  const usual = { ...limits }
+  t.after(() => {
+    luxorThrough()
+    Object.assign(limits, usual)
+  })
+  return { home, luxorThrough, limits, ...address }
 }
 const refusal = (code: string, without: string[] = []) => {
   return (error: unknown) => {
@@ -38,7 +44,7 @@ const refusal = (code: string, without: string[] = []) => {
   }
 }
 
-type Call = 'exposePort' | 'unexposePort' | 'delete'
+type Call = 'get' | 'list' | 'exposePort' | 'bind' | 'unbind' | 'delete'
 type Named = {
   id: string
   slug: string
@@ -46,127 +52,178 @@ type Named = {
   session?: string
   port?: number
   last: string
+  readyAt?: number
 }
-// The provider, as its documentation describes it. Where the documentation is silent this takes the
-// reading that is worse for the caller.
+// The provider, as the SDK's own comments describe it: a port carries any number of addresses, and
+// unexposing a port unbinds every one of them. Where they are silent this takes the reading that is
+// worse for the caller.
 class Cloud {
-  limit = 3
-  machines = new Set(['sb1', 'sb2', 'sb3'])
+  limit = 4
+  machines = new Map(['sb1', 'sb2', 'sb3', 'sb4'].map((id) => [id, 'running']))
   closed = new Set<string>()
   urls: Named[] = []
   // The next such call does its work and then loses its reply.
   lose?: Call
   // The next such call fails and changes nothing.
   refuse?: Call
-  // A name bound to another machine than last time gets a new host name.
+  // Such calls never answer.
+  stall?: Call
+  // An address bound to another machine than last time gets a new host name.
   rehost = false
-  // New addresses need this many readings before they serve.
-  pending = 0
+  // Whether an address that is bound may be bound elsewhere without unbinding it first.
+  moves = false
+  // New addresses serve only after this long.
+  readyMs = 0
+  // Against the SDK's comments: a port that takes one address only.
+  single = false
   private made = 0
-  private readings = new Map<string, number>()
+  private waiting = new Set<(error: Error) => void>()
+  get stalled() {
+    return this.waiting.size
+  }
+  private async begin(call: Call) {
+    if (this.stall === call) await new Promise((_, reject) => this.waiting.add(reject))
+    if (this.refuse !== call) return
+    this.refuse = undefined
+    throw new UnavailableError('try later')
+  }
   private settle(call: Call) {
     if (this.lose !== call) return
     this.lose = undefined
     throw new UnavailableError('connection reset near https://secret.preview.example')
   }
-  private attempt(call: Call) {
-    if (this.refuse !== call) return
-    this.refuse = undefined
-    throw new UnavailableError('try later')
-  }
-  private shown = (u: Named): ExposedPort => {
-    const left = this.readings.get(u.id) ?? 0
-    if (left) this.readings.set(u.id, left - 1)
-    return {
-      port: u.port!,
-      previewUrl: 'https://' + u.host,
-      previewUrlId: u.id,
-      slug: u.slug,
-      wildcard: this.readings.has(u.id),
-      wildcardStatus: !this.readings.has(u.id) ? 'UNSPECIFIED' : left ? 'PENDING' : 'READY'
-    }
+  private shown = (u: Named) => ({
+    id: u.id,
+    workspaceId: 'w1',
+    ownerId: 'o1',
+    slug: u.slug,
+    token: 't',
+    previewUrl: 'https://' + u.host,
+    sessionId: u.session,
+    port: u.port,
+    wildcard: u.readyAt !== undefined,
+    wildcardStatus:
+      u.readyAt === undefined
+        ? ('UNSPECIFIED' as const)
+        : Date.now() < u.readyAt
+          ? ('PENDING' as const)
+          : ('READY' as const)
+  })
+  private named(id: string) {
+    const found = this.urls.find((u) => u.id === id)
+    if (!found) throw new SessionNotFoundError('preview url not found')
+    return found
   }
   // What a phone gets from this address.
   answer(url: string) {
     const found = this.urls.find((u) => `https://${u.host}/` === url)
-    return found?.session && !this.readings.get(found.id) ? 200 : 404
+    const serving =
+      found?.session &&
+      this.machines.get(found.session) === 'running' &&
+      Date.now() >= (found.readyAt ?? 0)
+    return serving ? 200 : 404
   }
-  end(sandbox: string) {
-    this.machines.delete(sandbox)
-    for (const u of this.urls) if (u.session === sandbox) u.session = u.port = undefined
+  // Its addresses stay bound to it, and keep counting.
+  end(sandbox: string, how: 'gone' | 'terminated') {
+    if (how === 'gone') this.machines.delete(sandbox)
+    else this.machines.set(sandbox, how)
   }
-  connect: Connect = async (sandbox, task) => {
+  private usable(sandbox: string, port: number, slug: string) {
     if (!this.machines.has(sandbox)) throw new SessionNotFoundError('session not found')
-    const here = () => this.urls.filter((u) => u.session === sandbox)
-    return task({
-      session: {
-        workspaceId: 'w1',
-        listExposedPorts: async () => here().map(this.shown),
-        exposePort: async (port, options) => {
-          this.attempt('exposePort')
-          if (this.closed.has(sandbox)) throw new InboundDisabledError('inbound is disabled')
-          const slug = options!.slug!
-          let named = this.urls.find((u) => u.slug === slug)
-          if (named?.session && (named.session !== sandbox || named.port !== port))
-            throw new UnavailableError('slug is in use')
-          // Asked twice for the same thing, it makes a second one.
-          if (!named || named.session) {
-            if (this.urls.length >= this.limit)
-              throw new PortLimitExceededError('maximum exposed ports reached')
-            const id = 'pu-' + ++this.made
-            named = { id, slug, host: `h${this.made}.preview.example`, last: sandbox }
-            this.urls.push(named)
-            if (this.pending) this.readings.set(id, this.pending)
-          }
-          if (this.rehost && named.last !== sandbox) named.host = `h${++this.made}.preview.example`
-          Object.assign(named, { session: sandbox, port, last: sandbox })
-          this.settle('exposePort')
-          return this.shown(named)
-        },
-        unexposePort: async (port) => {
-          this.attempt('unexposePort')
-          const named = here().find((u) => u.port === port)
-          if (!named) throw new SessionNotFoundError('exposed port not found')
-          named.session = named.port = undefined
-          this.settle('unexposePort')
-        }
-      },
-      client: {
-        previewUrls: {
-          list: async () =>
-            this.urls.map((u) => ({
-              id: u.id,
-              workspaceId: 'w1',
-              ownerId: 'o1',
-              slug: u.slug,
-              token: 't',
-              previewUrl: 'https://' + u.host,
-              sessionId: u.session,
-              port: u.port
-            })),
-          delete: async (id) => {
-            this.attempt('delete')
-            const at = this.urls.findIndex((u) => u.id === id)
-            if (at < 0) throw new SessionNotFoundError('preview url not found')
-            this.urls.splice(at, 1)
-            this.settle('delete')
-          }
-        }
-      }
-    })
+    if (this.machines.get(sandbox) !== 'running')
+      throw new SessionTerminatedError('session is terminated')
+    if (this.closed.has(sandbox)) throw new InboundDisabledError('inbound is disabled')
+    const others = (u: Named) => u.session === sandbox && u.port === port && u.slug !== slug
+    if (this.single && this.urls.some(others)) throw new UnavailableError('port is exposed')
   }
+  open = (): Client => ({
+    close: () => {
+      for (const reject of this.waiting) reject(new Error('closed'))
+      this.waiting.clear()
+    },
+    getBaseImageDefaults: async () => ({ workspaceId: 'w1' }),
+    get: async (sandbox) => {
+      await this.begin('get')
+      if (!this.machines.has(sandbox)) throw new SessionNotFoundError('session not found')
+      const session = {
+        id: sandbox,
+        state:
+          this.machines.get(sandbox) === 'running' ? ('RUNNING' as const) : ('TERMINATED' as const),
+        workspaceId: 'w1',
+        release() {},
+        exposePort: async (port: number, options?: { slug?: string }) => {
+          await this.begin('exposePort')
+          const slug = options!.slug!
+          this.usable(sandbox, port, slug)
+          const taken = this.urls.find((u) => u.slug === slug)
+          if (taken && (taken.session !== sandbox || taken.port !== port))
+            throw new UnavailableError('slug is in use')
+          // Unique slugs are promised for `create` only. Asked twice here, it makes a second one.
+          if (this.urls.length >= this.limit)
+            throw new PortLimitExceededError('maximum exposed ports reached')
+          const id = 'pu-' + ++this.made
+          const readyAt = this.readyMs ? Date.now() + this.readyMs : undefined
+          const host = `h${this.made}.preview.example`
+          this.urls.push({ id, slug, host, session: sandbox, port, last: sandbox, readyAt })
+          this.settle('exposePort')
+          return { port, previewUrl: 'https://' + host, previewUrlId: id, slug }
+        },
+        // "Deprecated: unbinds every preview URL on the port; use UnbindPreviewUrl."
+        unexposePort: async (port: number) => {
+          for (const u of this.urls)
+            if (u.session === sandbox && u.port === port) u.session = u.port = undefined
+        },
+        listExposedPorts: async () =>
+          this.urls
+            .filter((u) => u.session === sandbox)
+            .map((u) => ({ ...this.shown(u), port: u.port!, previewUrlId: u.id }))
+      }
+      return session
+    },
+    previewUrls: {
+      list: async (options) => {
+        await this.begin('list')
+        assert.equal(options?.workspaceId, 'w1')
+        return this.urls.map(this.shown)
+      },
+      bind: async (id, sandbox, port) => {
+        await this.begin('bind')
+        const named = this.named(id)
+        this.usable(sandbox, port, named.slug)
+        if (named.session && !this.moves) throw new UnavailableError('preview url is bound')
+        if (this.rehost && named.last !== sandbox) named.host = `h${++this.made}.preview.example`
+        Object.assign(named, { session: sandbox, port, last: sandbox })
+        this.settle('bind')
+        return this.shown(named)
+      },
+      unbind: async (id) => {
+        await this.begin('unbind')
+        const named = this.named(id)
+        named.session = named.port = undefined
+        this.settle('unbind')
+        return this.shown(named)
+      },
+      delete: async (id) => {
+        await this.begin('delete')
+        this.urls.splice(this.urls.indexOf(this.named(id)), 1)
+        this.settle('delete')
+      }
+    }
+  })
 }
 const slugs = ['k3v9x0q2m7c1n8b4z6a5', 'w8e2r4t6y1u3i5o7p9s0', 'd1f2g3h4j5k6l7z8x9c0']
 
 test('a Luxor address is made once and taken away completely', async (t) => {
-  const { luxorAddress, connectThrough } = await setup(t)
+  const { luxorAddress, luxorThrough, limits } = await setup(t)
   const cloud = new Cloud()
-  connectThrough(cloud.connect)
+  luxorThrough(cloud.open)
+  // A person's own address, on the very port Nodia uses.
   const demo = { id: 'pu-0', slug: 'their-own-demo', host: 'demo.preview.example' }
-  cloud.urls.push({ ...demo, session: 'sb1', port: 3000, last: 'sb1' })
-  const [one, two, three] = slugs.map((slug, n) =>
-    luxorAddress({ instance: 'box.sb1', slug, port: 8443 + n })
-  )
+  const theirs = { ...demo, session: 'sb1', port: 8443, last: 'sb1', readyAt: undefined }
+  cloud.urls.push({ ...theirs })
+  const on = (n: number, port: number, sandbox = 'sb1') =>
+    luxorAddress({ instance: 'box.' + sandbox, slug: slugs[n], port })
+  const [one, two, three] = [on(0, 8443), on(1, 8444), on(2, 8445)]
 
   const first = await one.ensure()
   assert.deepEqual(first, {
@@ -178,7 +235,6 @@ test('a Luxor address is made once and taken away completely', async (t) => {
   assert.equal(cloud.answer(first.url), 200)
 
   // The address was made, and the reply never arrived. There is room for a second one by mistake.
-  cloud.limit = 4
   cloud.lose = 'exposePort'
   const second = await two.ensure()
   assert.equal(cloud.urls.filter((u) => u.slug === slugs[1]).length, 1)
@@ -189,24 +245,28 @@ test('a Luxor address is made once and taken away completely', async (t) => {
   await assert.rejects(three.ensure(), refusal('limit', [slugs[2], 'preview.example']))
   cloud.refuse = 'exposePort'
   cloud.limit = 4
-  await three.ensure()
+  const third = await three.ensure()
   cloud.limit = 3
-  await three.withdraw()
 
-  // Taken offline, then the deletion failed: the address still counts until a second try.
+  // Taken offline, then the deletion failed: the address still counts, and can be had again.
   cloud.refuse = 'delete'
-  await assert.rejects(two.withdraw(), refusal('unavailable', [slugs[1], 'preview.example']))
-  assert.equal(cloud.answer(second.url), 404)
-  assert.equal(cloud.urls.length, 3)
+  await assert.rejects(three.withdraw(), refusal('unavailable', [slugs[2], 'preview.example']))
+  assert.equal(cloud.answer(third.url), 404)
+  assert.equal(cloud.urls.length, 4)
+  cloud.lose = 'bind'
+  assert.deepEqual(await three.ensure(), third)
+  assert.equal(cloud.answer(third.url), 200)
+  cloud.refuse = 'delete'
+  await assert.rejects(three.withdraw(), refusal('unavailable'))
+  await three.withdraw()
+  await three.withdraw()
+  cloud.lose = 'unbind'
   await two.withdraw()
-  await two.withdraw()
-  cloud.lose = 'unexposePort'
-  await one.withdraw()
   cloud.lose = 'delete'
-  await one.ensure()
   await one.withdraw()
   await one.withdraw()
-  assert.deepEqual(cloud.urls, [{ ...demo, session: 'sb1', port: 3000, last: 'sb1' }])
+  // The person's address shared a port with Nodia's, and was never offline.
+  assert.deepEqual(cloud.urls, [theirs])
   assert.equal(cloud.answer('https://demo.preview.example/'), 200)
 
   // The count went back down: the one that was refused fits now.
@@ -214,33 +274,82 @@ test('a Luxor address is made once and taken away completely', async (t) => {
   await three.ensure()
   assert.equal(cloud.urls.length, 2)
 
-  // A port that already has somebody else's address is neither taken over nor taken away.
-  const taken = luxorAddress({ instance: 'box.sb1', slug: slugs[0], port: 3000 })
-  await assert.rejects(taken.ensure(), refusal('conflict'))
-  await taken.withdraw()
-  assert.equal(cloud.answer('https://demo.preview.example/'), 200)
+  // A machine that is gone or ended keeps its addresses, and they can still be taken away.
+  cloud.limit = 4
+  const gone = await on(0, 8443, 'sb3').ensure()
+  await on(1, 8443, 'sb4').ensure()
+  cloud.end('sb3', 'gone')
+  cloud.end('sb4', 'terminated')
+  assert.equal(cloud.answer(gone.url), 404)
+  assert.equal(cloud.urls.length, 4)
+  await assert.rejects(on(0, 8443, 'sb3').ensure(), refusal('unavailable'))
+  await assert.rejects(on(1, 8443, 'sb4').ensure(), refusal('unavailable'))
+  await on(0, 8443, 'sb3').withdraw()
+  await on(1, 8443, 'sb4').withdraw()
+  await on(1, 8443, 'sb4').withdraw()
+  assert.equal(cloud.urls.length, 2)
 
-  // An address serves only once it is ready, and one with a path in it is no origin.
-  cloud.pending = 2
+  // An address serves only once it is ready, which takes several looks.
+  limits.pollMs = 50
+  cloud.readyMs = 250
   const ready = await one.ensure()
   assert.equal(cloud.answer(ready.url), 200)
-  cloud.pending = 0
+  cloud.readyMs = 0
+
+  // In use by another machine, no inbound connections, and an address with a path in it.
+  await assert.rejects(on(0, 8443, 'sb2').ensure(), refusal('conflict'))
+  assert.equal(cloud.answer(ready.url), 200)
   cloud.closed.add('sb2')
-  const shut = luxorAddress({ instance: 'box.sb2', slug: slugs[1], port: 8443 })
-  await assert.rejects(shut.ensure(), refusal('unavailable'))
+  await assert.rejects(on(1, 8443, 'sb2').ensure(), refusal('unavailable'))
   cloud.urls.find((u) => u.slug === slugs[2])!.host = 'h9.preview.example/t/secret'
   await assert.rejects(three.ensure(), refusal('unavailable', ['secret']))
-  await assert.rejects(
-    luxorAddress({ instance: 'box.gone', slug: slugs[1], port: 8443 }).ensure(),
-    refusal('unavailable')
-  )
+
+  // Were the provider to allow one address on a port, the refusal would say what is in the way.
+  cloud.single = true
+  await assert.rejects(on(1, 8443).ensure(), refusal('conflict'))
+  assert.equal(cloud.answer('https://demo.preview.example/'), 200)
+
+  // A call that never answers is given up at the deadline, and nothing is left waiting on it.
+  for (const stall of ['get', 'list'] as const) {
+    Object.assign(cloud, { stall })
+    limits.withdrawMs = 200
+    await assert.rejects(one.withdraw(), refusal('unavailable'))
+    assert.equal(cloud.stalled, 0)
+  }
+})
+
+test('the real client lets go of a provider that never answers', async (t) => {
+  const { luxorAddress, luxorThrough, limits } = await setup(t)
+  const open = new Set<Socket>()
+  let seen = 0
+  const silent = createServer((socket) => {
+    seen++
+    open.add(socket)
+    socket.on('error', () => {})
+    socket.on('close', () => open.delete(socket))
+    // Reads and answers nothing. Without reading it would never learn that the other side left.
+    socket.resume()
+  })
+  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    for (const socket of open) socket.destroy()
+    silent.close()
+  })
+  const baseUrl = `http://127.0.0.1:${(silent.address() as AddressInfo).port}`
+  luxorThrough(() => new LuxorSandbox({ authToken: 'lx_test', baseUrl }))
+  limits.withdrawMs = 300
+  const address = luxorAddress({ instance: 'box.sb1', slug: slugs[0], port: 8443 })
+  await assert.rejects(address.withdraw(), refusal('unavailable'))
+  // An open connection would keep the process from ending.
+  assert.ok(seen > 0)
+  await eventually(() => open.size === 0, 5_000)
 })
 
 test('the shared address moves only when its host name stays', async (t) => {
-  const { moveHome, connectThrough } = await setup(t)
+  const { luxorAddress, moveHome, luxorThrough } = await setup(t)
   const cloud = new Cloud()
-  connectThrough(cloud.connect)
-  const [slug] = slugs
+  luxorThrough(cloud.open)
+  const [slug, ...own] = slugs
   const home = (n: number, from?: number, url = '') =>
     moveHome({
       instance: 'box.sb' + n,
@@ -248,24 +357,50 @@ test('the shared address moves only when its host name stays', async (t) => {
       port: 8443,
       previous: from ? { instance: 'box.sb' + from, url } : undefined
     })
-
+  // Every machine has one port to listen on, so its own address and the shared one are both there.
+  const first = luxorAddress({ instance: 'box.sb1', slug: own[0], port: 8443 })
+  const second = luxorAddress({ instance: 'box.sb2', slug: own[1], port: 8443 })
+  const mine = (await first.ensure()).url
   const url = (await home(1))!
   assert.equal(cloud.answer(url), 200)
   assert.equal(await home(2, 1, url), url)
   assert.equal(await home(2, 1, url), url)
-  assert.deepEqual(
-    cloud.urls.map((u) => [u.session, u.host]),
-    [['sb2', new URL(url).host]]
-  )
+  const other = (await second.ensure()).url
+  const where = () => cloud.urls.map((u) => [u.slug, u.session])
+  assert.deepEqual(where(), [
+    [own[0], 'sb1'],
+    [slug, 'sb2'],
+    [own[1], 'sb2']
+  ])
+  for (const address of [mine, url, other]) assert.equal(cloud.answer(address), 200)
 
-  // The machine that had it is gone. There is nothing to take from it.
-  cloud.end('sb2')
-  assert.equal(await home(1, 2, url), url)
+  // The machine it left may not take it away from the one that has it now.
+  await luxorAddress({ instance: 'box.sb1', slug, port: 8443 }).withdraw()
+  assert.equal(cloud.answer(url), 200)
+
+  // A machine that cannot have it leaves it serving where it is.
+  cloud.closed.add('sb3')
+  await assert.rejects(home(3, 2, url), refusal('unavailable'))
+  assert.equal(cloud.answer(url), 200)
+  cloud.closed.clear()
+
+  // The machine that had it has ended, or is gone. There is nothing to ask it.
+  cloud.end('sb2', 'terminated')
+  assert.equal(await home(3, 2, url), url)
+  cloud.end('sb3', 'gone')
+  cloud.lose = 'bind'
+  assert.equal(await home(4, 3, url), url)
+  cloud.moves = true
+  assert.equal(await home(1, 4, url), url)
+  for (const address of [mine, url]) assert.equal(cloud.answer(address), 200)
 
   cloud.rehost = true
-  assert.equal(await home(3, 1, url), undefined)
-  assert.deepEqual(cloud.urls, [])
-  assert.equal(cloud.answer(url), 404)
+  assert.equal(await home(4, 1, url), undefined)
+  assert.deepEqual(where(), [
+    [own[0], 'sb1'],
+    [own[1], 'sb2']
+  ])
+  assert.equal(cloud.answer(mine), 200)
 })
 
 type Machine = ReturnType<typeof machine>
@@ -457,6 +592,31 @@ async function serving({ ts, serve }: Subject) {
   await serve(7443).withdraw()
   await serve(7443).withdraw()
   assert.deepEqual(ts.state().serve, theirs)
+
+  // The machine was renamed since. What is kept under its old name serves nobody.
+  const renamed = {
+    TCP: { ...theirs.TCP, 7443: { HTTPS: true } },
+    Web: { ...theirs.Web, ['oldbox.tail1234.ts.net:7443']: ours }
+  }
+  ts.set({ serve: renamed })
+  assert.deepEqual(await serve(7443).ensure(), address)
+  assert.deepEqual(ts.state().serve, {
+    ...renamed,
+    Web: { ...renamed.Web, [host + ':7443']: ours }
+  })
+  await serve(7443).withdraw()
+  assert.deepEqual(ts.state().serve, { TCP: theirs.TCP, Web: renamed.Web })
+
+  // Served from somebody's terminal for as long as their command runs, even to the same place.
+  const terminal = {
+    ...theirs,
+    Foreground: { '5f3a9c': { TCP: { 7443: { HTTPS: true } }, Web: { [host + ':7443']: ours } } }
+  }
+  ts.set({ serve: terminal })
+  await assert.rejects(serve(7443).ensure(), refusal('conflict'))
+  await serve(7443).withdraw()
+  assert.deepEqual(ts.state().serve, terminal)
+  ts.set({ serve: theirs })
 }
 
 test('Tailscale on this computer: every state, and a command that waits', async (t) => {
