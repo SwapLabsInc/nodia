@@ -7,25 +7,32 @@ address, and to a relay only when you run one.
 
 ## What is on the screen
 
-- **The list.** Workspaces stand in groups: Needs input, Working, Idle and Not reachable, with
+- **The list.** Workspaces stand in groups: Needs input, Working, Idle and Not available, with
   Pinned above them. A workspace moves out of Idle only on what it said itself: an agent that
   reports work is Working, and an agent that reports having stopped is waiting for you. A shell
-  reports nothing, so nothing is claimed for it. Not reachable means that the app looked and got no
-  answer or a refusal. It says nothing about whether the machine is running or costs money.
-- **A row** is its name and one line: where it runs and how many sessions it has. The whole row
-  opens. Its menu holds everything else: why it cannot be reached, pin, connection details, and
-  starting something new.
+  reports nothing, so nothing is claimed for it. Not available holds those that cannot be used now,
+  and each row says why: "Not reachable" when nothing answered, "Refused" when something answered
+  and turned the phone away, "Paused" when nothing answered and the provider last read it as
+  paused. None of that says whether a machine costs money now.
+- **A row** is the mark of where it runs (a cloud for Luxor, a server for SSH, a box for Docker)
+  with a dot for whether it answers, its name, and one line: where it runs and how many sessions
+  it has. A count is shown only when the workspace gave it. The whole row opens. Its menu holds
+  everything else: why it cannot be reached, pin, connection details, and starting something new.
 - **Opening.** A workspace with exactly one running session opens straight into it, and back leads to
   the list. With none or several there is a screen to choose or start one.
 - **The round button** starts a shell, Claude or Codex in a workspace that answers. The one opened
-  last is chosen already.
+  last is chosen to begin with. After that only you change the choice: answers arriving in another
+  order do not. When the chosen workspace stops answering, the sheet says so and chooses nothing.
+- **Sheets** take no tap for a third of a second after they open, so a double tap never reaches
+  what a sheet puts under the finger. Disconnect and the buttons that start something are also
+  kept away from where the button that opened the sheet is.
 - **A terminal** has two rows of keys. Ctrl, Shift and Alt stay down for the next key. Arrows repeat
   while held. Holding the keyboard key, or More keys in the menu, shows the rest: Home, End, PgUp,
   PgDn, ^C, ^D, ^Z, ^L and a few characters. Resting a finger on the output selects the word under
   it, moving it selects further, and Copy appears. Two fingers change the text size.
 - **Settings.** Light, dark or the phone's choice; a terminal that matches or is always dark; text
-  size; keeping the screen on while a terminal is open, where the browser can; which keys are in the
-  first grid; the order of the list; what this phone is called and may do; disconnecting it; the
+  size; keeping the screen on while a terminal is open, where the browser can; which keys stand
+  above the keyboard; the order of the list; what this phone is called and may do; disconnecting it; the
   version and a check for a newer one. They are kept on the phone only. A value that this version
   does not understand counts as its default, and the others stay.
 
@@ -111,8 +118,11 @@ allowed. Inline scripts, `eval` and style attributes are not.
   is. Each is asked once, a few at a time, and the connection is closed again. One that answers
   and that this phone may open is then asked what runs in it, two at a time, which is where the
   number of sessions and the groups Working and Needs input come from. While the list is in front
-  of you all of it is asked again every 30 seconds. Hiding the app or leaving the list ends every
-  check at once, also those still waiting. None of it starts anything or keeps a workspace awake.
+  of you all of it is asked again every 30 seconds, and at once when you come back to the list.
+  Hiding the app or leaving the list ends every check at once: those still waiting are dropped and
+  connections under way are closed. Opening a workspace that is being asked at that moment takes
+  over the answer already on its way and makes no second connection. None of it starts anything or
+  keeps a workspace awake.
 - For two minutes after a phone was connected, a workspace that refuses it has most likely not
   stored the list that names it yet. Its row says "Getting ready", nothing is said about removal,
   and it is asked again every three seconds.
