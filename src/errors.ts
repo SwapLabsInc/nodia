@@ -47,7 +47,7 @@ const remedies = {
   delegated:
     'Your lifecycle authority manages this VM and cannot be reached, so nothing was changed. It keeps its current deadline.',
   power:
-    'The running time saved on this computer cannot be read. Choose it again in the settings, or with nodia away 4h.',
+    'The running time saved on this computer cannot be read. Choose it again in the settings, or with nodia away 4h. If a newer version of this app saved it, update the app instead.',
   busy: 'Wait for the current workspace operation to finish.',
   failed: 'Check setup status and workspace inventory before retrying.'
 }
