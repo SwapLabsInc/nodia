@@ -242,7 +242,8 @@ test('a task started from a phone finishes with nobody connected, and only then 
   const p = await w.open()
   const shell = await p.channel.call('terminal.create', { kind: 'shell', ...size })
   await p.attach(shell)
-  await p.write(shell, 'echo "result: $(cat "$HOME/result")"\n')
+  // By its full path: the login files of a machine may set another HOME, and some build machines do.
+  await p.write(shell, `echo "result: $(cat '${home}/result')"\n`)
   await p.sees(/result: finished/)
 })
 
