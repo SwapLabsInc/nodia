@@ -1,4 +1,5 @@
 import { createHash, randomInt } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
 import { Fault } from '../../errors'
 import {
   luxorAddress,
@@ -22,6 +23,7 @@ import {
   pairingsOf,
   phoneAccess,
   read,
+  root,
   type Address,
   type Exposure,
   type Served,
@@ -149,14 +151,16 @@ function forsake(state: State, home: NonNullable<State['home']>) {
     if (instance) leave(state, { kind: 'luxor', instance, slug: home.slug, port: home.port ?? 1 })
 }
 
-// Somebody else may be using the workspace for a moment. That is no answer about it.
+const busy = (error: unknown) => error instanceof Fault && error.code === 'busy'
+// Somebody else may be using the workspace for a moment. That is no answer about it, so it is
+// asked again, for a few seconds in all.
 export async function patiently<T>(task: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await task()
     } catch (error) {
-      if (!(error instanceof Fault && error.code === 'busy') || attempt === 5) throw error
-      await new Promise((resolve) => setTimeout(resolve, 100 + Math.random() * 200))
+      if (!busy(error) || attempt === 11) throw error
+      await new Promise((resolve) => setTimeout(resolve, 150 + Math.random() * 200))
     }
   }
 }
@@ -219,8 +223,10 @@ async function plan(candidate: Candidate, before?: Address, asked = false): Prom
       }
       const beside = () => place.beside()
       const tailscale = await patiently(() => tailscaleThere(beside())).catch((error) => {
-        // Of all it can say, only this one means that the machine itself did not answer.
-        throw error instanceof Error && /^Could not reach that machine/.test(error.message)
+        // Of all it can say, only these mean that nothing was learned about the machine: it did
+        // not answer, or the workspace it is asked through stayed busy.
+        throw busy(error) ||
+          (error instanceof Error && /^Could not reach that machine/.test(error.message))
           ? new Away()
           : error
       })
@@ -265,7 +271,7 @@ export async function expose(candidate: Candidate, asked = false): Promise<strin
     return true
   })
   if (!recorded) return
-  const { url } = await publisher(made, beside).ensure()
+  const { url } = await patiently(() => publisher(made, beside).ensure())
   await change((s) => {
     const kept = s.addresses?.[workspace]
     if (!kept || !same(kept.made, made)) return
@@ -407,18 +413,44 @@ export function withdrawals(): Map<string, Task[]> {
   return work
 }
 
-// Everything Nodia made is to go: for a reset, which forgets what there is to take away. The
-// caller holds off every pass meanwhile, or one of them would make an address again.
-export async function forget() {
-  await change((s) => {
-    // With nobody paired nothing is wanted any more, also by a pairing that is under way right now.
+// Everything Nodia made is to go: for a reset, which forgets what there is to take away. With
+// nobody paired and no invitation out, nothing is wanted any more, and whoever is about to make
+// an address finds that out when it writes it down. Returns the invitations that this ended.
+export const disown = () =>
+  change((s) => {
+    const ended = (s.pairings ?? []).map((p) => p.invitation)
     s.devices = []
+    delete s.unanswered
     for (const address of Object.values(s.addresses ?? {})) leave(s, address.made)
     delete s.addresses
     if (s.home) forsake(s, s.home)
     delete s.home
-    for (const { invitation } of s.pairings ?? []) endPairing(s, invitation)
+    for (const invitation of ended) endPairing(s, invitation)
+    return ended
   })
+// Whether anything is on record that was made, or is being made, and is not on the list of what
+// to take away.
+export const holds = (state: State) =>
+  Object.keys(state.addresses ?? {}).length > 0 ||
+  state.home !== undefined ||
+  (state.pairings?.length ?? 0) > 0
+// Waits until nobody is at any machine: whatever was being made when this began exists by then,
+// or does not, and what was written down before it is what there is. False when somebody stayed
+// for longer than making one address may take.
+export async function idle(waitMs = roundMs + 10_000) {
+  const until = Date.now() + waitMs
+  for (const file of existsSync(root) ? readdirSync(root) : []) {
+    const name = /^(lane-[0-9a-f]{16})\.lock$/.exec(file)?.[1]
+    if (!name) continue
+    const free = await locked(name, async () => true, Math.max(0, until - Date.now())).catch(
+      () => false
+    )
+    if (!free) return false
+  }
+  return true
+}
+// Takes away everything on the list, and returns what stayed.
+export async function withdrawAll() {
   await within(roundMs, lanes(withdrawals()))
   return read().leaving ?? []
 }

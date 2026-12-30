@@ -9,7 +9,8 @@ import { invitationLink, mailboxForSecret, newCode, newNonce } from '../protocol
 import { AccessFault } from '../protocol/schema'
 import { remove } from '../enroll'
 import { publishedApp } from '../site'
-import { askBroker, startBroker, Unmet } from './broker'
+import { finish } from './approval'
+import { askBroker, Lost, startBroker, Unmet } from './broker'
 import { discover, type Found } from './inventory'
 import { choose } from './meet'
 import {
@@ -23,6 +24,7 @@ import {
   revoke,
   sync
 } from './publish'
+import { scheduleSync } from './schedule'
 import { abandoned, change, configured, initialise, ownerKeys, read, type State } from './state'
 
 export { accessCli, accessUsage } from './cli'
@@ -75,7 +77,8 @@ export type PairOptions = {
   attend?: (
     found: Found,
     shown: (workspace: string) => boolean,
-    begin: () => Promise<void>
+    begin: () => Promise<void>,
+    via?: string
   ) => Promise<void>
 }
 const unreachable =
@@ -116,7 +119,7 @@ async function start(
   }
   let found = await look()
   if (options.attend) {
-    await options.attend(found, shown, begin)
+    await options.attend(found, shown, begin, options.via)
     // That took as long as a person took. What is there now is looked at again.
     found = await look()
   }
@@ -224,6 +227,40 @@ function qrPath(link: string) {
   return { size: modules.size, path }
 }
 
+// A phone that is a member although nobody was told so: one sentence for each, for a person.
+export const untold = (state = read()) =>
+  (state.unanswered ?? []).flatMap((key) => {
+    const device = state.devices.find((d) => d.key === key)
+    return device
+      ? [
+          `${device.label} was let in, but this computer was interrupted before the phone was told. It is paired here. Pair it again from the phone, or revoke it: nodia devices shows it.`
+        ]
+      : []
+  })
+// An invitation lost its process while a phone was being let in. Either the phone never came in,
+// and is taken back now, or it did and nobody was told: then this says so, instead of a failure
+// that would leave a member nobody knows of.
+async function cutOff(invitation: string) {
+  const mine = (state: State) => state.pairings?.find((p) => p.invitation === invitation)
+  // A process that was killed is there for a moment longer, for whoever started it.
+  for (let waited = 0; waited < 20; waited++) {
+    const state = read()
+    if (!mine(state) || abandoned(state).some((p) => p.invitation === invitation)) break
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  const entered = await change((s) => {
+    const over = mine(s)
+    if (!over || !abandoned(s).some((p) => p.invitation === invitation)) return
+    const { phone } = over
+    finish(s, invitation)
+    return phone !== undefined && s.unanswered?.includes(phone)
+  })
+  if (entered === undefined) return
+  // What was set up for it is taken away by a pass, which also tells everybody who is a member.
+  scheduleSync()
+  if (entered) throw new Fault('access', untold().at(-1))
+}
+
 export function devices(state = read()): AccessResult<'access.devices.list'> {
   const window = Date.now() - 2 * limits.offlineWindowMs
   return [
@@ -306,6 +343,11 @@ async function answer(r: AccessRequest): Promise<unknown> {
         do: 'approve',
         verification: r.verification,
         scopes: r.scopes
+      }).catch(async (error) => {
+        // The process of the invitation went away while it was asked. What it wrote says how far
+        // it came, and that is what the person is told.
+        if (error instanceof Lost) await cutOff(r.invitation)
+        throw error
       })
     }
     case 'access.devices.list':

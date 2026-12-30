@@ -43,11 +43,11 @@ import { sign } from '../protocol/signed'
 import { checkSealKey, forReader } from '../protocol/snapshot'
 import { startRelay, type Relay } from '../relay/server'
 import { accessResults, type AccessResult } from '../contract'
-import { admit, complete, takeBack } from './approval'
+import { admit, answered, complete, Refused, takeBack } from './approval'
 import { frontDoor } from './door'
 import { discover } from './inventory'
 import { conclude, inform, isTaken, publish, reconcile, replication, windowMs } from './publish'
-import { endPairing, within } from './reach'
+import { alone, endPairing, within } from './reach'
 import { scheduleSync } from './schedule'
 import { change, newToken, ownerKeys, pairingGraceMs, read, root } from './state'
 
@@ -227,30 +227,33 @@ export async function runBroker() {
       const now = Date.now()
       // The phone and everything that letting it in changes are written at once, together with
       // what to change back. Whoever finds that without the approval complete takes it all back.
-      const current = await change((s) => {
-        if (
-          isTaken({ ...s, devices: s.devices.filter((d) => d.key !== device) }, device, owner.key)
-        )
-          throw new Fault('invitation')
-        admit(s, {
-          invitation: input.id,
-          include: input.include,
-          selected: input.selected,
-          relay: input.relay,
-          device: {
-            key: device,
-            seal: chosen.seal,
-            label: chosen.label,
-            platform: chosen.platform,
-            scopes,
-            pairedAt: now,
-            until: now + windowMs,
-            coldToken: newToken()
-          }
+      // One phone is let in at a time, and this one waits for another that is coming in.
+      const current = await afterOthers(() =>
+        change((s) => {
+          if (
+            isTaken({ ...s, devices: s.devices.filter((d) => d.key !== device) }, device, owner.key)
+          )
+            throw new Fault('invitation')
+          admit(s, {
+            invitation: input.id,
+            include: input.include,
+            selected: input.selected,
+            relay: input.relay,
+            device: {
+              key: device,
+              seal: chosen.seal,
+              label: chosen.label,
+              platform: chosen.platform,
+              scopes,
+              pairedAt: now,
+              until: now + windowMs,
+              coldToken: newToken()
+            }
+          })
+          joined = s.pairings?.find((p) => p.invitation === input.id)?.approving?.node !== undefined
+          return structuredClone(s)
         })
-        joined = s.pairings?.find((p) => p.invitation === input.id)?.approving?.node !== undefined
-        return structuredClone(s)
-      })
+      )
       // The phone should see what already exists right away. Setting it up follows in the background.
       const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4000))
       const found =
@@ -266,9 +269,12 @@ export async function runBroker() {
       // quick about it. Everybody else follows in the background.
       const { meet } = input
       if (meet.kind === 'workspace') await within(5000, inform(snapshot, meet.workspace, found))
-      // Complete. Until this is written, the phone is one that never came in.
+      const answer = forReader(snapshot, device)
+      // Complete. Until this is written, the phone is one that never came in. And it is written
+      // only if the phone is still one that may: it was not revoked while this went on, and
+      // nobody ended the invitation.
       await change((s) => complete(s, input.id))
-      winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }
+      winner = { key: device, seal: chosen.seal, snapshot: answer }
     } catch (error) {
       // Half let in would be the worst outcome: a member that nobody believes exists. Everything
       // is changed back. Where that cannot be done here it stays on record with the invitation,
@@ -279,8 +285,10 @@ export async function runBroker() {
         () => false
       )
       approving = false
-      if (!undone || joined)
-        end('failed', 'Letting the phone in did not work. Start pairing again.')
+      // A phone that somebody took away while it came in is not asked to compare again.
+      const refused = error instanceof Refused ? error.message : undefined
+      if (!undone || joined || refused)
+        end('failed', refused ?? 'Letting the phone in did not work. Start pairing again.')
       else deferred?.()
       throw error
     }
@@ -288,6 +296,9 @@ export async function runBroker() {
     chosen.approved.resolve(winner.snapshot)
     candidate = undefined
     end('paired')
+    // Both sides have their answer. Until this is written, whoever finds this process gone
+    // takes it that they do not, and says so.
+    await change((s) => answered(s, input.id)).catch(() => {})
     scheduleSync()
     return { device, replication: replication(read()) }
   }
@@ -370,18 +381,20 @@ export async function runBroker() {
     const at = `127.0.0.1:${own.port}`
     door = await frontDoor(own.port, (login) => callers.add(login ?? ''))
     const { port } = door
-    await change((s) => {
-      const mine = s.pairings?.find((p) => p.invitation === input.id)
-      if (!mine) throw new Fault('invitation')
-      mine.here = port
-    })
-    const { url } = await serveHere(port)
-      .ensure()
-      .catch((error) => {
-        // What Tailscale wants done first is advice for the person. Nothing else that fails here is.
-        if (error instanceof AccessFault) advice = error.message.slice(0, 200)
-        throw error
+    // Written down and made in the turn of this computer's Tailscale, like every other address:
+    // a reset waits for whoever is in the middle of that, and finds what was written.
+    const { url } = await alone('here', async () => {
+      await change((s) => {
+        const mine = s.pairings?.find((p) => p.invitation === input.id)
+        if (!mine) throw new Fault('invitation')
+        mine.here = port
       })
+      return serveHere(port).ensure()
+    }).catch((error) => {
+      // What Tailscale wants done first is advice for the person. Nothing else that fails here is.
+      if (error instanceof AccessFault) advice = error.message.slice(0, 200)
+      throw error
+    })
     const here = await tailscaleHere().catch(() => undefined)
     account = here?.state === 'ready' ? here.account : undefined
     own.core.names = [new URL(url).host, at]
@@ -439,7 +452,10 @@ export async function runBroker() {
                 : status()
         peer.send({ result, re: message.id })
       } catch (error) {
-        peer.send({ fault: error instanceof Fault ? error.code : 'failed', re: message.id })
+        const fault = error instanceof Fault ? error.code : 'failed'
+        // Only what was written for the person who asked goes back in words.
+        const why = fault === 'access' ? (error as Fault).message.slice(0, 300) : undefined
+        peer.send({ fault, why, re: message.id })
       }
     }
   })
@@ -462,6 +478,8 @@ export async function runBroker() {
   await door?.close()
   await own?.close()
   // With a phone paired, only a server that was this invitation's own is left to take away.
+  if ((state as Status['state']) === 'paired')
+    await change((s) => answered(s, input.id)).catch(() => {})
   if ((state as Status['state']) === 'paired' && !own) await change((s) => endPairing(s, input.id))
   else await conclude(input.id)
 }
@@ -520,6 +538,27 @@ export class Unmet extends Fault {
   }
 }
 
+// Another phone is being let in on this computer. That takes a few seconds, and then it is this
+// one's turn.
+async function afterOthers<T>(task: () => Promise<T>): Promise<T> {
+  const until = Date.now() + 15_000
+  for (;;) {
+    try {
+      return await task()
+    } catch (error) {
+      if (!(error instanceof Fault && error.code === 'busy')) throw error
+      if (Date.now() > until)
+        throw new Fault('access', 'Another phone is being let in right now. Try again in a moment.')
+      await wait(250)
+    }
+  }
+}
+// The process of the invitation is not there, or went away before it answered.
+export class Lost extends Fault {
+  constructor() {
+    super('invitation')
+  }
+}
 const codes = ['invitation', 'verification', 'access', 'busy', 'vault'] as const
 export async function askBroker<T>(id: string, message: Record<string, unknown>): Promise<T> {
   const peer = await dial(socketOf(id)).catch(() => undefined)
@@ -528,11 +567,20 @@ export async function askBroker<T>(id: string, message: Record<string, unknown>)
     if (message.do === 'status' && existsSync(saved))
       return JSON.parse(readFileSync(saved, 'utf8')) as T
     if (message.do === 'cancel') return undefined as T
-    throw new Fault('invitation')
+    throw new Lost()
   }
   try {
-    const reply = await peer.ask<{ result?: T; fault?: string }>(message, 60_000)
-    if (reply.fault !== undefined) throw new Fault(codes.find((c) => c === reply.fault) ?? 'failed')
+    const reply = await peer
+      .ask<{ result?: T; fault?: string; why?: unknown }>(message, 60_000)
+      .catch(() => {
+        throw new Lost()
+      })
+    if (reply.fault !== undefined) {
+      const code = codes.find((c) => c === reply.fault) ?? 'failed'
+      throw typeof reply.why === 'string' && code === 'access'
+        ? new Fault(code, reply.why.slice(0, 300))
+        : new Fault(code)
+    }
     return reply.result as T
   } finally {
     peer.close()

@@ -7,8 +7,9 @@ import { changeDelegations, delegations } from '../fence'
 import { refreshLocal } from './authority'
 import { runInteractive } from '../../workspaces/service'
 import type { AccessRequest, AccessResult } from '../contract'
-import { runBroker } from './broker'
-import { access, capabilities, startPairing } from './index'
+import { decided } from './approval'
+import { askBroker, runBroker } from './broker'
+import { access, capabilities, startPairing, untold } from './index'
 import { forgetEverything, hasten, latest, sync } from './publish'
 import { kindOf, serving } from './reach'
 import {
@@ -144,6 +145,10 @@ async function pair(args: string[]) {
     await wait(1000)
   }
 }
+// What a person has to hear although nothing they asked for is about it.
+function notes() {
+  for (const line of configured() ? untold() : []) console.log(line)
+}
 function report({
   acknowledged,
   pending,
@@ -166,7 +171,8 @@ async function manage(args: string[]) {
       // Also with phone access off, while something is left to take away or to undo.
       if (rest[0] === '--background')
         return void (configured() && unsettled(read()) && (await sync()))
-      return report((await call({ method: 'access.sync' })).replication)
+      report((await call({ method: 'access.sync' })).replication)
+      return notes()
     case 'enroll': {
       const { enrollment, replication } = await call({
         method: 'access.enroll',
@@ -183,6 +189,7 @@ async function manage(args: string[]) {
         s.excluded = s.excluded.filter((w) => !chosen.includes(w))
         s.selected = s.selected.filter((w) => !chosen.includes(w))
         s[action === 'include' ? 'selected' : 'excluded'].push(...chosen)
+        decided(s, chosen)
       })
       return report((await sync()).replication)
     }
@@ -235,7 +242,10 @@ async function manage(args: string[]) {
         )
       if (configured()) {
         // A reset forgets what there is to take away, so this is the last chance to do it.
-        const left = await forgetEverything()
+        const left = await forgetEverything(
+          (invitation) => askBroker(invitation, { do: 'cancel' }),
+          (text) => void process.stderr.write(text + '\n')
+        )
         if (left.length)
           console.log(
             `${left.length} address(es) could not be taken away, because where they are did not answer. They are forgotten now, and a phone that was paired may keep its access there for up to 7 days.`
@@ -275,7 +285,8 @@ async function manage(args: string[]) {
         console.log(
           `${left} address(es) of workspaces that left are still to be taken away. Nodia tries again every time it syncs.`
         )
-      return report(replication)
+      report(replication)
+      return notes()
     }
   }
   throw new Error(accessUsage)
@@ -398,6 +409,7 @@ async function people(args: string[]) {
         d.revocation ? `revoked, ${d.revocation}` : `${d.scopes.join('+')} until ${date(d.until)}`
       ].join('\t')
     )
+  notes()
 }
 
 function agent(args: string[]) {

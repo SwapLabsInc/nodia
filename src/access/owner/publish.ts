@@ -38,7 +38,9 @@ import {
   alone,
   attempt,
   expose,
-  forget,
+  disown,
+  holds,
+  idle,
   homeOf,
   keeps,
   laneOf,
@@ -50,6 +52,7 @@ import {
   serving,
   skipped,
   slow,
+  withdrawAll,
   withdrawals,
   within,
   words,
@@ -955,6 +958,7 @@ export async function revoke(device: string) {
     const removed = s.devices.find((d) => d.key === device)
     if (removed) {
       s.devices = s.devices.filter((d) => d.key !== device)
+      s.unanswered = s.unanswered?.filter((key) => key !== device)
       s.revoked.push({
         key: device,
         label: removed.label,
@@ -982,17 +986,42 @@ export async function conclude(invitation: string) {
   await sync().catch(() => {})
 }
 
-// Forgets every phone and every record, after taking away what there is to take away. No pass
-// runs meanwhile: one that made an address again would leave it where nothing remembers it.
-// Returns what could not be taken away.
-export async function forgetEverything() {
+// Forgets every phone and every record, after taking away what there is to take away. Returns what
+// could not be taken away. Nothing may be made meanwhile that nothing would remember afterwards:
+// - no pass runs, because this holds their lock;
+// - invitations are ended first, so whoever is setting one up finds nothing to write to. `end`
+//   tells the process of one to go;
+// - whatever is being made at this moment is waited for, machine by machine, and is then on the
+//   list of what to take away, because it was written down before it was asked for;
+// - and the records go only when they hold nothing that was written since. Otherwise all of
+//   this is done once more.
+export async function forgetEverything(
+  end: (invitation: string) => Promise<unknown>,
+  say: (text: string) => void = () => {}
+) {
   return locked(
     'sync',
     async () => {
-      // Records that cannot be read are what a reset is for, and name nothing to take away.
-      const left = await forget().catch(() => [])
-      await erase()
-      return left
+      for (let round = 0; ; round++) {
+        let ended: string[]
+        try {
+          ended = await disown()
+        } catch {
+          // Records that cannot be read are what a reset is for, and name nothing to take away.
+          await erase()
+          return []
+        }
+        for (const invitation of ended) await end(invitation).catch(() => {})
+        const waiting = setTimeout(() => say('Waiting for a pairing that is being set up.'), 2000)
+        const free = await idle().finally(() => clearTimeout(waiting))
+        if (!free || round === 3)
+          throw new Fault(
+            'access',
+            'Pairing is still setting something up on this computer and does not end. Stop every nodia pair, then run nodia access reset --confirm again.'
+          )
+        const left = await withdrawAll()
+        if (await erase(holds)) return left
+      }
     },
     120_000
   )

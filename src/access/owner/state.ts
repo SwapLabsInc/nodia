@@ -206,14 +206,19 @@ const state = z.strictObject({
           .optional(),
         // A phone came in through it. Its process stays a while for a reply that got lost, and
         // that is no reason any more to keep anything else.
-        paired: z.literal(true).optional()
+        paired: z.literal(true).optional(),
+        // That phone, from the moment it is a member until it and the person were told so.
+        phone: key.optional()
       })
     )
     .max(4)
     .optional(),
   // Workspaces in which a runtime may be left that no record of a reader names: an invitation was
   // setting it up when it ended. It is taken away as soon as the workspace can be asked to.
-  strays: z.array(workspace).max(limits.rows).optional()
+  strays: z.array(workspace).max(limits.rows).optional(),
+  // Phones that were let in while the process that did it ended before anybody was told. They are
+  // members, and a person hears of them until each is paired again or revoked.
+  unanswered: z.array(key).max(16).optional()
 })
 export type State = z.infer<typeof state>
 export type Address = NonNullable<State['addresses']>[string]
@@ -350,6 +355,7 @@ export function change<T>(edit: (current: State) => T | Promise<T>): Promise<T> 
     if (!current.leaving?.length) delete current.leaving
     if (!current.pairings?.length) delete current.pairings
     if (!current.strays?.length) delete current.strays
+    if (!current.unanswered?.length) delete current.unanswered
     durable(statePath, JSON.stringify(state.parse(current)))
     return result
   })
@@ -392,11 +398,19 @@ export async function initialise(origins: { relay?: string; app?: string }) {
     durable(statePath, JSON.stringify(state.parse(fresh)))
   })
 }
-export async function erase() {
-  await locked('state', async () => {
+// Removes every record. With `unless`, not while the records hold what it names: then nothing is
+// removed, and false says so. Records that cannot be read hold nothing anybody could act on.
+export async function erase(unless?: (state: State) => boolean) {
+  return locked('state', async () => {
+    try {
+      if (unless?.(read())) return false
+    } catch {
+      /* Unreadable, which is what removing them is for. */
+    }
     vault('clear')
     for (const path of [statePath, secretPath, join(root, 'directory.json')])
       rmSync(path, { force: true })
+    return true
   })
 }
 

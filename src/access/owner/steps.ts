@@ -5,7 +5,7 @@ import { TailscaleBlocked, tailscaleThere, type Tailscale } from '../address'
 import type { Guest } from '../enroll'
 import { AccessFault } from '../protocol/schema'
 import type { Candidate, Found } from './inventory'
-import { expose } from './reach'
+import { alone, expose, laneOf, patiently } from './reach'
 
 // How often a machine is asked whether a person has finished in the browser, and for how long.
 const pollMs = 3000
@@ -74,7 +74,7 @@ async function machine(
   for (let round = 0; round < 6; round++) {
     let tailscale: Tailscale
     try {
-      tailscale = await tailscaleThere(beside())
+      tailscale = await patiently(() => tailscaleThere(beside()))
     } catch (error) {
       if (error instanceof AccessFault) stderr.write(error.message + '\n')
       return later()
@@ -100,7 +100,9 @@ async function machine(
       // Only asking to serve says where HTTPS is allowed, and what else is in the way. What that
       // could make is written down first, which takes records to write it in.
       await begin()
-      const blocked = await expose(candidate, true).then(
+      const blocked = await alone(laneOf(candidate.place, candidate.workspace), () =>
+        expose(candidate, true)
+      ).then(
         () => undefined,
         (error: unknown) => error
       )
@@ -132,16 +134,19 @@ async function machine(
 
 // Goes through what keeps the machines of SSH workspaces from being reached, one machine after the
 // other. Without a terminal it says which workspaces are not reachable yet, and that is all.
+// With a workspace named to pair through, only its machine matters, and no other is asked.
 export async function tailscaleSteps(
   found: Found,
   shown: (workspace: string) => boolean,
-  begin: () => Promise<void>
+  begin: () => Promise<void>,
+  via?: string
 ) {
   const machines = new Map<string, Candidate>()
   for (const candidate of found.candidates)
     if (
       candidate.running &&
       shown(candidate.workspace) &&
+      (via === undefined || candidate.workspace === via || candidate.label === via) &&
       candidate.place.kind === 'machine' &&
       !machines.has(candidate.place.host)
     )
