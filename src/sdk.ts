@@ -2,6 +2,7 @@ import { createInterface } from 'node:readline'
 import { execFile } from 'node:child_process'
 import { z } from 'zod'
 import { accessResults } from './access/contract'
+import { powerResults } from './power-contract'
 import { portableResults } from './workspaces/schema'
 import { request, refSchema } from './contract'
 import type { capabilities, onboard } from './setup'
@@ -12,7 +13,10 @@ export type Transport = (json: string) => Promise<{ stdout: string; code: number
 const checkpoint = z.object({ ref: refSchema, createdAt: z.number().int().positive() })
 const connection = z
   .object({
-    accessScope: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    accessScope: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     instanceId: z.string().regex(/^[\w-]+\.[\w-]+$/),
     id: z.string(),
     workspaceId: z.string().regex(/^ws-[a-f0-9]{24}$/),
@@ -41,6 +45,7 @@ const auth = z.object({
 const schemas = {
   ...portableResults,
   ...accessResults,
+  ...powerResults,
   'workspace.create': connection,
   'workspace.restore': connection,
   'workspace.connect': connection,

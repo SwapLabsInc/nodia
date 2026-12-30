@@ -1,6 +1,7 @@
 import { launchSetup, configureAcceleration, updateRelay } from './launch'
 import { access } from './access/owner'
 import { scheduleSync } from './access/owner/schedule'
+import { power } from './power'
 import { portable } from './workspaces/service'
 import { request, type Login } from './contract'
 import { z } from 'zod'
@@ -51,6 +52,9 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
     case 'access.sync':
     case 'access.disable':
       return access(r)
+    case 'power.get':
+    case 'power.set':
+      return power(r)
     case 'capabilities':
       return capabilities()
     case 'workspace.identify':
@@ -125,7 +129,12 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
       if (r.method === 'checkpoint.list' || r.method === 'checkpoint.remove')
         return workspace({ mode: r.method, name, ref: 'ref' in r ? r.ref : undefined })
       const [boxId, sandboxId] = r.expected.split('.')
-      const lifecycle = ['workspace.pause', 'workspace.resume', 'workspace.restore', 'workspace.destroy']
+      const lifecycle = [
+        'workspace.pause',
+        'workspace.resume',
+        'workspace.restore',
+        'workspace.destroy'
+      ]
       return (lifecycle.includes(r.method) ? changed : workspace)({
         mode: r.method.replace(/^workspace\./, ''),
         name,
@@ -167,6 +176,7 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
     readOnly = [
       'providers.list',
       'portable.list',
+      'power.get',
       'access.capabilities',
       'access.pair.status',
       'access.devices.list',

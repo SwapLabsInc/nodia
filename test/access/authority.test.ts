@@ -1,3 +1,4 @@
+import { relayed } from '../../src/access/protocol/schema'
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
@@ -281,7 +282,7 @@ test('nobody without the permission can start or even influence a machine', asyn
   await assert.rejects(a.call('reclaim', { ...w.target, epoch: 1 }), code('unauthorized'))
   // The owner takes the phone away. The authority applies that to the channel that is already open.
   const owner = await connectRelay({
-    url: (await w.net.routes(w.net.owner.me.key, 'owner'))[0].relay,
+    url: relayed(await w.net.routes(w.net.owner.me.key, 'owner'))[0].relay,
     identity: w.net.owner.me,
     ticket: await w.net.ticket(w.net.owner.me.key, 'owner')
   })

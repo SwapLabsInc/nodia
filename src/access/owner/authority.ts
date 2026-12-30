@@ -6,7 +6,7 @@ import { localRecords } from '../../recovery'
 import { changeDelegations, delegationOf, delegations, type Delegation } from '../fence'
 import { connect, type Channel } from '../protocol/channel'
 import { connectRelay } from '../protocol/relay-client'
-import { AccessFault } from '../protocol/schema'
+import { AccessFault, relayed } from '../protocol/schema'
 import { scheduleSync } from './schedule'
 import { ticketsFor } from './tickets'
 import { ownerKeys, read, type State } from './state'
@@ -17,13 +17,8 @@ async function withAuthority<T>(key: string, task: (channel: Channel<'authority'
   if (!state.relay) throw new Fault('delegated')
   const { owner, routing } = await ownerKeys()
   const expiresAt = Date.now() + 10 * 60_000
-  for (const { relay, ticket, denials } of await ticketsFor(
-    owner.key,
-    'owner',
-    state.relay,
-    routing,
-    state,
-    expiresAt
+  for (const { relay, ticket, denials } of relayed(
+    await ticketsFor(owner.key, 'owner', state.relay, routing, state, expiresAt)
   )) {
     const link = await connectRelay({ url: relay, identity: owner, ticket, denials }).catch(
       () => undefined

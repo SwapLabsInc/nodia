@@ -115,7 +115,7 @@ export async function pairPhone(
   options: { label?: string; breakCommitment?: boolean; dropReply?: boolean } = {}
 ): Promise<Paired> {
   const invitation = 'link' in how ? readInvitation(how.link, defaultApp) : undefined
-  const relay = invitation?.relay ?? (how as { relay: string }).relay
+  const relay = invitation?.meet ?? (how as { relay: string }).relay
   const mailbox = invitation?.mailbox ?? (await mailboxForCode((how as { code: string }).code))
   const link = await connectRelay({ url: relay, identity: who.me, mailbox })
   try {

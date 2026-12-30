@@ -31,7 +31,7 @@ export async function pairOnce(
   signal: AbortSignal
 ): Promise<{ paired: Paired; directory: Directory }> {
   const invitation = 'invitation' in way ? way.invitation : undefined
-  const relay = 'invitation' in way ? way.invitation.relay : way.relay
+  const relay = 'invitation' in way ? way.invitation.meet : way.relay
   const mailbox = 'invitation' in way ? way.invitation.mailbox : await mailboxForCode(way.code)
   const link = await connectRelay({ url: relay, identity: device.me, mailbox, signal })
   const stop = () => link.close()

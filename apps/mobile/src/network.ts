@@ -3,6 +3,8 @@ import { connect, type Channel } from '../../../src/access/protocol/channel'
 import { connectRelay, type RelayLink } from '../../../src/access/protocol/relay-client'
 import {
   AccessFault,
+  directly,
+  relayed,
   type DirectoryView,
   type Row,
   type Snapshot
@@ -55,7 +57,7 @@ export class Network {
   }
   private async everyLink(): Promise<RelayLink[]> {
     const { routes } = this.directory().view
-    const found = await Promise.allSettled(routes.map((r) => this.link(r.relay, r.ticket)))
+    const found = await Promise.allSettled(relayed(routes).map((r) => this.link(r.relay, r.ticket)))
     const refusal = found.find(
       (f) =>
         f.status === 'rejected' &&
@@ -146,10 +148,7 @@ export class Network {
       target: { workspace: row.workspace, incarnation: row.incarnation, generation: row.generation }
     }
     const { routes } = this.directory().view
-    const ways = [
-      ...(row.direct ?? []).map((relay) => ({ relay, ticket: routes[0]?.ticket })),
-      ...routes
-    ]
+    const ways = [...(row.direct ?? []).flatMap((url) => directly(routes, url)), ...relayed(routes)]
     let failure: unknown = new AccessFault(
       'unavailable',
       'This workspace cannot be reached right now'
@@ -170,7 +169,7 @@ export class Network {
   }
   async authority(): Promise<Channel<'authority'>> {
     const { authority, routes } = this.directory().view
-    for (const { relay, ticket } of authority ? routes : [])
+    for (const { relay, ticket } of authority ? relayed(routes) : [])
       try {
         const link = await this.link(relay, ticket)
         return await connect(await link.open(authority!.key), this.device.me, {

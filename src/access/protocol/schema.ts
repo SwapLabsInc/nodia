@@ -91,6 +91,15 @@ export const bodies = {
     revision: count,
     peers: z.array(key).max(limits.revoked)
   }),
+  // Signed by the owner key. It lets a workspace's own server hold one pairing mailbox, on a route that
+  // no member of the network can list.
+  'mailbox-pass': z.strictObject({
+    route: routeId,
+    peer: key,
+    mailbox: mailboxId,
+    issuedAt: time,
+    expiresAt: time
+  }),
   'relay-proof': z.strictObject({
     nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     relay: z.string().min(1).max(255),
@@ -102,12 +111,19 @@ export type Bodies = { [K in keyof typeof bodies]: z.infer<(typeof bodies)[K]> }
 export const snapshot = z.strictObject({ manifest: signed, envelopes: z.record(key, blob) })
 export type Snapshot = z.infer<typeof snapshot>
 
+// A ticket works at any server of its route. Without `relay` it is only for direct addresses.
 export const route = z.strictObject({
-  relay: relayUrl,
+  relay: relayUrl.optional(),
   ticket: signed,
   denials: signed.optional()
 })
 export type Route = z.infer<typeof route>
+export type Endpoint = Route & { relay: string }
+export const relayed = (routes: Route[]) =>
+  routes.filter((r): r is Endpoint => r.relay !== undefined)
+// The same route at an address of its own.
+export const directly = (routes: Route[], url: string): Endpoint[] =>
+  routes.slice(0, 1).map((r) => ({ ...r, relay: url }))
 
 export const observation = z.strictObject({
   value: z.enum(['running', 'paused', 'terminated', 'transition', 'unknown']),
@@ -158,6 +174,8 @@ export const payloads = {
     rows: z.array(row).max(limits.rows),
     tombstones: z.array(tombstone).max(limits.tombstones),
     routes: z.array(route).max(4),
+    // One address the owner points at its newest workspace. A phone that knows no other asks there.
+    home: relayUrl.optional(),
     authority: z.strictObject({ key }).optional(),
     // Optional, off by default: where this reader's sealed copy waits while nothing is running.
     cold: coldAccess.optional()
@@ -168,6 +186,10 @@ export const payloads = {
     issuedAt: time,
     target,
     routes: z.array(route).max(4),
+    // Where to compare directories when there is no relay. Addresses only, never names or labels.
+    siblings: z
+      .array(z.strictObject({ key, direct: z.array(relayUrl).min(1).max(4) }))
+      .max(limits.nodes),
     authority: key.optional()
   }),
   authority: z.strictObject({
@@ -455,7 +477,8 @@ export class AccessFault extends Error {
 
 export const invitation = z.strictObject({
   v: z.literal(1),
-  relay: relayUrl,
+  // Where to meet: the owner's computer, one of its workspaces, or a relay. All speak one protocol.
+  meet: relayUrl,
   mailbox: mailboxId,
   owner: key,
   secret: z.string().regex(/^[A-Za-z0-9_-]{43}$/),

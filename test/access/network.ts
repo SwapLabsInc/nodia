@@ -105,7 +105,8 @@ export async function network(relays: string[]) {
           ...common,
           target: n.target,
           authority: authority?.key,
-          routes: await routes(n.me.key, 'node')
+          routes: await routes(n.me.key, 'node'),
+          siblings: []
         }
       })
     if (authority)

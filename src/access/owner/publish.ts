@@ -9,6 +9,7 @@ import { limits } from '../protocol/limits'
 import { connectRelay } from '../protocol/relay-client'
 import {
   AccessFault,
+  relayed,
   snapshot as snapshotSchema,
   type Binding,
   type Payloads,
@@ -198,7 +199,7 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
     }
     const audience: { to: string; seal: string; payload: Payloads[keyof Payloads] }[] = []
     const route = (peer: string, role: 'device' | 'node' | 'authority') =>
-      state.relay ? ticketsFor(peer, role, state.relay, routing, state, expiresAt) : []
+      ticketsFor(peer, role, state.relay, routing, state, expiresAt)
     for (const d of state.devices)
       audience.push({
         to: d.key,
@@ -226,6 +227,10 @@ export async function publish(force = false): Promise<Snapshot | undefined> {
           ...common,
           target: { workspace: n.workspace, incarnation: n.incarnation, generation: n.generation },
           routes: await route(n.key, 'node'),
+          siblings: live.flatMap((other) => {
+            const direct = state.rows.find((r) => r.node === other.key)?.direct
+            return other !== n && direct?.length ? [{ key: other.key, direct }] : []
+          }),
           authority: state.authority?.key
         }
       })
@@ -328,7 +333,7 @@ async function overRelay(snapshot: Snapshot, waiting: Set<string>) {
     state,
     Date.now() + 10 * 60_000
   )
-  for (const { relay, ticket, denials } of routes) {
+  for (const { relay, ticket, denials } of relayed(routes)) {
     const link = await connectRelay({ url: relay, identity: owner, ticket, denials }).catch(
       () => undefined
     )

@@ -1,4 +1,5 @@
 import { accessRequests } from './access/contract'
+import { powerRequests } from './power-contract'
 import { portableRequests } from './workspaces/schema'
 import { z } from 'zod'
 export const refSchema = z.string().regex(/^cp-[a-f0-9]{32}$/)
@@ -9,8 +10,14 @@ const target = z.union([z.strictObject({ workspaceId }), z.strictObject({ name }
 const active = z.array(instance)
 const token = z.string().trim().min(1).max(520)
 const agent = z.enum(['claude', 'codex'])
-const accessToken = z.string().max(64 * 1024).regex(/^[^\s]+$/)
-const email = z.string().max(320).regex(/^[^\s@]+@[^\s@]+$/)
+const accessToken = z
+  .string()
+  .max(64 * 1024)
+  .regex(/^[^\s]+$/)
+const email = z
+  .string()
+  .max(320)
+  .regex(/^[^\s@]+@[^\s@]+$/)
 const login = z.discriminatedUnion('agent', [
   z.strictObject({
     agent: z.literal('claude'),
@@ -43,6 +50,7 @@ const borrowing = z.strictObject({
 export const request = z.discriminatedUnion('method', [
   ...portableRequests,
   ...accessRequests,
+  ...powerRequests,
   z.strictObject({
     method: z.literal('setup.updateRelay'),
     approval: z.string().regex(/^[a-f0-9]{64}$/),

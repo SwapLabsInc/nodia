@@ -31,6 +31,8 @@ import { onboard } from './setup'
 import { machineName, workspaceId, quote } from './identity'
 import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
+import { powerCli, powerUsage } from './power'
+import { checkpointCli, checkpointUsage } from './checkpoint-cli'
 
 import { accessCli, accessUsage } from './access/owner'
 import { takeBack } from './access/owner/authority'
@@ -50,12 +52,17 @@ nodia cache status | prepare --accept-charges [--dependencies] | remove
 nodia cache enable-cloud --accept-proxy | disable-cloud
 nodia create NAME [--size small|medium|large]
 nodia ssh NAME | pause NAME | resume NAME | destroy NAME [--expect ID]
-nodia fleet [--stdin] | attach MACHINE --expect ID`
+nodia fleet [--stdin] | attach MACHINE --expect ID
+${powerUsage}
+${checkpointUsage}`
 
 async function main([mode, arg, ...options]: string[]) {
   if (!mode || mode === '--help') return console.log(usage)
   if (standalone(mode, arg, options[0])) return cli(mode, process.argv.slice(3))
-  if (['pair', 'devices', 'access', 'agent'].includes(mode)) return accessCli(mode, process.argv.slice(3))
+  if (['pair', 'devices', 'access', 'agent'].includes(mode))
+    return accessCli(mode, process.argv.slice(3))
+  if (mode === 'away') return powerCli(process.argv.slice(3))
+  if (mode === 'checkpoint') return checkpointCli(process.argv.slice(3))
   if (mode === 'maintain-cache') return maintain(arg, options[0])
   if (mode === 'cache') return cache(process.argv.slice(3))
   if (mode === 'rpc') return rpc(workspace, arg !== undefined)

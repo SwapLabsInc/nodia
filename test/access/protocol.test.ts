@@ -133,7 +133,7 @@ test('relay addresses and invitations refuse credentials, paths and plain http',
   ])
     assert.equal(relayUrl.safeParse(bad).success, false, bad)
   assert.equal(relayUrl.safeParse('https://relay.example/').success, true)
-  assert.equal(invitation.safeParse({ v: 1, relay: 'http://192.168.1.4/' }).success, false)
+  assert.equal(invitation.safeParse({ v: 1, meet: 'http://192.168.1.4/' }).success, false)
 })
 
 async function pair(callers: () => Caller[], me = actor(), node = actor()) {
@@ -259,7 +259,7 @@ test('invitation links open only in their own app, and typed codes forgive look-
   const owner = await actor()
   const value = {
     v: 1 as const,
-    relay: 'https://relay.example/',
+    meet: 'https://relay.example/',
     mailbox: await mailboxForCode(newCode()),
     owner: owner.me.key,
     secret: newNonce(),

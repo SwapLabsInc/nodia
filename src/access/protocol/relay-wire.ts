@@ -14,6 +14,8 @@ export const toRelay = z.discriminatedUnion('t', [
     ticket: signed.optional(),
     denials: signed.optional(),
     mailbox: mailboxId.optional(),
+    // Only for a server that is embedded in a workspace, which otherwise refuses foreign routes.
+    pass: signed.optional(),
     proof: signed.optional()
   }),
   // Swaps in a newer ticket without dropping live circuits.

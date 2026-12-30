@@ -1,3 +1,4 @@
+import { relayed } from '../../src/access/protocol/schema'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
@@ -55,7 +56,7 @@ async function pair(
   const digits = Promise.withResolvers<string>()
   const phone = pairPhone(
     who,
-    by === 'link' ? invited : { relay: url, code: invited.code },
+    by === 'link' ? invited : { relay: url, code: invited.code! },
     digits.resolve
   )
   phone.catch(digits.reject)
@@ -71,7 +72,7 @@ async function pair(
 // What the phone does later, with nothing but what it stored when it paired.
 async function refresh(t: TestContext, who: Actor, paired: Paired, version = 1) {
   return eventually(async () => {
-    for (const { relay, ticket } of paired.view.routes) {
+    for (const { relay, ticket } of relayed(paired.view.routes)) {
       const { connectRelay } = await import('../../src/access/protocol/relay-client')
       const { openEnvelope, supersedes, verifySnapshot } = await import(
         '../../src/access/protocol/snapshot'
@@ -148,7 +149,7 @@ test('two phones race for one invitation, and the winner survives a lost reply',
     code('conflict')
   )
   await assert.rejects(
-    pairPhone(second, { relay: url, code: invited.code }, () => {}),
+    pairPhone(second, { relay: url, code: invited.code! }, () => {}),
     code('conflict')
   )
   const wrong = onPhone === '000000' ? '000001' : '000000'
@@ -427,6 +428,7 @@ test('without phone access nothing is written, started or asked for', async (t) 
   assert.deepEqual(await pc.rpc({ method: 'access.capabilities' }), {
     protocol: 1,
     enabled: false,
+    pairing: 'needs_app',
     wake: false,
     idle: false
   })
@@ -450,7 +452,7 @@ test('secrets stay out of output, files that outlive pairing, and process lists'
       }
     })
   assert.ok(lines.some((l) => l.includes('broker')))
-  assert.ok(!lines.some((l) => l.includes(secret) || l.includes(invited.code)))
+  assert.ok(!lines.some((l) => l.includes(secret) || l.includes(invited.code!)))
   const dir = join(pc.home, '.nodia', 'access')
   const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile())
   for (const f of files)

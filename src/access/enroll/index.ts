@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { AccessFault, key, target, type Snapshot, type Target, type Version } from '../protocol/schema'
+import {
+  AccessFault,
+  key,
+  target,
+  type Snapshot,
+  type Target,
+  type Version
+} from '../protocol/schema'
 
 // Runs one script inside an already verified workspace over noninteractive stdio.
 // The caller owns the identity check: container label, SSH owner marker, or Luxor instance.
@@ -48,7 +55,8 @@ const have = `if [ -f "$file" ]; then sha256sum "$file" | cut -d' ' -f1; else ec
 function lastLine(output: string) {
   const line = output.trim().split('\n').at(-1) ?? ''
   const refused = /^nodia-refused (\w+)$/.exec(line)?.[1]
-  if (refused) throw new AccessFault('unavailable', reasons[refused] ?? 'This workspace is unsupported.')
+  if (refused)
+    throw new AccessFault('unavailable', reasons[refused] ?? 'This workspace is unsupported.')
   const failed = /^nodia-failed (.*)$/.exec(line)?.[1]
   if (failed !== undefined)
     throw new AccessFault('unavailable', failed.slice(0, 200) || 'The workspace runtime failed')
@@ -139,8 +147,13 @@ export async function status(guest: Guest, wanted: Target): Promise<RuntimeStatu
     'status'
   )
 }
+// What is going on in there right now: a supervised program at work, and the last thing a person typed.
+// The program answers `activity WORKSPACE` with this on one line, also when nothing else is running.
+export type GuestActivity = { active: boolean; inputAt?: number }
 // Stops only the processes and removes only the files that this runtime created. Terminals end too.
 export async function remove(guest: Guest, target: Target): Promise<void> {
   await command(guest, target, z.object({}), 'remove')
-  await guest.run(`${base(target.workspace)}rm -rf "$dir"; rmdir "$HOME/.nodia-runtime" 2>/dev/null || true`)
+  await guest.run(
+    `${base(target.workspace)}rm -rf "$dir"; rmdir "$HOME/.nodia-runtime" 2>/dev/null || true`
+  )
 }

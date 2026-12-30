@@ -20,6 +20,7 @@ export function capabilities(): AccessResult<'access.capabilities'> {
   return {
     protocol: 1,
     enabled: state?.enabled ?? false,
+    pairing: (state?.relay ?? relay) && (state?.app ?? app) ? 'ready' : 'needs_app',
     network: state?.network,
     relay: state?.relay ?? (relay || undefined),
     app: state?.app ?? (app || undefined),
@@ -66,7 +67,7 @@ async function start(r: Start): Promise<AccessResult<'access.pair.start'>> {
   const { owner } = await ownerKeys()
   const link = invitationLink(app, {
     v: 1,
-    relay,
+    meet: relay,
     mailbox: await mailboxForSecret(secret),
     owner: owner.key,
     secret,

@@ -73,6 +73,8 @@ export const accessResults = {
   'access.capabilities': z.strictObject({
     protocol: z.literal(1),
     enabled: z.boolean(),
+    // Worked out from local records only, so it answers at once. Starting to pair checks for real.
+    pairing: z.enum(['ready', 'needs_app', 'needs_workspace']),
     network: networkId.optional(),
     relay: relayUrl.optional(),
     app: relayUrl.optional(),
@@ -86,7 +88,11 @@ export const accessResults = {
     link: z.string().max(2048),
     // The same link as an SVG path, so a UI does not need its own QR encoder.
     qr: z.strictObject({ size: z.number().int().positive(), path: z.string().max(64_000) }),
-    code: z.string().regex(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/),
+    // Only with a relay. A short code has no room for the address of a workspace.
+    code: z
+      .string()
+      .regex(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/)
+      .optional(),
     preview: z.array(enrollment).max(256)
   }),
   'access.pair.status': z.strictObject({
@@ -94,7 +100,13 @@ export const accessResults = {
     state: z.enum(['waiting', 'verify', 'paired', 'expired', 'cancelled', 'failed']),
     expiresAt: time,
     candidate: z
-      .strictObject({ label, platform: label, verification: z.string().regex(/^\d{6}$/) })
+      .strictObject({
+        label,
+        platform: label,
+        verification: z.string().regex(/^\d{6}$/),
+        // The Tailscale account the phone is signed in to, when it is the one this computer uses.
+        account: label.optional()
+      })
       .optional(),
     device: key.optional(),
     reason: z.string().max(200).optional()

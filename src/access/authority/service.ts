@@ -19,6 +19,7 @@ import {
   AccessFault,
   key,
   networkId,
+  relayed,
   snapshot,
   type Caller,
   type Payloads,
@@ -92,7 +93,7 @@ export async function serve({ directory, provider, policy, tickMs = 30_000, http
     // Losing the role ends every permission at once. The owner is told only after whatever was already
     // under way has finished, because from then on its own computer may change these machines.
     await authority.use(mine?.bindings ?? [])
-    if (mine) links.set(mine.routes)
+    if (mine) links.set(relayed(mine.routes))
     // Leave time for that answer before hanging up for good.
     else setTimeout(() => mine || links.set([]), 2000).unref()
     for (const { check } of channels) check()

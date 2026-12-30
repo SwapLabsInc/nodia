@@ -33,6 +33,8 @@ const remedies = {
     'Creation or setup was interrupted. Inspect the workspace before cleanup. Setup will not be replayed.',
   pending: 'Check AgentBox jobs and Luxor before retrying.',
   access: 'Phone access is unavailable. Run nodia access status.',
+  needs_app: 'Phone access has no app address yet. Pass --app once, or set NODIA_APP_URL.',
+  needs_workspace: 'Start a workspace that your phone can reach first. Pairing goes through it.',
   invitation: 'This invitation expired or was already used. Start pairing again.',
   verification: 'The codes do not match. Cancel, then start pairing again.',
   delegated:

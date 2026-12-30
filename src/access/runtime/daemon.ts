@@ -5,7 +5,7 @@ import { accept, connect, type Channel } from '../protocol/channel'
 import { limits } from '../protocol/limits'
 import type { Pipe } from '../protocol/pipe'
 import type { RelayLink } from '../protocol/relay-client'
-import { AccessFault, snapshot } from '../protocol/schema'
+import { AccessFault, directly, relayed, snapshot } from '../protocol/schema'
 import { startRelay, type Relay } from '../relay/server'
 import { ActivityReporter, activityIntervals } from './activity'
 import { Links, routeOf } from '../local/links'
@@ -105,8 +105,8 @@ export async function runDaemon(workspace: string, program: string) {
 
   function dial() {
     const given = replica.mine?.routes ?? []
-    const own = direct && given[0] && { ...given[0], relay: `http://127.0.0.1:${direct.port}/` }
-    links.set(own ? [...given, own] : given)
+    const own = direct ? directly(given, `http://127.0.0.1:${direct.port}/`) : []
+    links.set([...relayed(given), ...own])
   }
 
   // Compares revisions with a few siblings and lets go again. Nobody stays connected for this.

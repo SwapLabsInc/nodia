@@ -5,7 +5,7 @@ import type { Routing, State } from './state'
 export async function ticketsFor(
   peer: string,
   role: 'device' | 'node' | 'authority' | 'owner',
-  relay: string,
+  relay: string | undefined,
   routing: Routing[],
   state: State,
   expiresAt: number

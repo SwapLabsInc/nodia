@@ -50,7 +50,7 @@ const parameters = z.strictObject({
   id: z.string().regex(/^iv-[a-f0-9]{32}$/),
   relay: relayUrl,
   secret: invitationSchema.shape.secret,
-  code: accessResults['access.pair.start'].shape.code,
+  code: accessResults['access.pair.start'].shape.code.unwrap(),
   expiresAt: z.number().int().positive(),
   include: z.enum(['all', 'selected']),
   selected: z.array(z.string())

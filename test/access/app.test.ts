@@ -143,7 +143,7 @@ async function world(t: TestContext, options: { websocket?: boolean; hosts?: str
     })
     const invitation = {
       v: 1 as const,
-      relay: url,
+      meet: url,
       mailbox: await mailboxForSecret(secret),
       owner: net.owner.me.key,
       secret,
@@ -355,7 +355,7 @@ test(
     await first.page.goto(
       invitationLink(w.site.origin, {
         v: 1,
-        relay: w.url,
+        meet: w.url,
         mailbox: await mailboxForSecret(secret),
         owner: stranger.me.key,
         secret,
@@ -574,7 +574,7 @@ test('a real owner and a real phone: typed code, then the workspace', { skip }, 
   await page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
   await shot(page, 'welcome-light')
   await page.getByRole('button', { name: 'Enter a code instead' }).click()
-  await page.getByLabel('Code').fill(invited.code.toLowerCase().replace('-', ' '))
+  await page.getByLabel('Code').fill(invited.code!.toLowerCase().replace('-', ' '))
   await shot(page, 'code-light')
   await page.getByRole('button', { name: 'Connect' }).click()
   await page.waitForFunction(() =>

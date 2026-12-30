@@ -2,9 +2,9 @@ import { retryDelay } from '../protocol/limits'
 import type { Identity } from '../protocol/keys'
 import type { Pipe } from '../protocol/pipe'
 import { connectRelay, type RelayLink } from '../protocol/relay-client'
-import type { Route } from '../protocol/schema'
+import type { Endpoint, Route } from '../protocol/schema'
 
-type Dialled = { route: Route; link?: RelayLink; attempt: number; stopped: boolean }
+type Dialled = { route: Endpoint; link?: RelayLink; attempt: number; stopped: boolean }
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 export const routeOf = (route: Route) => (JSON.parse(route.ticket.body) as { route: string }).route
 
@@ -23,7 +23,7 @@ export class Links {
   get total() {
     return this.routes.size
   }
-  set(routes: Route[]) {
+  set(routes: Endpoint[]) {
     const wanted = new Map(routes.map((r) => [r.relay + ' ' + routeOf(r), r]))
     for (const [id, dialled] of this.routes)
       if (!wanted.has(id)) {

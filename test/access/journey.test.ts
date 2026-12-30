@@ -1,3 +1,4 @@
+import { relayed } from '../../src/access/protocol/schema'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -213,7 +214,7 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
   renameSync(pc.home, off)
 
   async function refresh(): Promise<Payloads['device']> {
-    const [{ relay: at, ticket }] = known.view.routes
+    const [{ relay: at, ticket }] = relayed(known.view.routes)
     const link = await connectRelay({ url: at, identity: phone.me, ticket })
     try {
       for (const { peer } of (await link.peers()).filter((p) => p.role === 'node')) {
