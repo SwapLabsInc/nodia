@@ -156,27 +156,31 @@ async function updateLease(
       )
         reason = 'refresh'
       else if (expired) {
-        try {
-          await localHub().action(box, 'pause')
-        } catch (error) {
-          // The hub could not. The provider still can: this lease is a deadline that has passed.
-          await bound(session, previous, 0).catch(() => {})
-          throw error
+        const refused = await hub?.action(box, 'pause').then(
+          () => undefined,
+          (error: unknown) => error ?? new Fault('hub')
+        )
+        if (hub && !refused) {
+          vm.state = 'PAUSED'
+          return
         }
-        vm.state = 'PAUSED'
+        // The hub could not. The provider still can: this lease is a deadline that has passed.
+        await bound(session, previous, 0).catch(() => {})
+        if (refused) throw refused
         return
       }
     }
   }
   let away = 0
   let unreadable: unknown
-  try {
-    away = awayFor(key(vm))
-  } catch (error) {
-    if (!(error instanceof Fault) || error.code !== 'power') throw error
-    // Without a readable choice the lease is the only bound: the shortest one, and never a guess.
-    unreadable = error
-  }
+  if (hub)
+    try {
+      away = awayFor(key(vm))
+    } catch (error) {
+      if (!(error instanceof Fault) || error.code !== 'power') throw error
+      // Without a readable choice the lease is the only bound: the shortest one, never a guess.
+      unreadable = error
+    }
   if (reason) saveState(dir, await arm(session, box, away, previous, reason, since))
   else await bound(session, previous!, away)
   vm.timeoutAt = session.timeoutAt.getTime()
@@ -218,17 +222,58 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   }
 }
 
-async function change(client: LuxorSandbox, vm: Candidate, req: Request): Promise<unknown> {
+async function look(
+  client: LuxorSandbox,
+  vm: Candidate,
+  dir: string,
+  req: Request,
+  hub?: ReturnType<typeof localHub>
+) {
+  const sandbox = id(vm.sandboxId)
+  const session = await client.get(sandbox)
+  try {
+    if (session.id !== sandbox) throw new Fault('stale_instance')
+    vm.state = session.state
+    if (session.state === 'RUNNING') return await updateLease(session, vm, dir, req, hub)
+    if (req.action === 'extend') throw new Error('VM already paused')
+  } finally {
+    session.release()
+  }
+}
+
+// `direct` is a tick for a machine that the hub is known not to manage.
+async function change(
+  client: LuxorSandbox,
+  vm: Candidate,
+  req: Request,
+  direct = false
+): Promise<unknown> {
   const dir = join(root, vm.name)
-  const hub = localHub()
   const box = id(vm.boxId)
   const sandbox = id(vm.sandboxId)
-  return exclusive(dir, async () => {
-    // One writer at a time. An authority that holds this lease has to let go of it first.
-    if (req.action !== 'tick')
-      await takeBack(key(vm), req.action === 'extend' || req.action === 'reconnect')
+  const vouched = async () => {
+    const hub = localHub()
     if ((await hub.box(box)) !== sandbox)
       throw new Fault('stale_instance', 'AgentBox sandbox changed')
+    return hub
+  }
+  return exclusive(dir, async () => {
+    if (req.action === 'tick') {
+      // A hub that is down, or that no longer knows this machine, changes nothing about whose it
+      // is: the local record says so. The tick then deals with the provider alone, and says why.
+      let unvouched: unknown
+      const hub = direct
+        ? undefined
+        : await vouched().catch((error: unknown) => {
+            unvouched = error ?? new Fault('hub')
+            return undefined
+          })
+      readLease(dir, box, sandbox)
+      return (await look(client, vm, dir, req, hub)) ?? unvouched
+    }
+    // One writer at a time. An authority that holds this lease has to let go of it first.
+    await takeBack(key(vm), req.action === 'extend' || req.action === 'reconnect')
+    const hub = await vouched()
     if (vm.kind === 'recoverable') {
       const pending = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
       if (!vm.jobId || pending.jobId !== vm.jobId || pending.boxId)
@@ -249,17 +294,8 @@ async function change(client: LuxorSandbox, vm: Candidate, req: Request): Promis
         return
       case 'reconnect':
         return reconnect(client, vm, dir)
-      default: {
-        const session = await client.get(sandbox)
-        try {
-          if (session.id !== sandbox) throw new Fault('stale_instance')
-          vm.state = session.state
-          if (session.state === 'RUNNING') return await updateLease(session, vm, dir, req)
-          if (req.action === 'extend') throw new Error('VM already paused')
-        } finally {
-          session.release()
-        }
-      }
+      default:
+        return look(client, vm, dir, req, hub)
     }
   })
 }
@@ -371,9 +407,29 @@ function provider() {
   return new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
 }
 
+// Machines of ours that this tick has not looked at: the hub is down, or the provider shows them
+// running and nothing manages them. The local rule holds for them all the same, and only the
+// provider can still enforce it. Where it cannot be reached either, its last deadline stands.
+async function unmanaged(
+  client: LuxorSandbox,
+  req: Request,
+  seen: Set<string>,
+  inventory?: Candidate[]
+) {
+  for (const [name, { boxId, sandboxId }] of localRecords()) {
+    if (!boxId || !sandboxId) continue
+    const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
+    const running = (i: Candidate) => i.sandboxId === sandboxId && i.state === 'RUNNING'
+    if (seen.has(key(vm)) || delegationOf(key(vm)) || (inventory && !inventory.some(running)))
+      continue
+    await change(client, vm, req, true).catch(() => {})
+  }
+}
+
 // Renew known instances first. Never wait for the entire cloud inventory to protect a live chat.
 async function renew(client: LuxorSandbox, req: Request) {
   const renewed = new Map<string, Candidate>()
+  const seen = new Set<string>()
   const failures: (ReturnType<typeof failure> & { id: string })[] = []
   const pending = new Set(req.active)
   for (const instance of await reportWork([...pending])) pending.delete(instance)
@@ -383,6 +439,7 @@ async function renew(client: LuxorSandbox, req: Request) {
       if (!boxId || !sandboxId) continue
       const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
       if (!pending.has(key(vm)) || delegationOf(key(vm))) continue
+      seen.add(key(vm))
       try {
         const problem = await change(client, vm, req)
         if (problem) failures.push({ id: key(vm), ...failure(problem, false) })
@@ -395,7 +452,7 @@ async function renew(client: LuxorSandbox, req: Request) {
       }
     }
   }
-  return { pending: [...pending], renewed, failures }
+  return { pending: [...pending], renewed, failures, seen }
 }
 
 export async function activity(active: string[]) {
@@ -411,8 +468,12 @@ export async function activity(active: string[]) {
 async function runFleet(req: Request) {
   const client = provider()
   try {
-    const { pending, renewed, failures } = await renew(client, req)
-    const inventory = await reconcile(client)
+    const { pending, renewed, failures, seen } = await renew(client, req)
+    const tick = req.action === 'tick'
+    const inventory = await reconcile(client).catch(async (error) => {
+      if (tick) await unmanaged(client, req, seen).catch(() => {})
+      throw error
+    })
     // A provider list can lag behind an acknowledged per-session update.
     for (const vm of inventory) {
       const fresh = renewed.get(key(vm))
@@ -434,12 +495,18 @@ async function runFleet(req: Request) {
     )
     if (req.target && chosen.length !== 1) throw new Fault('stale_instance', 'Stale workspace ID')
     for (const vm of chosen) {
+      seen.add(key(vm))
       try {
         const problem = await change(client, vm, req)
         if (problem) failures.push({ id: key(vm), ...failure(problem, false) })
       } catch (error) {
         failures.push({ id: key(vm), ...failure(error, false) })
       }
+    }
+    if (tick) {
+      // What is managed and not running needs nothing. Everything else of ours is looked at.
+      for (const vm of inventory) if (vm.local && vm.kind === 'managed') seen.add(key(vm))
+      await unmanaged(client, req, seen, inventory)
     }
     const remaining = inventory.filter((vm) => vm.state !== 'TERMINATED')
     const billed = req.action === 'tick' ? undefined : await costs(client, remaining)

@@ -389,6 +389,48 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     assert.equal(row(last, agent).state, 'RUNNING')
   },
 
+  async hubless(w) {
+    const [quiet, chat, build, orphan] = [1, 2, 3, 4].map(w.machine)
+    build.building = true
+    // The hub has lost this one. The provider still runs it, and the local record says whose it is.
+    orphan.unlisted = true
+    const first = await w.tick(chat)
+    assert.deepEqual(first.failures, [])
+    near(quiet.deadline, t0 + 4 * hour)
+    near(orphan.deadline, t0 + idle)
+
+    // The hub is gone, as after a restart of this computer. Orca keeps asking.
+    w.hub.down = true
+    w.pass(beat)
+    await assert.rejects(w.tick(chat))
+    near(quiet.deadline, t0 + idle)
+    near(chat.deadline, Date.now() + idle)
+    while (Date.now() < t0 + idle) {
+      w.pass(beat)
+      await assert.rejects(w.tick(chat))
+    }
+    // Nothing here can pause a VM any more, so the provider was told to: at 15 minutes, not at 240.
+    w.pass(beat)
+    assert.deepEqual([quiet.stoppedBy, orphan.stoppedBy], ['provider', 'provider'])
+    assert.deepEqual([chat.state, build.state], ['RUNNING', 'RUNNING'])
+    assert(Date.now() <= t0 + idle + beat)
+
+    // The chat ends. Its machine gets the same 15 minutes and no more.
+    for (let at = 0; at < idle + beat; at += beat) {
+      await assert.rejects(w.tick())
+      w.pass(beat)
+    }
+    assert.equal(chat.stoppedBy, 'provider')
+    assert.equal(build.state, 'RUNNING')
+    assert.deepEqual(w.changes, [])
+
+    // With the hub back, a machine that is still running has its chosen time again.
+    w.hub.down = false
+    const back = await w.tick()
+    assert.deepEqual(back.failures, [])
+    near(build.deadline, Date.now() + 4 * hour)
+  },
+
   // Runs on the real clock: the authority that answers lives outside this process.
   async held(w) {
     const m = w.machine(1)
@@ -572,6 +614,7 @@ const titles = {
   setting: 'a new choice, a lost reply and an hour of heartbeats each cost the provider little',
   unreadable: 'a choice that cannot be read leaves the local rule and the shortest bound',
   astray: 'a refused pause falls to the provider, and a lease from a jumped clock is cut back',
+  hubless: 'without the hub the local rule still holds, enforced by the provider alone',
   returned: 'a person who reconnects to a VM that ran past its window starts a new one'
 }
 for (const [name, title] of Object.entries(titles))
