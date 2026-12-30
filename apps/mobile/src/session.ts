@@ -33,6 +33,8 @@ export class TerminalSession {
   private told = false
   private closed = false
   private wakeUp?: () => void
+  // Somebody is looking again: the next wait is none.
+  private hurry = false
   private size?: { cols: number; rows: number }
   constructor(
     readonly row: Row,
@@ -80,8 +82,10 @@ export class TerminalSession {
       }
       if (this.closed) return
       this.listener.status({ kind: refused ? 'refused' : 'waiting' })
+      if (this.hurry) attempt = 0
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, retryDelay(attempt))
+        const timer = setTimeout(resolve, this.hurry ? 0 : retryDelay(attempt))
+        this.hurry = false
         this.wakeUp = () => {
           clearTimeout(timer)
           resolve()
@@ -196,6 +200,7 @@ export class TerminalSession {
     if (info) this.learn(info)
   }
   reconnect() {
+    this.hurry = true
     ;(this.channel ?? this.attaching)?.close()
     this.wakeUp?.()
   }

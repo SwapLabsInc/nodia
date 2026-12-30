@@ -120,7 +120,8 @@ export class Session {
     const { replica, terminals, key } = this
     return {
       'directory.version': () => replica.version,
-      'directory.fetch': ({ have }) => {
+      // Counts as work, by being a promise: its reply can be a hundred thousand times its question.
+      'directory.fetch': async ({ have }) => {
         if (have && !newer(replica.version, have)) return {}
         // Devices only ever receive their own envelope.
         const isDevice = this.callers().includes('inventory')

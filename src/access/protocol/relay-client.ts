@@ -141,7 +141,12 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
   let closing = false
   let sequence = 0
   let sending: Promise<void> | undefined
-  const flush = () => (sending ??= drain().finally(() => (sending = undefined)))
+  const flush = (): Promise<void> =>
+    (sending ??= drain().then(() => {
+      sending = undefined
+      // Queued after the last look and before this.
+      if (queue.length && !ended.signal.aborted) return flush()
+    }))
   async function drain() {
     try {
       while (queue.length && !ended.signal.aborted) {

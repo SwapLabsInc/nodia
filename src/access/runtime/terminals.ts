@@ -91,8 +91,11 @@ export class Terminals {
           const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
           peer.close()
           return info
-        } catch {
+        } catch (error) {
           const { version: _version, exited, ...rest } = saved
+          // It did not answer in time, and may well be running.
+          if (error instanceof AccessFault && error.code === 'unavailable')
+            return { ...rest, state: 'running', activity: 'unknown' }
           // No exit was recorded, so the program was cut off. That is not the same as finishing.
           return {
             ...rest,

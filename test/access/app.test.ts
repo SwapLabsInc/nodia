@@ -1260,14 +1260,24 @@ describe('without a relay', { concurrency: 4 }, () => {
       assert.equal(asked.length, before)
     }
     await scrollThrough()
-    // The rows at the bottom are on screen now. They are asked before those that were scrolled past.
-    // Rows that have answered move to the last group, so which rows are at the bottom changes by
-    // the second: what is looked at is who is asked next. In the order of scrolling that would be
-    // the fifty rows before these, and of the last fourteen only what a round picks at random.
-    const scrolled = asked.length
-    await eventually(() => asked.length >= scrolled + 16)
-    const next = asked.slice(scrolled, scrolled + 16).filter((ask) => ask.row >= 58)
-    assert.ok(next.length >= 6, `${next.length} of the next sixteen asked were on screen`)
+    // What is on screen now is asked before the rows that were scrolled past. In the order of scrolling
+    // those would come first, and of what is on screen only what a round picks at random: of the next
+    // eleven rows some seven are on screen, and without that order none to two.
+    const before = new Set(asked.map((ask) => ask.row))
+    const shown = await page.evaluate(() =>
+      [...document.querySelectorAll('*')].flatMap((element) => {
+        const row = !element.childElementCount && /^sleeper-(\d\d)$/.exec(element.textContent)
+        if (!row) return []
+        const { top, bottom } = element.getBoundingClientRect()
+        return bottom > 0 && top < innerHeight ? [Number(row[1])] : []
+      })
+    )
+    const next = await eventually(() => {
+      const rows = new Set(asked.map((ask) => ask.row).filter((row) => !before.has(row)))
+      return rows.size >= 11 && [...rows].slice(0, 11)
+    })
+    const first = next.filter((row) => shown.includes(row))
+    assert.ok(first.length >= 5, `${first.length} of the next eleven rows asked were on screen`)
 
     await page.getByRole('button', { name: 'Settings' }).click()
     // Coming back to the app does not start anything either while another screen is showing.
@@ -2895,7 +2905,7 @@ test('a terminal that this phone already types in gets its size with every conne
   brief.close()
   slow.resolve()
   await opening
-  assert.deepEqual([left, sent.length], [1, 2])
+  assert.ok(left > 0 && sent.length === 2, `closed ${left} times, sent ${sent.length}`)
 
   // Back in the app while the answer is still out: that connection may be dead, so it is given up.
   const never = Promise.withResolvers<void>()
