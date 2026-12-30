@@ -760,6 +760,8 @@ test('reinstalling with another address, another name or none takes effect and e
 
   const ticket = await w.net.ticket(who.me.key, 'device')
   const input = { network: w.net.id, owner: w.net.owner.me.key, target: node.target }
+  // The first time, a newer program arrives together with the new address.
+  ;(globalThis as { NODIA_RUNTIME?: string }).NODIA_RUNTIME = bundle() + '\n// newer'
   const port = await freePort()
   const moved = `http://127.0.0.1:${port}/`
   const answer = (url: string, name: string) =>

@@ -5,7 +5,7 @@ import { dial } from '../local/peer'
 import type { HostInfo } from './host'
 import { directory } from './store'
 
-const answerMs = 2000
+const answerMs = 1500
 const most = 64
 
 // What the terminal hosts say right now. The daemon is not asked, so this also answers while it is

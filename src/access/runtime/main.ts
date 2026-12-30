@@ -76,8 +76,15 @@ async function main(): Promise<unknown> {
       // A process still using the previous binding or address ends here, and one that was running
       // comes back with the new one. Terminals live in their own processes.
       if (before !== undefined && before !== readFileSync(path, 'utf8')) {
-        const running = runningPid(join(directory(id), 'daemon.pid')) !== undefined
+        const lock = join(directory(id), 'daemon.pid')
+        const running = runningPid(lock) !== undefined
         await stop(id)
+        // Taking the old process for the new one would report an address that is not in effect.
+        if (runningPid(lock) !== undefined)
+          throw new AccessFault(
+            'unavailable',
+            'The workspace runtime did not stop. Run nodia access enroll again.'
+          )
         if (running) await start(id)
       }
       return result
