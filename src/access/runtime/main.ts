@@ -33,7 +33,7 @@ async function ask(message: object, id = workspace(), timeoutMs = 20_000) {
 // A few lines of shell restart the process after a crash and cost almost no memory while idle.
 const supervisor = `
 delay=1
-while :; do
+while [ -e "$1" ]; do
   start=$(date +%s)
   "$0" "$1" daemon "$2"
   code=$?
@@ -126,6 +126,9 @@ async function main(): Promise<unknown> {
       await stop()
       const dir = directory(workspace())
       if (!existsSync(dir)) return {}
+      // One that hangs would go on serving phones after this has said that it is gone.
+      const hung = runningPid(join(dir, 'daemon.pid'))
+      if (hung !== undefined) process.kill(hung, 'SIGKILL')
       process.chdir(dir)
       for (const name of existsSync('t') ? readdirSync('t') : [])
         if (name.endsWith('.sock')) {

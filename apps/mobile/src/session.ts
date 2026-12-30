@@ -24,6 +24,8 @@ export class TerminalSession {
   cursor?: number
   info: TerminalInfo
   private channel?: Channel<'runtime'>
+  // The one that is being attached. It can end or be given up before there is an answer.
+  private attaching?: Channel<'runtime'>
   private stream = 0
   private outbox: Bytes[] = []
   private unconfirmed = new Set<string>()
@@ -31,6 +33,8 @@ export class TerminalSession {
   private told = false
   private closed = false
   private wakeUp?: () => void
+  // Somebody is looking again: the next wait is none.
+  private hurry = false
   private size?: { cols: number; rows: number }
   constructor(
     readonly row: Row,
@@ -48,8 +52,16 @@ export class TerminalSession {
       let refused = false
       this.listener.status({ kind: 'connecting' })
       try {
-        const channel = await this.open()
-        await this.attach(channel)
+        const channel = (this.attaching = await this.open())
+        try {
+          await this.attach(channel)
+        } catch (error) {
+          // Nobody else knows of this connection, and a relay allows each phone only so many.
+          channel.close()
+          throw error
+        } finally {
+          this.attaching = undefined
+        }
         attempt = 0
         this.listener.status({ kind: 'live' })
         await channel.closed
@@ -70,8 +82,10 @@ export class TerminalSession {
       }
       if (this.closed) return
       this.listener.status({ kind: refused ? 'refused' : 'waiting' })
+      if (this.hurry) attempt = 0
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, retryDelay(attempt))
+        const timer = setTimeout(resolve, this.hurry ? 0 : retryDelay(attempt))
+        this.hurry = false
         this.wakeUp = () => {
           clearTimeout(timer)
           resolve()
@@ -97,6 +111,14 @@ export class TerminalSession {
     channel.onevent = (event) => {
       if (event.event === 'terminal.info' && event.info.life === this.info.life)
         this.learn(event.info)
+      // Its process is gone and the workspace is not. Asking again tells what became of it. One that
+      // had finished has nothing more to say, and what it said stays.
+      if (
+        event.event === 'terminal.detached' &&
+        event.life === this.info.life &&
+        this.info.state === 'running'
+      )
+        channel.close()
     }
     const { cursor, gap, info } = await channel.call('terminal.attach', {
       ...this.target,
@@ -178,14 +200,15 @@ export class TerminalSession {
     if (info) this.learn(info)
   }
   reconnect() {
-    this.channel?.close()
+    this.hurry = true
+    ;(this.channel ?? this.attaching)?.close()
     this.wakeUp?.()
   }
   close() {
     this.closed = true
     // What was typed before leaving still goes out.
     if (this.channel) this.flush(this.channel, 31)
-    this.channel?.close()
+    ;(this.channel ?? this.attaching)?.close()
     this.wakeUp?.()
   }
 }

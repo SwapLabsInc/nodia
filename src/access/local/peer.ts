@@ -70,7 +70,14 @@ export class LocalPeer {
         )
         continue
       }
-      const message = JSON.parse(text(body)) as Message
+      let message: Message
+      try {
+        message = JSON.parse(text(body))
+        if (typeof message !== 'object' || message === null) throw new Error('Not a message')
+      } catch {
+        // Whoever sends that is no peer. It must not take the process with it: that may be a terminal.
+        return void this.socket.destroy()
+      }
       const call = typeof message.re === 'number' ? this.calls.get(message.re) : undefined
       if (call) {
         this.calls.delete(message.re as number)

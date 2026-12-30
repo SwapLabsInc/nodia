@@ -86,7 +86,10 @@ export class Terminals {
     } catch {
       throw new AccessFault('not_found', 'This terminal is no longer running')
     }
-    const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
+    const { info } = await askHost<{ info: HostInfo }>(peer, { do: 'info' }).catch((error) => {
+      peer.close()
+      throw error
+    })
     if (life !== undefined && info.life !== life) {
       peer.close()
       throw new AccessFault('stale_target', 'This terminal was restarted')
@@ -101,8 +104,11 @@ export class Terminals {
           const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
           peer.close()
           return info
-        } catch {
+        } catch (error) {
           const { version: _version, exited, ...rest } = saved
+          // It did not answer in time, and may well be running.
+          if (error instanceof AccessFault && error.code === 'unavailable')
+            return { ...rest, state: 'running', activity: 'unknown' }
           // No exit was recorded, so the program was cut off. That is not the same as finishing.
           return {
             ...rest,
@@ -113,14 +119,18 @@ export class Terminals {
       })
     )
   }
-  async create(input: {
-    kind: Kind
-    title?: string
-    argv?: string[]
-    cols: number
-    rows: number
-    cwd?: string
-  }): Promise<HostInfo> {
+  async create(
+    input: {
+      kind: Kind
+      title?: string
+      argv?: string[]
+      cols: number
+      rows: number
+      cwd?: string
+    },
+    // Throws when whoever asked may not have it any more. Asked last, because the rest takes time.
+    allowed: () => void = () => {}
+  ): Promise<HostInfo> {
     const existing = await this.list()
     const ended = existing.filter((t) => t.state !== 'running')
     while (existing.length >= maxTerminals) {
@@ -148,6 +158,7 @@ export class Terminals {
       rows: input.rows,
       ...(start?.chat ? { chat: start.chat } : {})
     }
+    allowed()
     const child = spawn(process.execPath, [this.program, 'host', this.dir], {
       cwd: this.dir,
       detached: true,
@@ -187,7 +198,10 @@ export async function askHost<T>(peer: LocalPeer, message: Record<string, unknow
   let reply: Record<string, unknown>
   try {
     reply = await peer.ask(message)
-  } catch {
+  } catch (error) {
+    // One that does not answer in time may still run, and may have done what it was asked.
+    if ((error as Error).message === 'timeout')
+      throw new AccessFault('unavailable', 'This terminal does not answer')
     throw new AccessFault('not_found', 'This terminal is no longer running')
   }
   if (reply.error === undefined) return reply as T
