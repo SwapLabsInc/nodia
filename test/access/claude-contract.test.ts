@@ -773,6 +773,14 @@ test('the chat is planned from the version, and no hook asks where nobody is ask
   // Set to nothing, it is not set.
   assert.equal((await started('2.1.358', { [skipped]: '' })).asks, true)
 
+  // A profile that prints half a line, ends at the first command that fails, and has a function of
+  // that name, which `exec claude` does not start either.
+  const own = join(home, 'bin', 'own')
+  const profile = "printf title\nset -e\nclaude() { return 1; }\n"
+  writeFileSync(own, `#!/bin/sh\n${profile}eval "$2"\n`, { mode: 0o755 })
+  const usual = { HOME: home, ...fakeClaude(home) }
+  assert.deepEqual((await claudeStart(own, program, join(home, 'runtime'), home, usual)).chat, {})
+
   // Asked in the project's folder, where a version manager may choose another one. And answered
   // when the answer is there: a login profile may leave something running. That is not ours to
   // end, and a shell that is started later would not start it again.

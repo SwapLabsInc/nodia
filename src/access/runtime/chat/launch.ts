@@ -125,11 +125,12 @@ export async function claudeStart(
   }
   // Where no mod may come from a folder, Claude Code ends at the flag, here as at its start. The
   // flag takes its value with `=`: a wrapper of `claude` may let it have several, and then `plugin`
-  // would be one of them. Nothing that only one kind of shell understands: a login shell may be
-  // fish.
+  // would be one of them. `command` as the start uses `exec`: neither is a function of the profile's.
+  // The profile may have printed half a line or turned on `set -e`. Nothing that only one kind of
+  // shell understands: a login shell may be fish.
   const lists =
-    'claude --plugin-dir="$NODIA_CLAUDE_MOD" plugin list >/dev/null && echo nodia-listed'
-  const asks = `echo nodia-asks; printenv ${unasked}; echo nodia-version; claude --version`
+    'command claude --plugin-dir="$NODIA_CLAUDE_MOD" plugin list >/dev/null && echo nodia-listed'
+  const asks = `echo; echo nodia-asks; printenv ${unasked} || true; echo nodia-version; command claude --version`
   const read = (said: string): ClaudeStart | undefined => {
     const found = version.exec(said)
     if (!found) return
