@@ -77,10 +77,12 @@ const shuffled = <T>(items: T[]) =>
 
 // Tries each way in order and starts the next when one fails or stays quiet for a moment. One way
 // failing never ends another: there is an error only when all have failed, or when the workspace
-// itself has answered and refused. The first channel wins and any other is closed.
+// itself has answered and refused. The first channel wins and any other is closed. `stop` ends all
+// of it at once, also a way that has not begun.
 function firstOf<T extends { close: () => void }>(
   ways: ((signal: AbortSignal) => Promise<T>)[],
-  failure: AccessFault
+  failure: AccessFault,
+  stop?: AbortSignal
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const over = new AbortController()
@@ -94,12 +96,15 @@ function firstOf<T extends { close: () => void }>(
       settled = true
       clearTimeout(timer)
       clearTimeout(deadline)
+      stop?.removeEventListener('abort', stopped)
       over.abort()
       if ('value' in outcome) resolve(outcome.value)
       else reject(outcome.error)
     }
     const giveUp = () => finish({ error: refused ? new Refused() : failure })
     const deadline = setTimeout(giveUp, limits.openMs)
+    const stopped = () => finish({ error: silent() })
+    stop?.addEventListener('abort', stopped, { once: true })
     const start = () => {
       clearTimeout(timer)
       if (settled || next === ways.length) return
@@ -117,6 +122,7 @@ function firstOf<T extends { close: () => void }>(
         }
       )
     }
+    if (stop?.aborted) return stopped()
     start()
     if (!ways.length) giveUp()
   })
@@ -149,6 +155,8 @@ export class Network {
   private looked = new Map<string, number>()
   // When each workspace last answered, and whether at an address of its own. Only for showing.
   private heard = new Map<string, { at: number; own: boolean }>()
+  // Workspaces that have let this phone in since everything was last asked afresh.
+  private greeted = new Set<string>()
   private round = 0
   private waiting: { node: string; ways: string[] }[] = []
   private looking = 0
@@ -208,6 +216,7 @@ export class Network {
     this.links.clear()
     this.atRelay = undefined
     this.own.clear()
+    this.greeted.clear()
     this.looked.clear()
   }
 
@@ -220,6 +229,8 @@ export class Network {
     const own = this.own.get(row.node)
     if (this.atRelay?.has(row.node) || own === 'online') return 'online'
     if (own === 'refused') return own
+    // Nobody has looked since, and it let this phone in.
+    if (!own && this.greeted.has(row.node)) return 'online'
     const asking = relayed(this.directory().view.routes).length > 0 && !this.atRelay
     return asking || (this.ways(row).length > 0 && !own) ? undefined : 'silent'
   }
@@ -476,7 +487,8 @@ export class Network {
   }
 
   // Goes straight to the runtime of this exact workspace: at its own address first, then by a relay.
-  runtime(row: Row): Promise<Channel<'runtime'>> {
+  // `stop` gives up at once, whatever was under way, and closes a channel that was already there.
+  runtime(row: Row, stop?: AbortSignal): Promise<Channel<'runtime'>> {
     const { node } = row
     if (!node)
       return Promise.reject(
@@ -500,7 +512,7 @@ export class Network {
         const channel = await greet(await link.open(node))
         // This socket exists for this one channel.
         void channel.closed.then(end)
-        return channel
+        return { channel, own: true, close: () => channel.close() }
       } catch (error) {
         end()
         throw error
@@ -517,7 +529,8 @@ export class Network {
             pipe.close()
             throw silent()
           }
-          return greet(pipe)
+          const channel = await greet(pipe)
+          return { channel, own: false, close: () => channel.close() }
         }
     )
     return firstOf(
@@ -527,8 +540,17 @@ export class Network {
         usesTailscale(row)
           ? 'This workspace cannot be reached. Check that Tailscale is on.'
           : 'This workspace cannot be reached right now'
-      )
-    )
+      ),
+      stop
+    ).then(({ channel, own }) => {
+      // Nothing says more surely that a workspace answers than its own greeting.
+      this.greeted.add(node)
+      this.heard.set(node, { at: Date.now(), own })
+      this.onchange?.()
+      stop?.addEventListener('abort', () => channel.close(), { once: true })
+      if (stop?.aborted) channel.close()
+      return channel
+    })
   }
   // Only a relay carries the service that starts workspaces. It has no address of its own.
   canStart() {
