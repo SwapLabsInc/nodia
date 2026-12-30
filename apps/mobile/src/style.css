@@ -27,6 +27,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }
 body {
   background: var(--back);
@@ -67,7 +68,7 @@ code { font: 0.9375em ui-monospace, 'SF Mono', Menlo, 'Roboto Mono', monospace; 
 .button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .button.quiet { background: none; border-color: transparent; color: var(--accent); padding-inline: 0.625rem; }
 .button.danger { color: var(--bad); }
-.button:disabled { opacity: 0.5; cursor: default; }
+.button:disabled, .button[aria-disabled='true'] { opacity: 0.5; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .actions { display: flex; gap: 0.625rem; }
 .actions.wrap { flex-wrap: wrap; }

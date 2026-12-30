@@ -3,6 +3,7 @@ import { hex, random } from '../../../src/access/protocol/bytes'
 import {
   AccessFault,
   label as labelSchema,
+  type FaultCode,
   type Invitation,
   type OperationView,
   type Reply,
@@ -10,14 +11,15 @@ import {
   type TerminalInfo
 } from '../../../src/access/protocol/schema'
 import { retryDelay } from '../../../src/access/protocol/limits'
-import { ago, button, day, duration, h } from './dom'
-import { Network, openDirectory, usesTailscale, type Directory } from './network'
+import { ago, button, change, day, duration, h } from './dom'
+import { Network, Refused, openDirectory, usesTailscale, type Directory } from './network'
 import { defaultRelay, installed, pairOnce, platform, type Way } from './pairing'
 import { TerminalSession, type Status } from './session'
 import { forget, load, loadPaired, openDevice, save, type Device, type Paired } from './storage'
 
 declare const VERSION: string
-type Freshness = 'checking' | 'fresh' | 'offline'
+// `refused`: every address that answered turned this phone away, and none of them proved who it is.
+type Freshness = 'checking' | 'fresh' | 'offline' | 'refused'
 const root = document.getElementById('app')!
 const live = h('div', { class: 'visually-hidden', attrs: { 'aria-live': 'polite' } })
 document.body.append(live)
@@ -53,8 +55,20 @@ const bar = (title: Node | string, left?: Node, right?: Node) =>
     right ?? h('span')
   )
 const back = (run: () => void) => button('Back', run, 'quiet')
-const words = (error: unknown) =>
-  error instanceof AccessFault ? error.message : 'Something went wrong. Try again.'
+const sentences: Partial<Record<FaultCode, string>> = {
+  revoked: 'This phone was removed. Its access has ended.'
+}
+// A fault that carries nothing but its code has no words a person could read.
+function words(error: unknown) {
+  const unknown = 'Something went wrong. Try again.'
+  if (!(error instanceof AccessFault)) return unknown
+  return error.message === error.code ? (sentences[error.code] ?? unknown) : error.message
+}
+const removed = {
+  title: 'This phone was removed',
+  text: 'Its access was ended from your computer. To use it again, connect it again.'
+}
+const refusedLine = new Refused().message
 
 function message(title: string, text: string, ...actions: Node[]) {
   screen(() =>
@@ -104,7 +118,9 @@ function welcome(problem?: string) {
             'div',
             { class: 'actions' },
             button('Scan the code', scanning, safari ? '' : 'primary'),
-            codeRelay && button('Enter a code instead', () => typing(codeRelay!), 'quiet')
+            codeRelay && button('Enter a code instead', () => typing(codeRelay!), 'quiet'),
+            // Still connected, as far as anybody has proven. There has to be a way back.
+            paired && !blocked && button('Not now', list, 'quiet')
           ),
           // A short code has no room for an address, so without a relay the link has to be opened.
           codeRelay === null &&
@@ -309,15 +325,25 @@ let lookedAt = 0
 // Raised whenever everything starts over, so a round that began before then publishes nothing.
 let turn = 0
 // Only while somebody has the list in front of them: soon when nothing answered, now and then when
-// it did. Nothing is asked from the background or from behind another screen.
+// something did, also when all it said was no.
 function lookAgain() {
   clearTimeout(again)
   if (document.visibilityState !== 'visible' || !paired || blocked || !current) return
   const wait =
-    freshness === 'fresh'
-      ? Math.max(0, lookedAt + lookEveryMs - Date.now())
-      : 1000 + retryDelay(misses)
+    freshness === 'checking'
+      ? 0
+      : freshness === 'offline'
+        ? 1000 + retryDelay(misses)
+        : Math.max(0, lookedAt + lookEveryMs - Date.now())
   again = setTimeout(() => void refresh(), wait)
+}
+// Nothing is asked from the background or from behind another screen. Whatever was being asked,
+// and whatever was waiting to be, ends at once.
+function standDown() {
+  clearTimeout(again)
+  turn++
+  refreshing = undefined
+  network.rest()
 }
 // Rows on screen are the only ones asked whether they answer, each at its own address.
 function watch() {
@@ -348,15 +374,12 @@ function refresh(): Promise<void> {
         current?.()
       })
       watch()
-      const { answered, trust, revoked } = await round
+      const { answered, refused, trust, revoked } = await round
       await saving
       if (mine !== turn) return
-      freshness = answered ? 'fresh' : 'offline'
+      freshness = answered ? 'fresh' : refused ? 'refused' : 'offline'
       blocked = revoked
-        ? {
-            title: 'This phone was removed',
-            text: 'Its access was ended from your computer. To use it again, connect it again.'
-          }
+        ? removed
         : trust && {
             title: 'This list cannot be trusted',
             text:
@@ -370,7 +393,7 @@ function refresh(): Promise<void> {
       if (mine === turn) {
         refreshing = undefined
         lookedAt = Date.now()
-        misses = freshness === 'fresh' ? 0 : misses + 1
+        misses = freshness === 'offline' ? misses + 1 : 0
         current?.()
         lookAgain()
       }
@@ -402,16 +425,18 @@ const seen: Record<Row['observed']['value'], string> = {
 // The four facts stay separate: what was last seen, whether it answers, what is allowed, how old this is.
 function facts(row: Row) {
   const { observed, capabilities } = row
-  const reachable = network.reachable(row)
+  const reach = network.reach(row)
   const lines = [
     `Last seen ${seen[observed.value]}, ${ago(observed.at)}`,
-    reachable === undefined
+    reach === undefined
       ? 'Checking the connection…'
-      : reachable
+      : reach === 'online'
         ? 'Online'
-        : usesTailscale(row)
-          ? "Can't reach it. Check that Tailscale is on."
-          : "Can't reach it right now"
+        : reach === 'refused'
+          ? refusedLine
+          : usesTailscale(row)
+            ? "Can't reach it. Check that Tailscale is on."
+            : "Can't reach it right now"
   ]
   let reason: string | undefined
   if (!canAttach()) reason = 'This phone can see the list only.'
@@ -420,78 +445,157 @@ function facts(row: Row) {
       observed.value === 'paused'
         ? 'Joins the next time you start it from your computer.'
         : 'Not set up for phones yet.'
-  else if (reachable === false)
+  else if (reach === 'silent')
     reason =
       capabilities.wake && network.canStart()
         ? undefined
         : observed.value === 'paused' || observed.value === 'running'
           ? 'If it is paused, resume it from your computer.'
           : undefined
-  return { lines, reachable, reason }
+  return { lines, reach, reason }
 }
 const providers = { docker: 'Docker', ssh: 'SSH', luxor: 'Luxor' }
 const describe = (row: Row) => `${providers[row.provider]} · ${row.workspace.slice(-4)}`
 
+// One row of the list. It is built once and afterwards changed only where something differs, so the
+// focus and a finger that is already on a button survive every new answer.
+function rowView() {
+  let row: Row
+  const name = h('h2')
+  const kind = h('span', { class: 'small' })
+  const state = h('p', { class: 'state' })
+  const last = h('p', { class: 'small' })
+  const note = h('p', { class: 'small' })
+  const why = h('p', { class: 'small' })
+  const open = button('Open', () => workspace(row))
+  const start = button('Start…', () => void waking(row), 'primary')
+  const again = button('Connect again', () => welcome())
+  const actions = h('div', { class: 'actions' }, open, start, again)
+  const element = h(
+    'li',
+    { class: 'row' },
+    h('div', { class: 'what' }, name, kind),
+    state,
+    last,
+    note,
+    why,
+    actions
+  )
+  function update(next: Row) {
+    row = next
+    const { lines, reach, reason } = facts(row)
+    const allowed = !blocked && !expired()
+    const mayOpen = canAttach() && row.capabilities.attach && allowed
+    const mayStart =
+      reach === 'silent' &&
+      row.capabilities.wake &&
+      network.canStart() &&
+      directory.view.scopes.includes('wake') &&
+      allowed
+    if (element.dataset.workspace !== row.workspace) element.dataset.workspace = row.workspace
+    change(name, { text: row.label })
+    change(kind, { text: describe(row) })
+    change(state, { text: lines[1], class: reach === 'online' ? 'state on' : 'state' })
+    change(last, { text: lines[0] })
+    change(note, { text: row.note ?? '', hidden: !row.note })
+    change(why, { text: reason ?? '', hidden: !reason })
+    change(open, {
+      hidden: !mayOpen,
+      class: reach === 'online' ? 'button primary' : 'button',
+      off: reach === 'silent' || reach === 'refused',
+      label: `Open ${row.label}`
+    })
+    change(start, { hidden: !mayStart, label: `Start ${row.label}` })
+    change(again, { hidden: reach !== 'refused' || !allowed })
+    change(actions, { hidden: !mayOpen && !mayStart && reach !== 'refused' })
+  }
+  return { element, update }
+}
+
 function list() {
   screen((signal) => {
-    const render = () => {
-      const { rows } = directory.view
-      const old = freshness === 'offline'
-      show(
-        bar('Workspaces', undefined, button('Settings', settings, 'quiet')),
-        h(
-          'main',
-          { class: 'page list' },
-          blocked &&
-            h(
-              'section',
-              { class: 'banner', attrs: { role: 'alert' } },
-              h('h2', {}, blocked.title),
-              h('p', {}, blocked.text),
-              button('Connect again', () => welcome(), 'primary')
-            ),
-          !blocked &&
-            expired() &&
-            h(
-              'section',
-              { class: 'banner', attrs: { role: 'alert' } },
-              h('h2', {}, 'Access has ended'),
-              h(
-                'p',
-                {},
-                `It ended on ${day(directory.view.until)}, because your computer has not renewed it. Use Nodia on your computer, then refresh.`
-              )
-            ),
-          h(
-            'div',
-            { class: 'freshness', attrs: { 'aria-live': 'polite' } },
-            h(
-              'span',
-              {},
-              freshness === 'checking'
-                ? 'Checking for changes…'
-                : old
-                  ? `Nothing answered. This list is from ${day(directory.checkedAt)}.`
-                  : `Up to date, ${ago(directory.checkedAt)}`
-            ),
-            button('Refresh', startOver, 'quiet', { disabled: freshness === 'checking' })
-          ),
-          rows.length
-            ? h('ul', { class: 'rows' }, ...rows.map(item))
-            : h(
-                'p',
-                { class: 'empty' },
-                'No workspaces yet. When you create one on your computer, it appears here by itself.'
-              ),
-          update &&
-            h(
-              'div',
-              { class: 'freshness' },
-              h('span', {}, 'A new version of this app is ready.'),
-              button('Update', () => update?.postMessage('activate'), 'quiet')
-            )
-        )
+    const notice = h('section', { class: 'banner', attrs: { role: 'alert' } })
+    let noticed: string | undefined
+    const status = h('span')
+    const asking = button('Refresh', startOver, 'quiet')
+    const rows = h('ul', { class: 'rows' })
+    const views = new Map<string, ReturnType<typeof rowView>>()
+    const none = h(
+      'p',
+      { class: 'empty' },
+      'No workspaces yet. When you create one on your computer, it appears here by itself.'
+    )
+    const newer = h(
+      'div',
+      { class: 'freshness' },
+      h('span', {}, 'A new version of this app is ready.'),
+      button('Update', () => update?.postMessage('activate'), 'quiet')
+    )
+    show(
+      bar('Workspaces', undefined, button('Settings', settings, 'quiet')),
+      h(
+        'main',
+        { class: 'page list' },
+        notice,
+        h('div', { class: 'freshness', attrs: { 'aria-live': 'polite' } }, status, asking),
+        rows,
+        none,
+        newer
       )
+    )
+    const render = () => {
+      const say = blocked
+        ? { ...blocked, again: true }
+        : expired()
+          ? {
+              title: 'Access has ended',
+              text: `It ended on ${day(directory.view.until)}, because your computer has not renewed it. Use Nodia on your computer, then refresh.`,
+              again: false
+            }
+          : freshness === 'refused'
+            ? {
+                title: 'This phone may have been removed',
+                text: 'Every workspace that answered refused this phone. It may have been removed on your computer.',
+                again: true
+              }
+            : undefined
+      const saying = JSON.stringify(say ?? null)
+      if (saying !== noticed) {
+        noticed = saying
+        notice.replaceChildren(
+          ...(say ? [h('h2', {}, say.title), h('p', {}, say.text)] : []),
+          ...(say?.again ? [button('Connect again', () => welcome(), 'primary')] : [])
+        )
+        notice.hidden = !say
+      }
+      change(status, {
+        text:
+          freshness === 'checking'
+            ? 'Checking for changes…'
+            : freshness === 'fresh'
+              ? `Up to date, ${ago(directory.checkedAt)}`
+              : freshness === 'offline'
+                ? `Nothing answered. This list is from ${day(directory.checkedAt)}.`
+                : `This list is from ${day(directory.checkedAt)}.`
+      })
+      change(asking, { off: freshness === 'checking' })
+      const wanted = directory.view.rows
+      const kept = new Set(wanted.map((row) => row.workspace))
+      for (const [workspace, view] of views)
+        if (!kept.has(workspace)) {
+          view.element.remove()
+          views.delete(workspace)
+        }
+      wanted.forEach((row, index) => {
+        let view = views.get(row.workspace)
+        if (!view) views.set(row.workspace, (view = rowView()))
+        view.update(row)
+        if (rows.children[index] !== view.element)
+          rows.insertBefore(view.element, rows.children[index] ?? null)
+      })
+      change(rows, { hidden: !wanted.length })
+      change(none, { hidden: wanted.length > 0 })
+      change(newer, { hidden: !update })
     }
     current = () => {
       render()
@@ -506,46 +610,13 @@ function list() {
       },
       { passive: true, signal }
     )
-    signal.addEventListener('abort', () => clearTimeout(settle))
+    signal.addEventListener('abort', () => {
+      clearTimeout(settle)
+      standDown()
+    })
     current()
     lookAgain()
   })
-}
-function item(row: Row) {
-  const { lines, reachable, reason } = facts(row)
-  const mayOpen = canAttach() && row.capabilities.attach && !blocked && !expired()
-  const mayWake =
-    reachable === false &&
-    row.capabilities.wake &&
-    network.canStart() &&
-    directory.view.scopes.includes('wake') &&
-    !blocked &&
-    !expired()
-  return h(
-    'li',
-    { class: 'row', attrs: { 'data-workspace': row.workspace } },
-    h(
-      'div',
-      { class: 'what' },
-      h('h2', {}, row.label),
-      h('span', { class: 'small' }, describe(row))
-    ),
-    h('p', { class: reachable ? 'state on' : 'state' }, lines[1]),
-    h('p', { class: 'small' }, lines[0]),
-    row.note && h('p', { class: 'small' }, row.note),
-    reason && h('p', { class: 'small' }, reason),
-    h(
-      'div',
-      { class: 'actions' },
-      mayOpen &&
-        button('Open', () => workspace(row), reachable ? 'primary' : '', {
-          'aria-label': `Open ${row.label}`,
-          disabled: reachable === false
-        }),
-      mayWake &&
-        button('Start…', () => void waking(row), 'primary', { 'aria-label': `Start ${row.label}` })
-    )
-  )
 }
 const sameTarget = (a: Row, b: Row) =>
   a.workspace === b.workspace && a.incarnation === b.incarnation
@@ -583,7 +654,11 @@ function workspace(row: Row) {
     show(bar(switcher(row), back(list)), body)
     const fail = (error: unknown) => {
       if (signal.aborted) return
-      const stale = error instanceof AccessFault && error.code === 'stale_target'
+      const code = error instanceof AccessFault ? error.code : undefined
+      const stale = code === 'stale_target'
+      // Only the workspace itself, with its key proven, gets this far with that word.
+      const gone = code === 'revoked'
+      if (gone) blocked = removed
       body.replaceChildren(
         h(
           'p',
@@ -595,7 +670,9 @@ function workspace(row: Row) {
           { class: 'actions' },
           stale
             ? button('Refresh', () => (list(), startOver()), 'primary')
-            : button('Try again', () => workspace(row), 'primary')
+            : !gone && button('Try again', () => workspace(row), 'primary'),
+          (gone || error instanceof Refused) &&
+            button('Connect again', () => welcome(), gone ? 'primary' : '')
         )
       )
     }
@@ -729,6 +806,7 @@ function terminal(row: Row, info: TerminalInfo) {
               : state.reason
         if (running === 'exited') return `Finished with code ${exitCode ?? 'unknown'}.`
         if (state.kind === 'connecting') return 'Connecting…'
+        if (state.kind === 'refused') return refusedLine
         if (state.kind === 'waiting') return 'Connection lost. Trying again…'
         return writer === 'you' ? '' : 'Someone else is typing on another device.'
       }
@@ -740,6 +818,9 @@ function terminal(row: Row, info: TerminalInfo) {
           text,
           ...(state.kind === 'live' && !mine && session.info.state === 'running'
             ? [button('Take over', () => void session.claim().catch(() => {}), 'quiet')]
+            : []),
+          ...(state.kind === 'refused' || (state.kind === 'ended' && state.code === 'revoked')
+            ? [button('Connect again', () => welcome(), 'quiet')]
             : [])
         )
         status.toggleAttribute('hidden', !text)
@@ -764,6 +845,7 @@ function terminal(row: Row, info: TerminalInfo) {
         info: render,
         status: (next) => {
           state = next
+          if (next.kind === 'ended' && next.code === 'revoked') blocked = removed
           render()
         },
         uncertain: () =>
@@ -995,8 +1077,8 @@ function forgetting() {
 // Start ------------------------------------------------------------------------------------------
 
 function returning() {
-  if (document.visibilityState !== 'visible') return clearTimeout(again)
   if (!paired) return
+  if (document.visibilityState !== 'visible') return standDown()
   // Sockets rarely survive the background, and nothing here relies on them doing so.
   startOver()
   resume?.()
