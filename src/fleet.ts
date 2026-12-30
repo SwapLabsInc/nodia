@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { credentials } from './auth'
 import { id, localHub } from './hub'
-import { arm, bound, exclusive, hourly, readLease, saveState, policy } from './policy'
+import { arm, bound, exclusive, hourly, readLabel, readLease, saveState, policy } from './policy'
 import { awayFor } from './power'
 import { reconcile, localRecords, type Candidate } from './recovery'
 import { ensureGitRelay } from './git-relay'
@@ -63,12 +63,19 @@ export const patience = {
   turnMs: 2_000
 }
 
+// One look at one machine, and whether anybody still waits for what it finds.
+type Turn = { waited: boolean }
+
 // Waits no longer than that. What was waited for goes on by itself, because a request to the
-// provider cannot be taken back, and it keeps the machine's lock until it has really ended.
-function limited<T>(ms: number, task: Promise<T>) {
+// provider cannot be taken back, and it keeps the machine's lock until it has really ended. It is
+// told that nobody waits any more.
+function limited<T>(ms: number, task: Promise<T>, turn: Turn) {
   let timer: NodeJS.Timeout
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('This took too long')), ms)
+    timer = setTimeout(() => {
+      turn.waited = false
+      reject(new Error('This took too long'))
+    }, ms)
   })
   return Promise.race([task, late]).finally(() => clearTimeout(timer))
 }
@@ -151,7 +158,8 @@ async function updateLease(
   vm: Candidate,
   dir: string,
   req: Request,
-  hub: boolean
+  hub: boolean,
+  turn: Turn
 ) {
   const box = id(vm.boxId)
   let previous = readLease(dir, box, session.id)
@@ -194,6 +202,10 @@ async function updateLease(
       } else if (built === true) reason = 'refresh'
       else if (built) throw built
       else if (expired) {
+        // A look that took so long that it was given up on has asked a provider too slow to be
+        // believed: a question that got lost on the way is not a machine with nobody at work.
+        // The next look decides, with its own time.
+        if (!turn.waited) throw new Error('This took too long')
         const refused =
           hub &&
           (await Promise.resolve()
@@ -264,13 +276,20 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
   }
 }
 
-async function look(client: LuxorSandbox, vm: Candidate, dir: string, req: Request, hub: boolean) {
+async function look(
+  client: LuxorSandbox,
+  vm: Candidate,
+  dir: string,
+  req: Request,
+  hub: boolean,
+  turn: Turn
+) {
   const sandbox = id(vm.sandboxId)
   const session = await client.get(sandbox)
   try {
     if (session.id !== sandbox) throw new Fault('stale_instance')
     vm.state = session.state
-    if (session.state === 'RUNNING') return await updateLease(session, vm, dir, req, hub)
+    if (session.state === 'RUNNING') return await updateLease(session, vm, dir, req, hub, turn)
     if (req.action === 'extend') throw new Error('VM already paused')
   } finally {
     session.release()
@@ -282,7 +301,8 @@ async function change(
   client: LuxorSandbox,
   vm: Candidate,
   req: Request,
-  direct = false
+  direct = false,
+  turn: Turn = { waited: true }
 ): Promise<unknown> {
   const dir = join(root, vm.name)
   const box = id(vm.boxId)
@@ -308,7 +328,7 @@ async function change(
           }
         ))
       readLease(dir, box, sandbox)
-      return (await look(client, vm, dir, req, hub)) ?? unvouched
+      return (await look(client, vm, dir, req, hub, turn)) ?? unvouched
     }
     // One writer at a time. An authority that holds this lease has to let go of it first.
     await takeBack(key(vm), req.action === 'extend' || req.action === 'reconnect')
@@ -334,7 +354,7 @@ async function change(
       case 'reconnect':
         return reconnect(client, vm, dir)
       default:
-        return look(client, vm, dir, req, true)
+        return look(client, vm, dir, req, true, turn)
     }
   })
 }
@@ -358,6 +378,31 @@ async function costs(client: LuxorSandbox, items: Candidate[]) {
     }
   }
   return result
+}
+
+// The state in words. Only what the provider said is repeated as running or paused. A machine
+// that this computer does not manage is called unattached, and one whose records disagree is
+// for a person to look at.
+function stateLabel(vm: Candidate, deadline?: number) {
+  const minutes = deadline === undefined ? NaN : Math.ceil((deadline - Date.now()) / 60_000)
+  const state: Partial<Record<string, string>> = {
+    RUNNING: minutes >= 1 && minutes <= 60 ? `Running, pauses in ${minutes} min` : 'Running',
+    PAUSED: 'Paused',
+    PAUSING: 'Pausing',
+    RESUMING: 'Resuming',
+    CREATING: 'Starting',
+    TERMINATING: 'Shutting down',
+    USER_SHUTDOWN: 'Shut down',
+    TERMINATED: 'Gone'
+  }
+  // A machine that this computer is still making is neither attached nor anybody else's yet,
+  // whatever the provider already shows of it.
+  if (vm.kind === 'pending') return 'Being made'
+  const known = state[vm.state ?? '']
+  if (known && managed(vm)) return known
+  if (known) return known + (vm.kind === 'conflict' ? ', needs review' : ', unattached')
+  if (vm.kind === 'missing') return 'Not listed by Luxor'
+  return vm.kind === 'conflict' ? 'Needs review' : 'Unknown'
 }
 
 function describe(vm: Candidate) {
@@ -387,7 +432,10 @@ function describe(vm: Candidate) {
           : 'idle'
         : undefined,
     name: vm.name,
+    // What a person called the workspace, when whoever made it said so.
+    label: readLabel(dir),
     state: vm.state ?? vm.kind.toUpperCase(),
+    stateLabel: stateLabel(vm, deadline && Number.isFinite(deadline) ? deadline : undefined),
     cpu,
     memoryGb,
     diskGb,
@@ -440,10 +488,34 @@ export async function monitor(input: {
   }
 }
 
+// A client that asks the provider nothing more once it was closed, and neither do the sessions
+// it gave out. A look that a tick gave up on goes on by itself and can outlive that tick's client:
+// what it would ask then has nowhere to go, so it ends there.
 function provider() {
   delete process.env.LUXOR_SANDBOX_GATEWAY_URL
   delete process.env.TENKI_SANDBOX_GATEWAY_URL
-  return new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
+  const client = new LuxorSandbox({ authToken: credentials(), baseUrl: 'https://api.luxor.ai' })
+  let closed = false
+  const whileOpen = <T extends object>(
+    target: T,
+    wrap?: (name: PropertyKey, result: unknown) => unknown
+  ): T =>
+    new Proxy(target, {
+      get(_, name) {
+        const value: unknown = Reflect.get(target, name, target)
+        // Giving a session back asks nothing, and has to stay possible.
+        if (typeof value !== 'function' || name === 'release') return value
+        return (...args: unknown[]) => {
+          if (target === client && name === 'close') closed = true
+          else if (closed) throw new Error('This took too long')
+          const result: unknown = value.apply(target, args)
+          return wrap ? wrap(name, result) : result
+        }
+      }
+    })
+  return whileOpen(client, (name, result) =>
+    name === 'get' ? (result as Promise<Session>).then((session) => whileOpen(session)) : result
+  )
 }
 
 // Machines of ours that a tick does not reach through the hub: its list could not be had, or the
@@ -472,7 +544,8 @@ async function renew(client: LuxorSandbox, req: Request) {
   })
   await sideBySide(ours, async (vm) => {
     try {
-      const problem = await limited(patience.machineMs, change(client, vm, req))
+      const turn = { waited: true }
+      const problem = await limited(patience.machineMs, change(client, vm, req, false, turn), turn)
       if (problem) failures.push({ id: key(vm), ...failure(problem, false) })
       if (vm.state === 'RUNNING') {
         pending.delete(key(vm))
@@ -517,8 +590,9 @@ async function runFleet(req: Request) {
     // the provider knows as ours is done what can be done for, and nothing is said about it.
     const tend = async (vm: Candidate, direct = false) => {
       try {
-        const work = change(client, vm, req, direct)
-        const problem = await (tick ? limited(patience.machineMs, work) : work)
+        const turn = { waited: true }
+        const work = change(client, vm, req, direct, turn)
+        const problem = await (tick ? limited(patience.machineMs, work, turn) : work)
         if (problem && !direct) failures.push({ id: key(vm), ...failure(problem, false) })
       } catch (error) {
         if (!direct) failures.push({ id: key(vm), ...failure(error, false) })
@@ -537,22 +611,44 @@ async function runFleet(req: Request) {
       () => false
     )
     const listed = reconcile(client, boxes)
-    const inventory = await (tick ? limited(patience.listMs, listed) : listed).catch(
-      async (error) => {
-        // A hub that cannot list its machines cannot say which of them are ours to pause, so the
-        // local records and the provider have to do. When it was the provider's list that failed,
-        // every deadline is bounded already, and stays.
-        if (tick && !(await hubListed)) await directly(strays(new Set(req.active))).catch(() => {})
-        await renewing.catch(() => {})
-        throw error
-      }
-    )
+    const inventory = await (
+      tick ? limited(patience.listMs, listed, { waited: true }) : listed
+    ).catch(async (error) => {
+      // A hub that cannot list its machines cannot say which of them are ours to pause, so the
+      // local records and the provider have to do. When it was the provider's list that failed,
+      // every deadline is bounded already, and stays.
+      if (tick && !(await hubListed)) await directly(strays(new Set(req.active))).catch(() => {})
+      await renewing.catch(() => {})
+      throw error
+    })
     const chosen = inventory.filter((vm) => selected(vm, req) && !(tick && req.active.has(key(vm))))
     if (req.target && chosen.length !== 1) throw new Fault('stale_instance', 'Stale workspace ID')
     // What is managed and not running needs nothing. Everything else of ours is looked at.
     const seen = new Set([...req.active, ...inventory.filter(managed).map(key)])
     const stray = tick ? strays(seen, inventory) : []
-    await Promise.all([sideBySide(chosen, (vm) => tend(vm)), directly(stray)])
+    // Taking a machine back from an authority goes through one connection as this owner, and a
+    // second one replaces the first where they meet. Machines that have to be taken back are
+    // therefore dealt with one after the other, beside all the rest.
+    // A record of them that cannot be read fails each machine by itself, as it always did.
+    const mayBeHeld = (vm: Candidate) => {
+      try {
+        return Boolean(delegationOf(key(vm)))
+      } catch {
+        return true
+      }
+    }
+    const held = tick ? [] : chosen.filter(mayBeHeld)
+    const inTurn = async () => {
+      for (const vm of held) await tend(vm)
+    }
+    await Promise.all([
+      sideBySide(
+        chosen.filter((vm) => !held.includes(vm)),
+        (vm) => tend(vm)
+      ),
+      inTurn(),
+      directly(stray)
+    ])
     const { pending, renewed, failures: unrenewed } = await renewing
     failures.unshift(...unrenewed)
     // A provider list can lag behind an acknowledged per-session update.
@@ -575,11 +671,14 @@ async function runFleet(req: Request) {
     const billed = req.action === 'tick' ? undefined : await costs(client, remaining)
     const machines = remaining.map((vm) => {
       try {
+        // For every machine that can be reached now: the provider shows it running, this computer
+        // holds its key, and nothing that was just tried on it failed.
         const sshCommand =
-          req.action === 'reconnect' &&
-          key(vm) === req.target &&
+          vm.kind === 'managed' &&
+          vm.local &&
           vm.state === 'RUNNING' &&
-          !failures.length
+          existsSync(join(root, vm.name, 'identity')) &&
+          !failures.some((f) => f.id === key(vm))
             ? [process.execPath, process.argv[1], 'attach', vm.name, '--expect', key(vm)]
                 .map(quote)
                 .join(' ')

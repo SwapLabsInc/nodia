@@ -38,7 +38,7 @@ function bakeStage(jobId: string) {
         return 'Applying agent configuration'
       const step = [...tail.matchAll(/prepare-tenki: \[(\d{1,2})\/10\]/g)].at(-1)?.[1]
       if (step) return 'Installing image components (' + step + '/10)'
-      if (tail.includes('prepare-tenki: uploading')) return 'Uploading AgentBox runtime files'
+      if (tail.includes('prepare-tenki: uploading')) return 'Uploading runtime files'
     } finally {
       closeSync(fd)
     }

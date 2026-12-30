@@ -66,10 +66,11 @@ export function needsRelayUpdate() {
   )
 }
 
-export async function hubState() {
+// `limitMs` is how long the service is given to answer before it counts as not answering.
+export async function hubState(limitMs = 3000) {
   const pid = livePid()
   try {
-    await localHub().doctor(AbortSignal.timeout(3000))
+    await localHub().doctor(AbortSignal.timeout(limitMs))
     const owned = pid && existsSync(marker) && readFileSync(marker, 'utf8') === String(pid)
     return owned ? 'managed' : 'external'
   } catch {

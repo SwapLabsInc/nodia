@@ -1,5 +1,6 @@
 import { accessRequests } from './access/contract'
-import { powerRequests } from './power-contract'
+import { label } from './access/protocol/schema'
+import { awayChoices, powerRequests } from './power-contract'
 import { portableRequests } from './workspaces/schema'
 import { z } from 'zod'
 export const refSchema = z.string().regex(/^cp-[a-f0-9]{32}$/)
@@ -8,6 +9,7 @@ const workspaceId = z.string().regex(/^ws-[0-9a-f]{24}$/)
 const instance = z.string().regex(/^[\w-]{1,128}\.[\w-]{1,128}$/)
 const target = z.union([z.strictObject({ workspaceId }), z.strictObject({ name })])
 const active = z.array(instance)
+const approval = z.string().regex(/^[a-f0-9]{64}$/)
 const token = z.string().trim().min(1).max(520)
 const agent = z.enum(['claude', 'codex'])
 const accessToken = z
@@ -53,8 +55,17 @@ export const request = z.discriminatedUnion('method', [
   ...powerRequests,
   z.strictObject({
     method: z.literal('setup.updateRelay'),
-    approval: z.string().regex(/^[a-f0-9]{64}$/),
+    approval,
     acceptDisconnect: z.literal(true)
+  }),
+  z.strictObject({ method: z.literal('settings.list') }),
+  z.strictObject({
+    method: z.literal('settings.set'),
+    id: z.string().regex(/^[a-z]{1,32}$/),
+    value: z.string().regex(/^[a-z0-9]{1,32}$/),
+    revision: z.string().regex(/^[0-9a-f]{64}$/),
+    // What the setting's `detail` says is accepted with the value.
+    accept: z.literal(true)
   }),
   z.strictObject({ method: z.enum(['capabilities', 'setup.status']) }),
   z.strictObject({
@@ -85,14 +96,19 @@ export const request = z.discriminatedUnion('method', [
     operationId: name,
     borrowing: borrowing.optional(),
     trustedRepository: z.literal(true).optional(),
+    // The plan is made again and has to be the one that was shown. Without an approval it may
+    // not ask for any consent. `awayMs` is the running time the person saw.
     setup: z
       .strictObject({
-        approval: z.string().regex(/^[a-f0-9]{64}$/),
+        approval: approval.optional(),
+        awayMs: z.literal([...awayChoices]).optional(),
         acceptPlugin: z.literal(true),
         acceptCharges: z.literal(true)
       })
       .optional(),
-    size: name.optional()
+    size: name.optional(),
+    // The name a person gave the workspace. Only ever shown.
+    label: label.optional()
   }),
   z.strictObject({ method: z.literal('checkpoint.list'), target }),
   z.strictObject({
@@ -138,12 +154,13 @@ export const request = z.discriminatedUnion('method', [
   }),
   z.strictObject({ method: z.literal('workspace.cancel'), target, operationId: name }),
   z.strictObject({
-    method: z.enum([
-      'workspace.connect',
-      'workspace.pause',
-      'workspace.resume',
-      'workspace.destroy'
-    ]),
+    method: z.literal('workspace.resume'),
+    target,
+    expected: instance,
+    label: label.optional()
+  }),
+  z.strictObject({
+    method: z.enum(['workspace.connect', 'workspace.pause', 'workspace.destroy']),
     target,
     expected: instance
   }),

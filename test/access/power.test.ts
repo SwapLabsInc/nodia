@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { mock, test } from 'node:test'
+import { mock, test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { LuxorSandbox } from '@tenkicloud/sandbox'
 import { accept } from '../../src/access/protocol/channel'
@@ -37,6 +37,8 @@ type Machine = {
   sticky: boolean
   updates: number
   extended: number
+  // How often the provider was asked for it.
+  looks: number
   // What was run inside it, in order.
   asked: string[]
   // What its workspace runtime prints, given the guest's own time. Without one, the command does
@@ -79,8 +81,14 @@ async function world(clock = true) {
   // The provider can fail to list its machines, and can take its time over each request.
   const cloud = { listFails: false, latencyMs: 0 }
   const slowly = () => new Promise((resolve) => setTimeout(resolve, cloud.latencyMs))
+  // Clients that were closed, and what was still asked through one of them afterwards.
+  const closed = new WeakSet<object>()
+  const late: string[] = []
+  const through = (client: object, request: string) => {
+    if (closed.has(client)) late.push(request)
+  }
 
-  const session = (m: Machine) => {
+  const session = (m: Machine, client: object) => {
     const view = {
       id: m.sandbox,
       state: m.state,
@@ -92,11 +100,13 @@ async function world(clock = true) {
       diskSizeGb: 20,
       release() {},
       async refresh() {
+        through(client, 'refresh')
         Object.assign(view, { state: m.state, sticky: m.sticky, timeoutAt: new Date(m.deadline) })
       },
       async update(options: { sticky?: boolean; maxDurationMs?: number }) {
         if (options.maxDurationMs === undefined || options.sticky === undefined)
           throw new TypeError('sticky must be set when maxDurationMs is provided')
+        through(client, 'update')
         await slowly()
         m.updates++
         if (m.deaf) return
@@ -114,6 +124,7 @@ async function world(clock = true) {
         await view.refresh()
       },
       async exec(command: string[], options?: { signal?: AbortSignal }) {
+        through(client, 'exec')
         const script = command.join(' ')
         const done = (answer: Answer) => ({ ...answer, stdout: Buffer.from(answer.stdout ?? '') })
         if (script.includes('agentbox-git')) return done({ exitCode: 0, status: 'SUCCEEDED' })
@@ -143,17 +154,21 @@ async function world(clock = true) {
     return view
   }
   Object.assign(LuxorSandbox.prototype as object, {
-    async get(id: string) {
+    async get(this: object, id: string) {
+      through(this, 'get')
       const m = machines.find((m) => m.sandbox === id)!
+      m.looks++
       if (m.mute) return new Promise(() => {})
       await slowly()
-      return session(m)
+      return session(m, this)
     },
-    async list() {
+    async list(this: object) {
       if (cloud.listFails) throw new Error('The provider did not answer')
-      return machines.map(session)
+      return machines.map((m) => session(m, this))
     },
-    close() {}
+    close(this: object) {
+      closed.add(this)
+    }
   })
 
   // The local AgentBox hub: the only thing here that pauses a VM on this computer's behalf.
@@ -194,6 +209,7 @@ async function world(clock = true) {
     (await fleet.monitor(request)) as unknown as Tick
   return {
     changes,
+    late,
     power,
     hub: hubState,
     cloud,
@@ -215,6 +231,7 @@ async function world(clock = true) {
         sticky: false,
         updates: 0,
         extended: 0,
+        looks: 0,
         asked: [],
         guestAhead: 0,
         building: false,
@@ -255,6 +272,7 @@ async function world(clock = true) {
     },
     tick: (...working: Machine[]) =>
       ask({ action: 'tick', active: working.map((m) => m.key), known: true }),
+    pauseAll: () => ask({ action: 'pauseAll' }),
     close: () => hub.closeAllConnections()
   }
 }
@@ -585,9 +603,15 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     // The same when that list never comes.
     Object.assign(w.hub, { jobsFail: false, hangs: '/jobs' })
     w.pass(idle - beat)
+    const looked = chat.looks
     const started = performance.now()
     await assert.rejects(w.tick(chat))
     assert(performance.now() - started < 4000)
+    // The chat was looked at once, with the hub vouching for it. It is not then looked at again
+    // without the hub, like the machines that nobody vouched for: that look would cut its
+    // deadline back to the lease.
+    assert.equal(chat.looks, looked + 1)
+    near(chat.deadline, Date.now() + 4 * hour)
     w.pass(beat)
     assert.equal(quiet.stoppedBy, 'provider')
     assert.equal(chat.state, 'RUNNING')
@@ -609,7 +633,57 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     for (const m of all) if (m !== asleep) near(m.deadline, t0 + 4 * hour)
   },
 
-  // Runs on the real clock: the authority that answers lives outside this process.
+  async gaveup(w) {
+    w.phoneAccess()
+    const m = w.machine(1)
+    await w.tick()
+    // The guest takes longer over a question than a tick waits for any one machine.
+    Object.assign(w.patience, { machineMs: 300, probeMs: 1200 })
+    m.hung = true
+    w.pass(idle)
+    const cut = await w.tick()
+    assert.deepEqual(
+      cut.failures.map((f) => f.id),
+      [m.key]
+    )
+    // The look goes on by itself and learns nothing. Nobody waits for it any more, and a
+    // question that was lost on a slow way is no reason to pause.
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    assert.deepEqual([m.state, w.changes], ['RUNNING', []])
+    // A look that is waited for until it ends decides as always: silence keeps nothing.
+    w.patience.machineMs = 5000
+    assert.equal(row(await w.tick(), m).state, 'PAUSED')
+    assert.equal(m.stoppedBy, 'computer')
+  },
+
+  async closed(w) {
+    const m = w.machine(1)
+    // The provider answers for this machine after the tick has stopped waiting for it, and
+    // after the tick is over and its client closed.
+    w.patience.machineMs = 300
+    w.cloud.latencyMs = 900
+    const cut = await w.tick()
+    assert.deepEqual(
+      cut.failures.map((f) => f.id),
+      [m.key]
+    )
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    // What the look would have asked next has nowhere to go, and is not asked.
+    assert.deepEqual([w.late, m.updates], [[], 0])
+    // The next tick, with time enough, gives the machine its deadline.
+    w.patience.machineMs = 5000
+    assert.deepEqual((await w.tick()).failures, [])
+    assert.equal(m.updates, 1)
+  },
+
+  // Runs on the real clock, like the next: the authority that answers lives outside this process.
+  async heldall(w) {
+    const [first, second] = [1, 2].map(w.machine)
+    const result = await w.pauseAll()
+    assert.deepEqual(result.failures, [])
+    assert.deepEqual([first.stoppedBy, second.stoppedBy], ['computer', 'computer'])
+  },
+
   async held(w) {
     const m = w.machine(1)
     const limitAt = Date.now() + hour
@@ -751,7 +825,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
 }
 
 if (process.env.NODIA_POWER_CASE) {
-  const w = await world(process.env.NODIA_POWER_CASE !== 'held')
+  const w = await world(!process.env.NODIA_POWER_CASE.startsWith('held'))
   await cases[process.env.NODIA_POWER_CASE](w)
   w.close()
   process.exit(0)
@@ -799,6 +873,8 @@ const titles = {
   crowd: 'six chats on a slow provider do not put an idle machine off',
   halflist: 'a hub that answers for each machine and cannot list them leaves the local rule on',
   paused: 'a hub that never answers for a paused machine costs nothing',
+  gaveup: 'a look that a tick gave up on does not pause the machine afterwards',
+  closed: 'a look that outlives its tick asks the provider nothing more',
   returned: 'a person who reconnects to a VM that ran past its window starts a new one'
 }
 for (const [name, title] of Object.entries(titles))
@@ -808,23 +884,28 @@ for (const [name, title] of Object.entries(titles))
     await run(name, pc.home, pc.env)
   })
 
-test('a machine that an authority keeps is not given the away time by its owner', async (t) => {
+// A computer with phone access whose machines box1.sb1, box2.sb2 and so on are kept by an
+// authority that answers over a relay. `reclaim` is what that authority does when it is asked to
+// let go of one.
+async function kept(t: TestContext, count: number, reclaim: () => Promise<void> | void) {
   const relay = await startRelay({ origins: ['https://app.example'] })
   t.after(() => relay.close())
   const url = `http://127.0.0.1:${relay.port}/`
   const pc = offline()
   t.after(() => pc.close())
   Object.assign(pc.env, { NODIA_RELAY_URL: url, NODIA_APP_URL: 'https://app.example/' })
-  // The owner's side of phone access, with an authority that holds the first machine's lease.
+  // The owner's side of phone access.
   const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
   await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
   const holder = await actor()
   const dir = join(pc.home, '.nodia', 'access')
-  const delegation = { ...targetOf(1), instance: 'box1.sb1', authority: holder.me.key, epoch: 3 }
-  writeFileSync(
-    join(dir, 'delegations.json'),
-    JSON.stringify({ version: 1, delegations: [delegation] })
-  )
+  const delegations = Array.from({ length: count }, (_, i) => ({
+    ...targetOf(i + 1),
+    instance: `box${i + 1}.sb${i + 1}`,
+    authority: holder.me.key,
+    epoch: 3
+  }))
+  writeFileSync(join(dir, 'delegations.json'), JSON.stringify({ version: 1, delegations }))
   const state = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
   const authority = { key: holder.me.key, seal: holder.seal, policies: [], acknowledged: 1 }
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...state, relay: url, authority }))
@@ -841,7 +922,6 @@ test('a machine that an authority keeps is not given the away time by its owner'
     },
     routing
   )
-  let reclaimed = 0
   const link = await connectRelay({
     url,
     identity: holder.me,
@@ -851,16 +931,35 @@ test('a machine that an authority keeps is not given the away time by its owner'
         welcome: { software: 'test' },
         callers: () => ['owner'],
         handlers: {
-          reclaim: () => {
-            reclaimed++
+          reclaim: async () => {
+            await reclaim()
             return { lease: { epoch: 4, protected: 'none' } }
           }
         }
       })).catch(() => {})
   })
   t.after(() => link.close())
+  return pc
+}
+
+test('a machine that an authority keeps is not given the away time by its owner', async (t) => {
+  let reclaimed = 0
+  const pc = await kept(t, 1, () => void reclaimed++)
   await run('held', pc.home, pc.env)
   assert.equal(reclaimed, 1)
+})
+
+test('pause all takes machines back from their authority one after the other', async (t) => {
+  // Letting go takes the authority a moment. Asked for two machines at once, the owner would
+  // come in twice, the second connection would replace the first, and one machine would be
+  // left running.
+  let reclaimed = 0
+  const pc = await kept(t, 2, async () => {
+    reclaimed++
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  })
+  await run('heldall', pc.home, pc.env)
+  assert.equal(reclaimed, 2)
 })
 
 test('nodia away shows the choice, saves another, and refuses a file it cannot read', async (t) => {

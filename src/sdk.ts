@@ -42,9 +42,20 @@ const auth = z.object({
     })
   )
 })
+const setting = z.object({
+  id: z.string(),
+  label: z.string(),
+  detail: z.array(z.string()),
+  value: z.string(),
+  revision: z.string(),
+  choices: z.array(z.object({ value: z.string(), label: z.string() }))
+})
+const settings = z.object({ settings: z.array(setting), problem: z.string().optional() })
 const schemas = {
   ...portableResults,
   ...accessResults,
+  // Without the link for a request that said `link: false`.
+  'access.pair.start': accessResults['access.pair.start'].partial({ link: true }),
   ...powerResults,
   'workspace.create': connection,
   'workspace.restore': connection,
@@ -67,7 +78,9 @@ const schemas = {
   }),
   'workspace.pause': z.null(),
   'workspace.destroy': z.null(),
-  'workspace.cancel': z.null()
+  'workspace.cancel': z.null(),
+  'settings.list': settings,
+  'settings.set': settings
 }
 const failure = z.object({ code: z.string(), remediation: z.string(), retryable: z.boolean() })
 const envelope = z.discriminatedUnion('ok', [

@@ -9,6 +9,7 @@ import { failure, Fault } from './errors'
 import { machineFor, machineName, workspaceId as logicalId } from './identity'
 import { activity, monitor } from './fleet'
 import { onboard, capabilities } from './setup'
+import { settings } from './settings'
 import { resources } from './policy'
 
 export type WorkspaceCommand = {
@@ -22,6 +23,9 @@ export type WorkspaceCommand = {
   login?: Login
   borrowCredentials?: string[]
   ref?: string
+  // The running time that was approved for a new VM. Without it the setting is read.
+  awayMs?: number
+  label?: string
 }
 type Workspace = (input: WorkspaceCommand) => Promise<unknown>
 
@@ -40,8 +44,13 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
     case 'portable.resume':
     case 'portable.destroy':
       return portable(r)
+    case 'access.pair.start': {
+      const result = await access(r)
+      if (r.link !== false || !result || typeof result !== 'object') return result
+      const { link: _, ...shown } = result as { link?: string }
+      return shown
+    }
     case 'access.capabilities':
-    case 'access.pair.start':
     case 'access.pair.status':
     case 'access.pair.approve':
     case 'access.pair.cancel':
@@ -55,6 +64,9 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
     case 'power.get':
     case 'power.set':
       return power(r)
+    case 'settings.list':
+    case 'settings.set':
+      return settings(r)
     case 'capabilities':
       return capabilities()
     case 'workspace.identify':
@@ -114,11 +126,13 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
         'name' in r.target ? machineName(r.target.name) : machineFor(r.target.workspaceId)
       if (r.method === 'workspace.create') {
         const size = resources(r.size)
-        if (r.setup) await launchSetup(r.setup.approval, r.size)
+        const approved = r.setup && (await launchSetup(r.setup.approval, r.size, r.setup.awayMs))
         return changed({
           mode: 'create',
           name,
           size,
+          awayMs: approved?.awayMs,
+          label: r.label,
           trustedRepository: r.trustedRepository,
           borrowCredentials: r.borrowing?.agents,
           operationId: r.operationId
@@ -142,6 +156,7 @@ async function dispatch(r: z.infer<typeof request>, workspace: Workspace) {
         ref: 'ref' in r ? r.ref : undefined,
         agent: 'agent' in r ? r.agent : undefined,
         login: r.method === 'credentials.install' ? r.login : undefined,
+        label: r.method === 'workspace.resume' ? r.label : undefined,
         ...(r.method === 'workspace.restore'
           ? { operationId: r.operationId, size: resources(r.size) }
           : {})
@@ -177,6 +192,7 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
       'providers.list',
       'portable.list',
       'power.get',
+      'settings.list',
       'access.capabilities',
       'access.pair.status',
       'access.devices.list',

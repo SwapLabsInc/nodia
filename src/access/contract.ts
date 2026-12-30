@@ -25,7 +25,10 @@ export const accessRequests = [
     labels,
     // The two choices offered. `all` also covers workspaces created later.
     include: z.enum(['all', 'selected']),
-    workspaces: z.array(workspace).max(256).optional()
+    workspaces: z.array(workspace).max(256).optional(),
+    // A client that only shows the code asks not to be handed the secret as text at all. Its
+    // answer is this one without `link`.
+    link: z.literal(false).optional()
   }),
   z.strictObject({ method: z.enum(['access.pair.status', 'access.pair.cancel']), invitation }),
   z.strictObject({

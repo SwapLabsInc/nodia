@@ -14,14 +14,17 @@ const root = join(homedir(), '.nodia')
 const path = join(root, 'power.json')
 const saved = z.strictObject({ version: z.literal(1), awayMs: z.literal([...awayChoices]) })
 const hour = 60 * 60_000
-const label = (ms: number) => (ms < hour ? ms / 60_000 + 'm' : ms / hour + 'h')
-const words = (ms: number) =>
+// A running time as a person types it, and as a sentence says it.
+export const short = (ms: number) => (ms < hour ? ms / 60_000 + 'm' : ms / hour + 'h')
+export const words = (ms: number) =>
   ms < hour ? ms / 60_000 + ' minutes' : ms === hour ? '1 hour' : ms / hour + ' hours'
 
-type Away = PowerResult['awayMs']
+export type Away = PowerResult['awayMs']
 
-// `undefined` is a file that this version cannot make sense of.
-function stored(): Away | undefined {
+// What is saved, or the default when nothing is. `undefined` is a file that is damaged, which a
+// new choice replaces. One that a newer version wrote is an error, and not this version's to
+// replace.
+export function stored(): Away | undefined {
   if (!existsSync(path)) return saved.shape.awayMs.parse(defaultAwayMs)
   let value: unknown
   try {
@@ -65,7 +68,7 @@ export async function power(request: PowerRequest): Promise<PowerResult> {
 }
 
 export async function powerCli(args: string[]): Promise<void> {
-  const chosen = awayChoices.find((ms) => label(ms) === args[0])
+  const chosen = awayChoices.find((ms) => short(ms) === args[0])
   if (args.length > 1 || (args.length === 1 && chosen === undefined))
     throw new Error('Usage: ' + powerUsage)
   const { awayMs: away } = await power(
