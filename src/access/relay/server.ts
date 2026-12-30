@@ -15,6 +15,8 @@ export type ServerOptions = CoreOptions & {
   trustProxy?: boolean
   // Simulates a network that blocks upgrades.
   websocket?: boolean
+  // How long one request may take to send its body.
+  bodyMs?: number
 }
 type Encoded = { t: string } | { b: string }
 type Session = {
@@ -27,10 +29,21 @@ type Session = {
   wake?: () => void
   resume?: () => void
   paused: boolean
+  // Requests that have not been answered yet, and those of them whose body is still arriving.
+  open: number
+  reading: Set<IncomingMessage>
 }
 
 const batchBytes = 512 * 1024
 const pollMs = 20_000
+// Before a connection has a role it has one hello to send, which with a full list of denials is
+// less than half of this. A poll or an ending says next to nothing.
+const helloBytes = 64 * 1024
+const wordBytes = 1024
+// A poll, a batch on its way, an ending, and one of them tried again.
+const openPerSession = 4
+// A sender gives up on its own request after this long.
+const bodyMs = 15_000
 
 export async function startRelay(options: ServerOptions) {
   const core = new RelayCore(options)
@@ -68,13 +81,29 @@ export async function startRelay(options: ServerOptions) {
     if (response.destroyed || response.writableEnded) return
     response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
   }
-  async function body(request: IncomingMessage, most = 2 * batchBytes) {
+  // An answer that also lets go of the connection, and with it of a body that was not read to its
+  // end. Node would otherwise keep the socket and wait for the rest.
+  function refuse(response: ServerResponse, status: number) {
+    const { socket } = response
+    if (response.destroyed || response.writableEnded || response.headersSent)
+      return void socket?.destroy()
+    response.setHeader('connection', 'close')
+    response.once('finish', () => socket?.destroy())
+    reply(response, status)
+  }
+  async function body(request: IncomingMessage, most: number) {
     const chunks: Buffer[] = []
     let size = 0
-    for await (const chunk of request) {
-      size += chunk.length
-      if (size > most) throw new Error('Too large')
-      chunks.push(chunk)
+    // What trickles in is not waited for, however little memory it holds by itself.
+    const late = setTimeout(() => request.destroy(), options.bodyMs ?? bodyMs)
+    try {
+      for await (const chunk of request) {
+        size += chunk.length
+        if (size > most) throw new Error('Too large')
+        chunks.push(chunk)
+      }
+    } finally {
+      clearTimeout(late)
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
   }
@@ -87,7 +116,9 @@ export async function startRelay(options: ServerOptions) {
       sent: [],
       cursor: 0,
       queued: 0,
-      paused: false
+      paused: false,
+      open: 0,
+      reading: new Set()
     }
     const live = session as Session
     const connection = core.accept({
@@ -104,6 +135,8 @@ export async function startRelay(options: ServerOptions) {
       close: () => {
         live.resume?.()
         live.wake?.()
+        // Nothing that was still being sent to this session is of any use now.
+        for (const request of live.reading) request.destroy()
         // Leave the last frames readable for one more poll. Where nothing limits how fast strangers
         // come and go, only the latest of them get that.
         setTimeout(() => sessions.delete(id), 5000).unref()
@@ -154,15 +187,22 @@ export async function startRelay(options: ServerOptions) {
 
   async function post(path: string, request: IncomingMessage, response: ServerResponse) {
     if (path === 'session') {
-      await body(request, 1024)
+      await body(request, wordBytes)
       if (!admitted(address(request))) return reply(response, 429)
       const session = begin(request)
       return session ? reply(response, 200, { session }) : reply(response, 503)
     }
-    // Before anything is read: only somebody with a session may send more than a few bytes.
+    // All of this before anything is read. Memory is held only for a session that is alive, for a
+    // few requests at a time, and for no more than its connection has earned.
     const session = sessions.get(request.headers.authorization?.replace(/^Bearer /, '') ?? '')
-    if (!session) return reply(response, 401)
-    const data = await body(request)
+    if (!session) return refuse(response, 401)
+    if (session.connection.gone && path !== 'poll') return refuse(response, 410)
+    if (session.open >= openPerSession) return refuse(response, 429)
+    session.open++
+    response.once('close', () => session.open--)
+    const most = path !== 'send' ? wordBytes : session.connection.role ? 2 * batchBytes : helloBytes
+    session.reading.add(request)
+    const data = await body(request, most).finally(() => session.reading.delete(request))
     session.heard = core.now()
     if (path === 'poll') {
       const { cursor } = data
@@ -212,7 +252,7 @@ export async function startRelay(options: ServerOptions) {
     }
     const path = /^\/v1\/([a-z]{3,8})$/.exec(request.url ?? '')?.[1]
     if (request.method !== 'POST' || !path) return reply(response, 404)
-    post(path, request, response).catch(() => reply(response, 400))
+    post(path, request, response).catch(() => refuse(response, 400))
   })
   server.headersTimeout = 10_000
   server.requestTimeout = 30_000

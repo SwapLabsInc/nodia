@@ -330,12 +330,15 @@ test('one phone cannot crowd out a workspace, and a proof counts for one relay o
   const pipes: Pipe[] = []
   await join(host, 'node', { incoming: (pipe) => pipes.push(pipe) })
   const links = await Promise.all([1, 2, 3, 4].map(() => join(phone, 'device')))
-  // A fifth connection of the same phone takes the place of its first.
-  const [oldest] = links
-  const gone = new Promise<string>((resolve) => (oldest.onclose = resolve))
+  // A fifth connection of the same phone takes the place of its first, whichever of the four that
+  // set out together the relay saw first.
+  const gone = Promise.race(
+    links.map((link) => new Promise<typeof link>((resolve) => (link.onclose = () => resolve(link))))
+  )
   links.push(await join(phone, 'device'))
-  assert.equal(await gone, 'replaced')
-  links.shift()
+  const oldest = await gone
+  assert.equal(oldest.reason, 'replaced')
+  links.splice(links.indexOf(oldest), 1)
   for (const link of links) for (let i = 0; i < 16; i++) await link.open(host.me.key)
   await assert.rejects(links[0].open(host.me.key), code('unavailable'))
   const others = await Promise.all([actor(), actor(), actor()])
@@ -370,17 +373,18 @@ test('a host that reconnects does not make the relay forget who was revoked', as
 })
 
 // The relay inside one workspace: one route, one host, and the owner whose passes it takes.
-async function embedded(t: { after: (f: () => unknown) => void }) {
+async function embedded(t: { after: (f: () => unknown) => void }, bodyMs?: number) {
   const net = await network([])
   const host = await actor()
   let ahead = 0
   const relay = await startRelay({
     origins: [app],
+    bodyMs,
     now: () => Date.now() + ahead,
     only: { host: host.me.key, owner: net.owner.me.key, routes: () => [net.route] }
   })
   t.after(() => relay.close())
-  return { net, relay, later: (ms: number) => void (ahead += ms) }
+  return { net, host, relay, later: (ms: number) => void (ahead += ms) }
 }
 
 test("a workspace's own relay holds two pairing mailboxes on the owner's word, and only while it lasts", async (t) => {
@@ -492,6 +496,16 @@ test("a crowd at a workspace's own relay makes room among itself, and singles no
       return gone > 0 && open.join() === list.map((_, i) => i >= gone).join()
     })
 
+  // With room to spare, a visitor that proves nothing is still not kept for long.
+  const { relay: quiet } = await embedded(t)
+  const arrived = Date.now()
+  const patient = await visit(quiet)
+  const letGo = new Promise<{ reason: string; after: number }>((resolve) =>
+    patient.on('close', (_code, reason) =>
+      resolve({ reason: String(reason), after: Date.now() - arrived })
+    )
+  )
+
   // Told nothing about its visitors, the relay lets the one that has waited longest go.
   const { relay: bare } = await embedded(t)
   const unknown: ReturnType<typeof socketTo>[] = []
@@ -512,6 +526,13 @@ test("a crowd at a workspace's own relay makes room among itself, and singles no
   const from = (i: number) => (i === 70 || i === 71 ? '192.0.2.1' : `198.51.100.${i}`)
   for (let i = 0; i < 82; i++) all.push(await visit(mixed, from(i)))
   await oldestLeft(mixed, all)
+
+  const outcome = await Promise.race([
+    letGo,
+    new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4500))
+  ])
+  assert.equal(outcome?.reason, 'silent')
+  assert.ok(outcome!.after >= 2500, `let go after ${outcome!.after} ms`)
 })
 
 test('a visitor that is turned away costs the relay nothing, whatever it does next', async (t) => {
@@ -613,4 +634,101 @@ test('a server that answers without end is given up on before it fills memory', 
     assert.ok(Date.now() - started < 3000, `${path} took ${Date.now() - started} ms`)
     assert.ok(server.sent() < 8 * 1024 * 1024, `${path} sent ${server.sent()} bytes`)
   }
+})
+
+test('a stranger with a session can pile nothing up behind it, and an admitted peer sends as before', async (t) => {
+  const { net, host, relay } = await embedded(t)
+  const sockets: ReturnType<typeof dial>[] = []
+  t.after(() => sockets.forEach((socket) => socket.destroy()))
+  // One POST written by hand, so that its body can be left unfinished.
+  function post(
+    at: { port: number },
+    path: string,
+    { session, declared, body }: { session?: string; declared?: number; body: string }
+  ) {
+    const socket = dial(at.port, '127.0.0.1')
+    sockets.push(socket)
+    socket.on('error', () => {})
+    let answer = ''
+    const closed = new Promise<'closed'>((resolve) => socket.on('close', () => resolve('closed')))
+    const status = new Promise<number>((resolve) =>
+      socket.on('data', (data) => {
+        answer += data
+        const found = /^HTTP\/1\.1 (\d+)/.exec(answer)
+        if (found) resolve(Number(found[1]))
+      })
+    )
+    socket.write(
+      `POST /v1/${path} HTTP/1.1\r\nhost: x\r\ncontent-length: ${declared ?? body.length}\r\n` +
+        (session ? `authorization: Bearer ${session}\r\n` : '') +
+        `\r\n${body}`
+    )
+    return { status, closed }
+  }
+  const soon = <T>(outcome: Promise<T>) =>
+    Promise.race([
+      outcome,
+      new Promise<'nothing'>((resolve) => setTimeout(() => resolve('nothing'), 2000))
+    ])
+  const begin = async (at: { port: number }) => {
+    const opened = await fetch(url(at) + 'v1/session', { method: 'POST', body: '{}' })
+    return ((await opened.json()) as { session: string }).session
+  }
+  const stalled = (at: { port: number }, session: string) =>
+    post(at, 'send', { session, declared: 1000, body: ' '.repeat(10) })
+
+  // Asking for a session takes a few bytes. More than that gets none.
+  const before = relay.core.stats.connections
+  const wordy = post(relay, 'session', { body: JSON.stringify({ pad: 'x'.repeat(4000) }) })
+  assert.notEqual(await soon(Promise.race([wordy.status, wordy.closed])), 200)
+  assert.equal(relay.core.stats.connections, before)
+  // Without a session nothing is read at all: the answer comes while the body is still owed.
+  const nobody = post(relay, 'send', { declared: 900_000, body: '' })
+  assert.equal(await soon(nobody.status), 401)
+
+  // With one, and nothing proven, there is room for a hello and no more.
+  const session = await begin(relay)
+  const large = post(relay, 'send', { session, declared: 200_000, body: ' '.repeat(100_000) })
+  assert.equal(await soon(large.closed), 'closed')
+  // Only a few requests may be open at once, however little each one holds.
+  const held = [1, 2, 3, 4].map(() => stalled(relay, session))
+  assert.equal(await soon(post(relay, 'send', { session, body: '{}' }).status), 429)
+  assert.deepEqual(
+    sockets.slice(-5, -1).map((socket) => socket.destroyed),
+    [false, false, false, false]
+  )
+  // They go when the session does. One makes way first, for the request that ends it.
+  sockets.at(-2)!.destroy()
+  await eventually(async () => (await post(relay, 'end', { session, body: '{}' }).status) === 200)
+  for (const request of held) assert.equal(await soon(request.closed), 'closed')
+
+  // And a body that trickles in is not waited for.
+  const { relay: brisk } = await embedded(t, 300)
+  const slow = stalled(brisk, await begin(brisk))
+  assert.equal(await soon(slow.closed), 'closed')
+
+  // A peer that has proven who it is sends its batches whole, as it always could.
+  let received = 0
+  const serving = await connectRelay({
+    url: url(relay),
+    identity: host.me,
+    ticket: await net.ticket(host.me.key, 'node'),
+    incoming: (pipe) =>
+      pipe.read(
+        (bytes) => void (received += bytes.length),
+        () => {}
+      )
+  })
+  t.after(() => serving.close())
+  const phone = await actor()
+  const link = await connectRelay({
+    url: url(relay),
+    identity: phone.me,
+    ticket: await net.ticket(phone.me.key, 'device'),
+    transport: 'http'
+  })
+  t.after(() => link.close())
+  const pipe = await link.open(host.me.key)
+  for (let i = 0; i < 10; i++) pipe.send(new Uint8Array(60_000))
+  await eventually(() => received === 600_000)
 })
