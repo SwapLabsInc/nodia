@@ -658,13 +658,22 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
     })
     assert.ok(Date.now() - started < 3000, `revision ${revision} took ${Date.now() - started} ms`)
   }
-  // One that was stopped asks when it is started. Nobody has to deliver to it.
+  // A newer revision does not wait behind the sibling that is not answering. Whoever was still
+  // being waited for when it arrived is let go of at once.
   const [a, b, c] = w.nodes
-  await w.run(c, 'stop')
   await deliver(a.guest, a.target, await w.snapshot(10, { absent }))
-  await eventually(async () => (await status(b.guest, b.target)).version?.revision === 10)
+  await eventually(() => held.size > 0)
+  const waitedFor = [...held]
+  await deliver(a.guest, a.target, await w.snapshot(11, { absent }))
+  const arrived = Date.now()
+  await eventually(() => !waitedFor.some((socket) => held.has(socket)))
+  assert.ok(Date.now() - arrived < 1500, `still waiting after ${Date.now() - arrived} ms`)
+  // One that was stopped asks when it is started. Nobody has to deliver to it.
+  await w.run(c, 'stop')
+  await deliver(a.guest, a.target, await w.snapshot(12, { absent }))
+  await eventually(async () => (await status(b.guest, b.target)).version?.revision === 12)
   await w.run(c, 'start')
-  await eventually(async () => (await status(c.guest, c.target)).version?.revision === 10)
+  await eventually(async () => (await status(c.guest, c.target)).version?.revision === 12)
   // Nobody stayed connected for this, or is still waiting for the sibling that never answered.
   // Each address is left with the runtime it belongs to.
   assert.ok(dialled > 0)
@@ -792,6 +801,14 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   const typed = await activity()
   assert.equal(typed.active, false)
   assert.ok(typed.inputAt! >= onPhone && typed.inputAt! <= Date.now())
+  // A terminal that has stopped answering is not taken for work. With no other terminal there,
+  // nothing is at work, and the answer still comes in time.
+  const silent = hostOf(shell.terminal)
+  process.kill(silent, 'SIGSTOP')
+  const asked = Date.now()
+  assert.deepEqual(await activity(), { active: false })
+  assert.ok(Date.now() - asked < 3000, `answering took ${Date.now() - asked} ms`)
+  process.kill(silent, 'SIGCONT')
 
   // A task started from the person's own keyboard, which then types into it.
   const dir = join(node.home, '.nodia-runtime', workspace)
@@ -814,8 +831,8 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   // Asking started nothing.
   assert.equal((await status(node.guest, node.target)).running, false)
 
-  // A terminal that has stopped answering holds nobody up, and is not taken for work or for rest.
-  process.kill(hostOf(shell.terminal), 'SIGSTOP')
+  // Nor does it hide the terminals that do answer.
+  process.kill(silent, 'SIGSTOP')
   const started = Date.now()
   assert.deepEqual(await activity(), down)
   assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
