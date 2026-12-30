@@ -396,7 +396,10 @@ function enter(next: Paired, found: Directory) {
   pairedBefore = true
   directory = found
   network = new Network(device, next, () => directory)
-  network.onchange = () => current?.()
+  network.onchange = () => {
+    current?.()
+    redraw?.()
+  }
   clearTimeout(settled)
   settled = setTimeout(() => current?.(), Math.max(0, next.pairedAt + settleMs - Date.now()))
   list()
@@ -433,7 +436,7 @@ function standDown() {
   clearTimeout(again)
   turn++
   refreshing = undefined
-  asking = []
+  callOff()
   network.rest()
 }
 // Rows on screen are the only ones asked whether they answer, each at its own address. A group
@@ -451,12 +454,16 @@ function watch() {
   survey(seen.filter((row) => network.reach(row) === 'online' && facts(row).mayOpen))
 }
 
-// What runs in a workspace, as far as it has said so itself. Kept only while the app is open.
+// What runs in a workspace, as far as it has said so itself. Kept only while the app is open, and
+// only ever what a workspace answered: a count that nobody gave is not shown.
 type Summary = { running: number; working: boolean; waiting: boolean }
 const sessions = new Map<string, Summary>()
+// The round in which each workspace last answered, or could not be asked.
 const surveyed = new Map<string, number>()
+type Poll = { answer: Promise<TerminalInfo[]>; stop: AbortController }
+// Those waiting to be asked and those being asked. A workspace is in at most one of the two.
 let asking: Row[] = []
-let surveying = 0
+const polls = new Map<string, Poll>()
 const life = (row: Row) => row.workspace + '/' + row.incarnation
 const kinds = { shell: 'Shell', claude: 'Claude', codex: 'Codex', task: 'Task' }
 type Kind = 'shell' | 'claude' | 'codex'
@@ -472,40 +479,60 @@ const summarize = (terminals: TerminalInfo[]): Summary => {
     waiting: running.some(waits)
   }
 }
-const listTerminals = (row: Row) =>
+const listTerminals = (row: Row, stop: AbortSignal) =>
   network
-    .runtime(row)
+    .runtime(row, stop)
     .then((channel) => channel.call('terminal.list', {}).finally(() => channel.close()))
-// Each online workspace on screen is asked once a round, two at a time. Leaving the list ends it.
+// Each online workspace on screen is asked once a round, two at a time. It counts as asked when
+// it has answered, so an answer that was called off is asked for again.
 function survey(rows: Row[]) {
   for (const row of rows) {
-    if (surveyed.get(life(row)) === round) continue
-    surveyed.set(life(row), round)
+    const id = life(row)
+    if (surveyed.get(id) === round || polls.has(id) || asking.some((r) => life(r) === id)) continue
     asking.push(row)
   }
-  while (surveying < 2 && asking.length) {
+  while (polls.size < 2 && asking.length) {
     const row = asking.shift()!
-    const mine = turn
-    surveying++
-    listTerminals(row)
+    const id = life(row)
+    const asked = round
+    const stop = new AbortController()
+    const poll = { answer: listTerminals(row, stop.signal), stop }
+    polls.set(id, poll)
+    // Called off, or taken over by somebody who opened the workspace: then nothing is published.
+    const mine = () => polls.get(id) === poll
+    poll.answer
       .then(
         (terminals) => {
-          if (mine !== turn) return
-          sessions.set(life(row), summarize(terminals))
-          current?.()
+          if (mine()) sessions.set(id, summarize(terminals))
         },
         (error: unknown) => {
+          if (!mine()) return
+          sessions.delete(id)
           // Only the workspace itself, with its key proven, gets this far with that word.
-          if (mine !== turn || !(error instanceof AccessFault) || error.code !== 'revoked') return
-          removal()
-          current?.()
+          if (error instanceof AccessFault && error.code === 'revoked') removal()
         }
       )
       .finally(() => {
-        surveying--
-        if (mine === turn) survey([])
+        if (!mine()) return
+        polls.delete(id)
+        surveyed.set(id, asked)
+        current?.()
+        survey([])
       })
   }
+}
+// Ends every poll at once: those waiting, and the connections of those under way.
+function callOff() {
+  asking = []
+  for (const { stop } of polls.values()) stop.abort()
+  polls.clear()
+}
+// Opening comes first. A workspace that is being asked at this moment is not connected to a second
+// time: whoever opens it takes the answer that is already on its way.
+function takeOver(row: Row) {
+  const poll = polls.get(life(row))
+  polls.delete(life(row))
+  return poll
 }
 function refresh(): Promise<void> {
   clearTimeout(again)
@@ -567,7 +594,7 @@ function removal() {
 function startOver() {
   turn++
   refreshing = undefined
-  asking = []
+  callOff()
   network.reset()
   misses = 0
   freshness = 'checking'
@@ -637,7 +664,10 @@ function facts(row: Row) {
             ? 'Getting ready'
             : state === 'refused'
               ? 'Refused'
-              : 'Not reachable',
+              : // Only what the provider itself read says paused. It is how the machine was last seen.
+                observed.value === 'paused' && observed.source === 'provider'
+                ? 'Paused'
+                : 'Not reachable',
     long:
       state === 'checking'
         ? 'Checking the connection…'
@@ -657,8 +687,13 @@ const providers = { docker: 'Docker', ssh: 'SSH', luxor: 'Luxor' }
 const describe = (row: Row) => `${providers[row.provider]} · ${row.workspace.slice(-4)}`
 const sameTarget = (a: Row, b: Row) =>
   a.workspace === b.workspace && a.incarnation === b.incarnation
-// The newest the list says about a workspace that some sheet or screen was opened for.
-const latest = (row: Row) => directory.view.rows.find((r) => sameTarget(r, row)) ?? row
+// The newest the list says about a workspace that some sheet was opened for. Nothing, once it has
+// left the list: then what was known about it is not said of it any more.
+const latest = (row: Row) => directory.view.rows.find((r) => sameTarget(r, row))
+const departed = () => ({
+  key: 'departed',
+  parts: [h('p', {}, 'This workspace is not in your list any more.')]
+})
 const pinned = (row: Row) => options.pinned.includes(row.workspace)
 const remember = (row: Row) =>
   setOption(
@@ -667,12 +702,13 @@ const remember = (row: Row) =>
   )
 
 // Where a row stands in the list. Only what a workspace has said about itself moves it out of
-// Idle, and only a look that found nothing moves it to the last group.
+// Idle. The last group is for those that cannot be used now, whether they said nothing or said no:
+// the row says which.
 const groups = [
   ['needs', 'Needs input'],
   ['working', 'Working'],
   ['idle', 'Idle'],
-  ['unreachable', 'Not reachable']
+  ['unreachable', 'Not available']
 ] as const
 type Group = (typeof groups)[number][0]
 function groupOf(row: Row): Group | undefined {
@@ -690,7 +726,8 @@ function rowView() {
   let row: Row
   const id = 'row-' + ++rowIds
   const name = h('h2')
-  const provider = h('span', { class: 'provider' })
+  const glyph = h('span', { class: 'glyph' })
+  const provider = h('span')
   const state = h('span', { class: 'state' })
   const line = h('p', { class: 'line', attrs: { id } }, provider, state)
   // The whole row is this one button, stretched over it. The name stays a heading beside it.
@@ -700,7 +737,7 @@ function rowView() {
   const element = h(
     'li',
     { class: 'row' },
-    h('span', { class: 'glyph' }, icon('terminal'), h('span', { class: 'dot' })),
+    glyph,
     h('div', { class: 'what' }, name, line),
     open,
     more
@@ -717,10 +754,12 @@ function rowView() {
       }
       set('workspace', row.workspace)
       set('reach', ready ? 'ready' : reach)
-      if (provider.dataset.kind !== row.provider) {
-        provider.dataset.kind = row.provider
-        provider.replaceChildren(icon(row.provider, 'small'), providers[row.provider])
+      // Where it runs is the row's picture, with the dot for whether it answers.
+      if (glyph.dataset.kind !== row.provider) {
+        glyph.dataset.kind = row.provider
+        glyph.replaceChildren(icon(row.provider), h('span', { class: 'dot' }))
       }
+      change(provider, { text: providers[row.provider] })
       change(name, { text: row.label })
       change(state, { text: short })
       change(open, { label: openable ? `Open ${row.label}` : `About ${row.label}` })
@@ -836,7 +875,8 @@ function list(from?: Row) {
         { class: 'list' },
         finding,
         notice,
-        h('h1', { class: 'label', attrs: { tabindex: '-1' } }, 'Workspaces'),
+        // The groups say what is here. The title is for whoever hears the screen and cannot see it.
+        h('h1', { class: 'visually-hidden', attrs: { tabindex: '-1' } }, 'Workspaces'),
         ...sections.map((s) => s.element),
         none,
         unmatched,
@@ -970,8 +1010,8 @@ function list(from?: Row) {
       clearTimeout(settle)
       standDown()
     })
-    // What runs in the workspace somebody comes back from may have changed, so it is asked again.
-    if (from) surveyed.delete(life(from))
+    // Whatever was known is from before the list was left. Every workspace on screen is asked again.
+    surveyed.clear()
     current()
     // Back to where the list was, and onto the row that was opened.
     if (from) {
@@ -1005,17 +1045,22 @@ const named = (element: HTMLElement, label: string) => {
   element.ariaLabel = label
   return element
 }
+// What these start cannot be taken back from the phone, so a sheet keeps them away from where the
+// finger that opened it was.
 const startNew = (run: (kind: Kind) => void) =>
   h(
     'div',
     { class: 'new', attrs: { role: 'group', 'aria-label': 'Start something new' } },
     h('span', { class: 'label' }, 'Start new'),
-    ...(['shell', 'claude', 'codex'] as const).map((kind) => button(kinds[kind], () => run(kind)))
+    ...(['shell', 'claude', 'codex'] as const).map((kind) =>
+      button(kinds[kind], () => run(kind), '', { 'data-final': true })
+    )
   )
 // Everything about one workspace that does not fit in its row, and what can be done with it.
 function details(row: Row) {
   living(row.label, () => {
     const now = latest(row)
+    if (!now) return departed()
     const f = facts(now)
     const isPinned = pinned(now)
     return {
@@ -1070,6 +1115,7 @@ function details(row: Row) {
 function connection(row: Row) {
   living('Connection details', () => {
     const now = latest(row)
+    if (!now) return departed()
     const ways = [
       ...(now.direct?.length ? [usesTailscale(now) ? 'Tailscale' : 'its own address'] : []),
       ...(relayed(directory.view.routes).length ? ['a relay'] : [])
@@ -1103,65 +1149,107 @@ function connection(row: Row) {
     return { key: [ways, heard?.own, Math.floor(Date.now() / 60_000), issuedAt], parts }
   })
 }
-// The round button: something new, in a workspace that answers.
+// The round button: something new, in a workspace that answers. The workspace opened last is chosen
+// to begin with. After that only the person changes the choice. Answers arriving in another order
+// do not, and when the chosen one turns out not to answer, the sheet says so and chooses nothing.
 function starter() {
-  let chosen: string | undefined
-  living('Start something new', () => {
-    const rows = directory.view.rows.map((row) => ({ row, ...facts(row) }))
-    const able = rows.filter((r) => r.mayOpen && r.state === 'online').map((r) => r.row)
-    const checking = rows.some((r) => r.mayOpen && r.state === 'checking')
-    if (!able.length)
-      return {
-        key: [checking],
-        parts: checking
-          ? [waiting('Checking which workspaces answer…')]
-          : [
-              h('p', {}, 'No workspace answers right now.'),
-              h(
-                'div',
-                { class: 'items' },
-                item(
-                  'Try again',
-                  () => {
-                    closeSheet()
-                    startOver()
-                  },
-                  icon('refresh')
-                )
-              )
-            ]
-      }
-    // The one opened last, unless something else was chosen meanwhile.
-    const first = options.recent.find((w) => able.some((row) => row.workspace === w))
-    chosen = able.find((row) => row.workspace === chosen)?.workspace ?? first ?? able[0].workspace
-    return {
-      key: able.map((row) => [row.workspace, row.label]),
-      parts: [
+  const opened = sheet('Start something new')
+  const may = () => directory.view.rows.filter((row) => facts(row).mayOpen)
+  // Not known to be out of reach. One that is still being asked may yet answer.
+  const usable = (row: Row) => {
+    const { state, ready } = facts(row)
+    return state === 'online' || state === 'checking' || ready
+  }
+  const first = may()
+  const last = options.recent
+    .map((workspace) => first.find((row) => row.workspace === workspace))
+    .find((row) => row && usable(row))
+  let chosen = last ?? (first.length === 1 && usable(first[0]) ? first[0] : undefined)
+  let lost: string | undefined
+  let shown: string | undefined
+  const draw = () => {
+    if (!opened.open) return
+    const rows = may()
+    const now = chosen && rows.find((row) => sameTarget(row, chosen!))
+    if (chosen && !(now && usable(now))) {
+      lost = chosen.label
+      chosen = undefined
+    } else chosen = now
+    const key = JSON.stringify([rows.map((row) => [life(row), row.label, facts(row).short]), lost])
+    if (key === shown) return
+    shown = key
+    const note = h('p', { class: 'small', attrs: { role: 'status' } })
+    const starts = startNew((kind) => {
+      if (chosen && facts(chosen).state === 'online') workspace(chosen, { start: kind })
+    })
+    // What can be done follows the choice without drawing the sheet again under a finger.
+    const follow = () => {
+      const state = chosen && facts(chosen).state
+      for (const start of starts.querySelectorAll('button'))
+        start.ariaDisabled = String(state !== 'online')
+      note.textContent = chosen
+        ? state === 'online'
+          ? ''
+          : `Waiting for ${chosen.label} to answer…`
+        : lost
+          ? `${lost} does not answer any more. Choose another workspace.`
+          : rows.some(usable)
+            ? 'Choose a workspace.'
+            : rows.length
+              ? 'No workspace answers right now.'
+              : 'Nothing can be opened from this phone right now.'
+      note.hidden = !note.textContent
+    }
+    follow()
+    opened.fill(
+      rows.length > 0 &&
         h(
           'div',
           { class: 'choices', attrs: { role: 'radiogroup', 'aria-label': 'Workspace' } },
-          ...able.map((row) => {
+          ...rows.map((row) => {
+            const { state, short } = facts(row)
             const input = h('input', {
               type: 'radio',
-              attrs: { name: 'where', checked: row.workspace === chosen }
+              attrs: {
+                name: 'where',
+                checked: chosen !== undefined && sameTarget(row, chosen),
+                disabled: !usable(row)
+              }
             })
-            input.addEventListener('change', () => (chosen = row.workspace))
+            input.addEventListener('change', () => {
+              chosen = row
+              lost = undefined
+              follow()
+            })
             return h(
               'label',
-              { class: 'choice' },
+              { class: usable(row) ? 'choice' : 'choice off' },
               input,
               h('span', {}, row.label),
-              h('span', { class: 'value' }, providers[row.provider])
+              h('span', { class: 'value' }, state === 'online' ? providers[row.provider] : short)
             )
           })
         ),
-        startNew((kind) => {
-          const row = able.find((r) => r.workspace === chosen)
-          if (row) workspace(row, { start: kind })
-        })
-      ]
-    }
-  })
+      note,
+      rows.some(usable)
+        ? starts
+        : h(
+            'div',
+            { class: 'items' },
+            item(
+              'Try again',
+              () => {
+                closeSheet()
+                startOver()
+              },
+              icon('refresh')
+            )
+          )
+    )
+  }
+  redraw = draw
+  onOptions(draw, leave.signal)
+  draw()
 }
 function listMenu() {
   living('Workspaces', () => ({
@@ -1200,8 +1288,10 @@ const kindIcon = (t: TerminalInfo): IconName => (t.kind === 'shell' ? 'terminal'
 // Opens a workspace the shortest way: straight into the one thing that runs there, into something
 // new when that was asked for, and otherwise to the choice between what runs and what to start.
 function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
-  remember(row)
+  const taken = takeOver(row)
   screen((signal) => {
+    remember(row)
+    signal.addEventListener('abort', () => taken?.stop.abort())
     const body = h('main', { class: 'page' }, waiting(how.start ? 'Starting…' : 'Connecting…'))
     show(
       top(
@@ -1246,9 +1336,11 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
     const start = (kind: Kind, running: number) => async () => {
       fill(body, waiting('Starting…'))
       try {
-        const channel = await network.runtime(row)
+        const channel = await network.runtime(row, signal)
         try {
           const made = await channel.call('terminal.create', { kind, cols: 80, rows: 24 })
+          // The count that was given is from before this one started.
+          sessions.delete(life(row))
           if (!signal.aborted) terminal(row, made, running + 1)
         } finally {
           channel.close()
@@ -1257,7 +1349,7 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
         fail(error)
       }
     }
-    listTerminals(row)
+    ;(taken?.answer ?? listTerminals(row, signal))
       .then((terminals) => {
         if (signal.aborted) return
         const running = terminals.filter((t) => t.state === 'running').reverse()
@@ -1375,7 +1467,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
     )
     function switching() {
       const opened = sheet('Sessions', waiting('Loading…'))
-      listTerminals(row).then(
+      listTerminals(row, signal).then(
         (terminals) => {
           if (!opened.open) return
           const all = terminals.filter((t) => t.state === 'running').reverse()
@@ -1788,7 +1880,8 @@ function disconnecting() {
             (error) => (problem.textContent = error instanceof Error ? error.message : words(error))
           )
         },
-        'danger'
+        'danger',
+        { 'data-final': true }
       ),
       button('Keep it', () => closeSheet())
     )
@@ -1831,11 +1924,19 @@ export async function start(invited: Invitation | AccessFault | undefined) {
     load('removed')
   ])
   pairedBefore = known !== undefined
+  const found =
+    known && typeof known !== 'string' && stored
+      ? await openDirectory(stored.value, known.owner, device, stored.checkedAt).catch(
+          () => undefined
+        )
+      : undefined
   fitKeyboard()
   visualViewport?.addEventListener('resize', fitKeyboard)
   document.addEventListener('visibilitychange', returning)
   addEventListener('online', returning)
   addEventListener('pageshow', (event) => event.persisted && returning())
+  // Nothing waits from here to the first screen. An invitation has either arrived by now and is
+  // the one asked about, or arrives to an app that has started and asks then.
   started = true
   invited = arrived ?? invited
   if (invited instanceof AccessFault) return welcome(invited.message)
@@ -1843,13 +1944,10 @@ export async function start(invited: Invitation | AccessFault | undefined) {
   if (invited) return asked(invited, known !== undefined)
   if (typeof known === 'string') return welcome(known)
   if (!known || !stored) return welcome()
-  try {
-    enter(known, await openDirectory(stored.value, known.owner, device, stored.checkedAt))
-    if (wasRemoved) removal()
-    current?.()
-  } catch {
-    welcome(unreadable)
-  }
+  if (!found) return welcome(unreadable)
+  enter(known, found)
+  if (wasRemoved) removal()
+  current?.()
 }
 // An invitation that arrived while the app was open. It only asks, like one the app was opened with.
 export function invite(invited: Invitation | AccessFault) {

@@ -97,7 +97,7 @@ export function settingsView(about: About) {
       element.setAttribute('aria-pressed', String(on))
       element.ariaDisabled = String(!on && !room)
     })
-    full.textContent = `${options.keys.length} of ${firstGrid} chosen. The others are one long press on the keyboard key away.`
+    full.textContent = `Pick up to ${firstGrid}. Hold the keyboard key to see the rest.`
   }
   drawKeys()
 
@@ -162,9 +162,9 @@ export function settingsView(about: About) {
         'div',
         {
           class: 'option keys-option',
-          attrs: { role: 'group', 'aria-label': 'Keys in the first grid' }
+          attrs: { role: 'group', 'aria-label': 'Keys above the keyboard' }
         },
-        h('span', {}, 'Keys in the first grid'),
+        h('span', {}, 'Keys above the keyboard'),
         h('div', { class: 'grid' }, ...toggles),
         full
       )

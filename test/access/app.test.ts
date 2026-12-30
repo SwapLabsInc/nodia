@@ -117,7 +117,9 @@ async function audit(page: Page, name: string) {
     return {
       contrast,
       small,
-      titles: [...document.querySelectorAll('h1')].filter(shown).length,
+      // A title may be only for those who hear the screen. It still has to be there, and be one.
+      titles: [...document.querySelectorAll('#app h1')].filter((title) => title.checkVisibility())
+        .length,
       wide: document.documentElement.scrollWidth - innerWidth,
       focused: on !== null && on !== document.body && on.closest('#app, dialog') !== null
     }
@@ -538,6 +540,46 @@ describe('through a relay', { concurrency: 3 }, () => {
       await first.page.reload()
       await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
       assert.deepEqual(await record(false), ['name', 'network', 'owner', 'pairedAt', 'v'])
+      // The same once more, except that another tab pairs again between this one reading the old
+      // record and rewriting it. What that tab stored is what stays, not the old record made new.
+      const pairedAt = () =>
+        first.page.evaluate(async () => {
+          const db = await new Promise<IDBDatabase>((resolve) => {
+            const r = indexedDB.open('nodia')
+            r.onsuccess = () => resolve(r.result)
+          })
+          const stored = await new Promise<{ pairedAt: number }>((resolve) => {
+            const r = db.transaction('records').objectStore('records').get('paired')
+            r.onsuccess = () => resolve(r.result)
+          })
+          db.close()
+          return stored
+        })
+      const mine = await pairedAt()
+      await first.page.addInitScript(() => {
+        const transaction = IDBDatabase.prototype.transaction
+        IDBDatabase.prototype.transaction = function (this: IDBDatabase, names, mode, options) {
+          const other = sessionStorage.getItem('other tab')
+          // Queued ahead of the first thing this tab is about to write.
+          if (mode === 'readwrite' && other) {
+            sessionStorage.removeItem('other tab')
+            transaction
+              .call(this, names, 'readwrite')
+              .objectStore('records')
+              .put(JSON.parse(other), 'paired')
+          }
+          return transaction.call(this, names, mode, options)
+        } as typeof transaction
+      })
+      await record(true)
+      await first.page.evaluate(
+        (other) => sessionStorage.setItem('other tab', JSON.stringify(other)),
+        { ...mine, pairedAt: mine.pairedAt + 1 }
+      )
+      await first.page.reload()
+      await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      assert.equal(await first.page.evaluate(() => sessionStorage.getItem('other tab')), null)
+      assert.deepEqual(await pairedAt(), { ...mine, pairedAt: mine.pairedAt + 1 })
       // A stranger's invitation for this same app, opened by mistake, changes nothing by itself.
       const stranger = await actor()
       await first.page.goto(
@@ -713,7 +755,7 @@ describe('through a relay', { concurrency: 3 }, () => {
         })
       const { page } = await w.phone()
       await w.pair(page, sleeping)
-      await says(page, 'checkout-api', unreachable)
+      await says(page, 'checkout-api', /Paused/)
       for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Refresh' }).click()
       await page.reload()
       // A row that cannot be opened leads to what can be done about it.
@@ -841,7 +883,8 @@ describe('through a relay', { concurrency: 3 }, () => {
 
 // Direct addresses ---------------------------------------------------------------------------------
 
-type Direct = Host & { url: string }
+// `calls` are the connections made to a workspace that stands behind something slow.
+type Direct = Host & { url: string; calls: { at: number; closed?: number }[] }
 async function freePort() {
   const probe = createServer().listen(0, '127.0.0.1')
   await once(probe, 'listening')
@@ -944,16 +987,29 @@ async function directWorld(t: TestContext, labels: string[]) {
     const target = targetOf(hosts.length + 1)
     const port = await freePort()
     let url = `http://127.0.0.1:${port}/`
+    const calls: Direct['calls'] = []
     if (slowMs) {
       const open = new Set<Socket>()
       const front = createServer((socket) => {
+        const call: Direct['calls'][number] = { at: Date.now() }
+        calls.push(call)
+        socket.on('close', () => (call.closed = Date.now()))
         const far = dial(port, '127.0.0.1')
         for (const end of [socket, far]) {
           open.add(end)
           end.on('error', () => {})
           end.on('close', () => (socket.destroy(), far.destroy()))
         }
-        setTimeout(() => (socket.pipe(far), far.pipe(socket)), slowMs)
+        // Read from the start, so that a caller who hangs up while waiting is noticed then.
+        const early: Buffer[] = []
+        const keep = (chunk: Buffer) => void early.push(chunk)
+        socket.on('data', keep)
+        setTimeout(() => {
+          socket.off('data', keep)
+          for (const chunk of early) far.write(chunk)
+          socket.pipe(far)
+          far.pipe(socket)
+        }, slowMs)
       }).listen(0, '127.0.0.1')
       await once(front, 'listening')
       t.after(() => {
@@ -968,7 +1024,7 @@ async function directWorld(t: TestContext, labels: string[]) {
       target,
       direct: { listen: { host: '127.0.0.1', port }, url, origins: [site.origin + '/'] }
     })
-    const host: Direct = { target, me: { key: node }, seal, home, guest, label, url }
+    const host: Direct = { target, me: { key: node }, seal, home, guest, label, url, calls }
     hosts.push(host)
     return host
   }
@@ -1711,7 +1767,7 @@ describe('without a relay', { concurrency: 4 }, () => {
       await first.page.getByRole('button', { name: 'Larger text' }).click()
       await first.page.getByRole('button', { name: 'Larger text' }).click()
       // The first grid is full, so one key makes room for another.
-      const keys = first.page.getByRole('group', { name: 'Keys in the first grid' })
+      const keys = first.page.getByRole('group', { name: 'Keys above the keyboard' })
       await keys.getByRole('button', { name: 'Alt' }).click()
       await keys.getByRole('button', { name: '^C' }).click()
       // Closed as soon as it is written down, as when somebody puts the phone away.
@@ -1971,14 +2027,17 @@ describe('without a relay', { concurrency: 4 }, () => {
         page.evaluate(() =>
           document.getAnimations().map((a) => Number(a.effect?.getComputedTiming().duration))
         )
+      await says(page, 'checkout-api', online)
       await page.emulateMedia({ reducedMotion: 'reduce' })
-      await startIn('checkout-api', 'Claude')
+      await page.getByRole('button', { name: 'Start something new' }).click()
       assert.deepEqual(await moving(), [])
       await close()
       await page.emulateMedia({ reducedMotion: 'no-preference' })
-      const claude = await startIn('checkout-api', 'Claude')
+      await page.getByRole('button', { name: 'Start something new' }).click()
       const lasting = await moving()
       assert.ok(lasting.length > 0 && lasting.every((ms) => ms < 200), lasting.join())
+      await close()
+      const claude = await startIn('checkout-api', 'Claude')
       await shotBoth(page, 'sheet-start')
       await claude.click()
       await sees(page, 'Ready.')
@@ -2027,7 +2086,7 @@ describe('without a relay', { concurrency: 4 }, () => {
       await shotBoth(page, 'sheet-row')
       await pin.getByRole('button', { name: 'Pin to the top' }).click()
       await close()
-      for (const group of ['Pinned', 'Needs input', 'Working', 'Not reachable'])
+      for (const group of ['Pinned', 'Needs input', 'Working', 'Not available'])
         await page.getByRole('button', { name: new RegExp('^' + group) }).waitFor()
       await everySize('list')
       const why = await about(page, 'build-box')
@@ -2043,9 +2102,9 @@ describe('without a relay', { concurrency: 4 }, () => {
       await page.getByRole('searchbox').fill('nothing like it')
       await shotBoth(page, 'list-search-none')
       await page.getByRole('button', { name: 'Close search' }).click()
-      await page.getByRole('button', { name: /^Not reachable/ }).click()
+      await page.getByRole('button', { name: /^Not available/ }).click()
       await shotBoth(page, 'list-folded')
-      await page.getByRole('button', { name: /^Not reachable/ }).click()
+      await page.getByRole('button', { name: /^Not available/ }).click()
       await page.getByRole('button', { name: 'More', exact: true }).click()
       await shotBoth(page, 'sheet-list')
       await close()
@@ -2082,6 +2141,374 @@ describe('without a relay', { concurrency: 4 }, () => {
       )
       await page.getByRole('heading', { name: 'No workspaces yet' }).waitFor()
       await shotBoth(page, 'list-empty')
+    }
+  )
+  test(
+    'the start sheet keeps the workspace that was chosen, whoever answers first, and says when it is gone',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['alpha'])
+      // Always the slower of the two to answer.
+      const bravo = await w.create('bravo', 900)
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return one
+      })
+      // As when the phone is picked up again: everything is asked afresh, and alpha answers first.
+      const again = () =>
+        page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')))
+      const sheet = page.getByRole('dialog')
+      const choice = (label: string) => sheet.getByRole('radio', { name: new RegExp(label) })
+      const shell = sheet.getByRole('button', { name: 'Shell', exact: true })
+      // Alpha is the one opened last, and so the one chosen to begin with.
+      await page.getByRole('button', { name: 'Open alpha' }).click()
+      await page.getByText('Nothing is running here yet.').waitFor()
+      await page.getByRole('button', { name: 'Back' }).click()
+      await says(page, 'bravo', online)
+      await page.getByRole('button', { name: 'Start something new' }).click()
+      assert.equal(await choice('alpha').isChecked(), true)
+      await choice('bravo').check()
+      await again()
+      // Alpha has answered and bravo has not yet. The choice is still bravo, and nothing starts.
+      await eventually(() => choice('alpha').isEnabled())
+      assert.equal(await choice('bravo').isChecked(), true)
+      assert.equal(await shell.getAttribute('aria-disabled'), 'true')
+      await sheet.getByText('Waiting for bravo to answer…').waitFor()
+      await eventually(async () => (await shell.getAttribute('aria-disabled')) === 'false')
+      assert.equal(await choice('bravo').isChecked(), true)
+      await shell.click()
+      await page.locator('.top').getByText('bravo · Luxor').waitFor()
+      await sees(page, '$')
+      await page.getByRole('button', { name: 'Back' }).click()
+
+      // Bravo is now the one opened last. It is chosen although alpha is again the first to answer.
+      await again()
+      await page.getByRole('button', { name: 'Start something new' }).click()
+      await eventually(() => choice('alpha').isEnabled())
+      assert.equal(await choice('bravo').isChecked(), true)
+      assert.equal(await choice('alpha').isChecked(), false)
+      // It stops answering. The sheet says so and chooses nothing in its place.
+      await eventually(async () => (await shell.getAttribute('aria-disabled')) === 'false')
+      await w.stop(bravo)
+      await again()
+      await sheet.getByText('bravo does not answer any more. Choose another workspace.').waitFor()
+      assert.equal(await sheet.getByRole('radio', { checked: true }).count(), 0)
+      assert.equal(await shell.getAttribute('aria-disabled'), 'true')
+      await choice('alpha').check()
+      await shell.click()
+      await page.locator('.top').getByText('alpha · Luxor').waitFor()
+    }
+  )
+
+  test(
+    'a second tap does not reach the sheet the first one opened, and nothing final lies under it',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['alpha'])
+      const [a] = w.hosts
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      const sheet = page.getByRole('dialog')
+      const twice = async (x: number, y: number) => {
+        await page.touchscreen.tap(x, y)
+        await page.touchscreen.tap(x, y)
+      }
+      const paired = () =>
+        page.evaluate(async () => {
+          const db = await new Promise<IDBDatabase>((resolve) => {
+            const r = indexedDB.open('nodia')
+            r.onsuccess = () => resolve(r.result)
+          })
+          const stored = await new Promise((resolve) => {
+            const r = db.transaction('records').objectStore('records').get('paired')
+            r.onsuccess = () => resolve(r.result !== undefined)
+          })
+          db.close()
+          return stored
+        })
+      // Whether one of the buttons that cannot be taken back lies where this point is.
+      const finalAt = (x: number, y: number) =>
+        page.evaluate(
+          ([x, y]) =>
+            [...document.querySelectorAll('dialog [data-final]')].some((final) => {
+              const box = final.getBoundingClientRect()
+              return box.left <= x && x <= box.right && box.top <= y && y <= box.bottom
+            }),
+          [x, y]
+        )
+
+      // A screen so short that the sheet's own Disconnect would lie where the button behind it is.
+      await page.setViewportSize({ width: 390, height: 600 })
+      await page.getByRole('button', { name: 'Settings' }).click()
+      const opener = page.getByRole('button', { name: 'Disconnect this phone…' })
+      await opener.evaluate((button) => button.scrollIntoView({ block: 'end' }))
+      const box = (await opener.boundingBox())!
+      const [x, y] = [box.x + 40, box.y + box.height / 2]
+      await twice(x, y)
+      await settle(700)
+      await sheet.getByRole('button', { name: 'Keep it' }).waitFor()
+      assert.equal(await paired(), true)
+      // Nor does a slow third tap in the same place find the button there.
+      assert.equal(await finalAt(x, y), false)
+      await page.touchscreen.tap(x, y)
+      await settle(500)
+      assert.equal(await paired(), true)
+      await page.reload()
+      await page.getByRole('heading', { name: 'alpha' }).waitFor()
+
+      // At the narrowest width the round button sits over where the sheet puts what it starts.
+      await page.setViewportSize({ width: 320, height: 700 })
+      await says(page, 'alpha', online)
+      const plus = (await page.getByRole('button', { name: 'Start something new' }).boundingBox())!
+      const [px, py] = [plus.x + plus.width / 2, plus.y + plus.height / 2]
+      await twice(px, py)
+      await settle(700)
+      await sheet.getByRole('heading', { name: 'Start something new' }).waitFor()
+      assert.equal(await sheet.getByRole('radio', { name: /alpha/ }).isChecked(), true)
+      assert.equal(await finalAt(px, py), false)
+      await page.touchscreen.tap(px, py)
+      await settle(700)
+      assert.equal(await page.locator('.screen').count(), 0)
+      assert.equal(await page.getByText('Starting…').count(), 0)
+    }
+  )
+
+  test(
+    'asking what runs in a workspace ends with leaving the list or hiding the app, also for those still waiting',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, [])
+      // Four workspaces behind something that takes a second to let a connection through. Two are
+      // asked at a time, so two are always still waiting their turn.
+      const slow: Direct[] = []
+      for (const label of ['alpha', 'bravo', 'charlie', 'delta'])
+        slow.push(await w.create(label, 1000))
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return one
+      })
+      const calls = () => slow.flatMap((host) => host.calls)
+      // From `at` on nothing new is connected to, and whatever was open then is closed at once and
+      // not a second later when it would have been answered.
+      const quiet = async (at: number) => {
+        await settle(2600)
+        assert.deepEqual(
+          calls().filter((call) => call.at > at + 100),
+          []
+        )
+        const late = calls().filter((call) => call.closed === undefined || call.closed > at + 500)
+        assert.deepEqual(late, [])
+      }
+      for (const { label } of slow) await says(page, label, /Online/)
+      const before = calls().length
+      await eventually(() => calls().length > before)
+      await page.getByRole('button', { name: 'Settings' }).click()
+      await quiet(Date.now())
+
+      // Back on the list they are asked again, and hiding the app ends that in the same way.
+      const returned = calls().length
+      await page.getByRole('button', { name: 'Back' }).click()
+      await eventually(() => calls().length > returned)
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await quiet(Date.now())
+    }
+  )
+
+  test(
+    'opening a workspace takes over the answer that is already on its way',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, [])
+      const a = await w.create('alpha', 1200)
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      // It answers, and is asked at once what runs in it. That takes 1.2 s like every connection
+      // to it. Most of that time has passed when somebody opens it.
+      await says(page, 'alpha', /Online/)
+      const asked = a.calls.length
+      await eventually(() => a.calls.length > asked)
+      await settle(700)
+      const tapped = Date.now()
+      await page.getByRole('button', { name: 'Open alpha' }).click()
+      await page.getByText('Nothing is running here yet.').waitFor()
+      const took = Date.now() - tapped
+      // A connection of its own would have taken the whole 1.2 s again.
+      assert.ok(took < 1000, `opened after ${took} ms`)
+    }
+  )
+
+  test(
+    'the list never shows a count that no workspace gave, and asks again when somebody returns to it',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, [])
+      const a = await w.create('alpha', 800)
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      // Everything that a row of the list ever says about itself, from here on.
+      await page.evaluate(() => {
+        const said: string[] = []
+        const note = () => {
+          for (const state of document.querySelectorAll('li[data-workspace] .state'))
+            if (said.at(-1) !== state.textContent) said.push(state.textContent!)
+        }
+        new MutationObserver(note).observe(document.getElementById('app')!, {
+          subtree: true,
+          childList: true,
+          characterData: true
+        })
+        Object.assign(window, { said })
+      })
+      await says(page, 'alpha', /No sessions/)
+      // An agent is started there. It reports that it waits for its person.
+      await page.getByRole('button', { name: 'Start something new' }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Claude' }).click()
+      await sees(page, 'Ready.')
+      await page.evaluate(() => void ((window as unknown as { said: string[] }).said.length = 0))
+      // Back on the list the workspace is asked, and before it can answer the list is left again.
+      await page.getByRole('button', { name: 'Back' }).click()
+      const asked = a.calls.length
+      await eventually(() => a.calls.length > asked)
+      await page.getByRole('button', { name: 'Settings' }).click()
+      await page.getByRole('button', { name: 'Back' }).click()
+      // The answer that was called off is asked for again, well before the next round in 30 s.
+      const waiting = page
+        .locator('section', { has: page.getByRole('button', { name: /^Needs input/ }) })
+        .locator('li', { hasText: 'alpha' })
+      await waiting.getByText('1 session').waitFor({ timeout: 6000 })
+      const said = await page.evaluate(() => (window as unknown as { said: string[] }).said)
+      assert.ok(said.includes('1 session'), said.join())
+      assert.ok(!said.includes('No sessions'), said.join())
+    }
+  )
+
+  test(
+    'a sticky key lets go after the next key, and an arrow repeats while it is held',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['alpha'])
+      const [a] = w.hosts
+      const { page, context } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      await page.getByRole('button', { name: 'Open alpha' }).click()
+      await page.getByRole('button', { name: 'Shell' }).click()
+      await sees(page, '$')
+      // Shows whatever it is sent, keys that move the cursor included.
+      await typeLine(page, 'cat -v')
+      const up = (await page.getByRole('button', { name: 'Up' }).boundingBox())!
+      const touch = await context.newCDPSession(page)
+      const finger = (type: 'touchStart' | 'touchEnd') =>
+        touch.send('Input.dispatchTouchEvent', {
+          type,
+          touchPoints:
+            type === 'touchEnd' ? [] : [{ x: up.x + up.width / 2, y: up.y + up.height / 2 }]
+        })
+      const ups = async () =>
+        (await page.locator('.xterm-rows').innerText()).split('^[[A').length - 1
+      await page.getByRole('button', { name: 'Up' }).click()
+      await eventually(async () => (await ups()) === 1)
+      await settle(600)
+      assert.equal(await ups(), 1)
+      await finger('touchStart')
+      await settle(1000)
+      await finger('touchEnd')
+      await settle(300)
+      const held = await ups()
+      assert.ok(held >= 5, `${held} arrows after a second`)
+      // Lifting the finger ends it, and is not one more press.
+      await settle(400)
+      assert.equal(await ups(), held)
+
+      // Ctrl stays down for one key: with D it ends the program, and what is typed next is text.
+      const control = page.getByRole('button', { name: 'Control' })
+      await control.click()
+      assert.equal(await control.getAttribute('aria-pressed'), 'true')
+      await page.keyboard.type('u')
+      assert.equal(await control.getAttribute('aria-pressed'), 'false')
+      await control.click()
+      await page.keyboard.type('d')
+      assert.equal(await control.getAttribute('aria-pressed'), 'false')
+      await page.keyboard.type('echo "let $((6*7)) go"')
+      await page.keyboard.press('Enter')
+      await sees(page, 'let 42 go')
+    }
+  )
+
+  test(
+    'an invitation that arrives while the app is starting is asked about, paired or not',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['alpha'])
+      const [a] = w.hosts
+      const { page } = await w.phone()
+      // The app itself is the last thing to arrive, so a link can be opened before it has started.
+      await page.route(/\/part-[^/]+\.js$/, async (route) => {
+        await settle(300)
+        await route.continue()
+      })
+      const invitation = async () =>
+        new URL(
+          invitationLink(w.site.origin, {
+            v: 1,
+            meet: 'http://127.0.0.1:9/',
+            mailbox: await mailboxForSecret(newNonce()),
+            owner: w.net.owner.me.key,
+            secret: newNonce(),
+            expiresAt: Date.now() + 60_000
+          })
+        ).hash
+      const early = async () => {
+        const hash = await invitation()
+        // The page is there and listens. The app behind it is still on its way.
+        await page.goto(w.site.origin)
+        assert.equal(await page.locator('#app > *').count(), 0)
+        await page.evaluate((hash) => void (location.hash = hash), hash)
+      }
+      await early()
+      await page.getByRole('heading', { name: 'Connect this phone?' }).waitFor()
+      await page.getByRole('button', { name: 'Connect', exact: true }).waitFor()
+      assert.equal(page.url(), w.site.origin + '/')
+
+      await page.unroute(/\/part-[^/]+\.js$/)
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      // Paired, it has a list to open while it starts. The list does not take the question's place.
+      await page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+      await page.context().route(/\/part-[^/]+\.js$/, async (route) => {
+        await settle(300)
+        await route.continue()
+      })
+      await early()
+      await page.getByRole('heading', { name: 'Connect to another computer?' }).waitFor()
+      await settle(1500)
+      await page.getByRole('heading', { name: 'Connect to another computer?' }).waitFor()
+      assert.equal(await page.getByRole('heading', { name: 'alpha' }).count(), 0)
     }
   )
 })
