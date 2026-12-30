@@ -46,6 +46,8 @@ const remedies = {
   verification: 'The codes do not match. Cancel, then start pairing again.',
   delegated:
     'Your lifecycle authority manages this VM and cannot be reached, so nothing was changed. It keeps its current deadline.',
+  delegations:
+    'The record of VMs that a lifecycle authority manages cannot be read, so nothing was changed. If a newer Nodia wrote it, update. If you never set up an authority, move ~/.nodia/access/delegations.json away.',
   power:
     'The running time saved on this computer cannot be read. Choose it again in the settings, or with nodia away 4h. If a newer version of this app saved it, update the app instead.',
   busy: 'Wait for the current workspace operation to finish.',

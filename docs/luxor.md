@@ -200,7 +200,8 @@ workspace checkpoint takes precedence over these optimizations.
 
 **While this computer is on**, a client such as Orca reports activity every 30 seconds. User input or
 an active chat keeps a VM running for another 15 minutes, even across the four-hour limit. A build in
-the VM renews the idle time up to that limit. After 15 idle minutes the VM is paused, with a warning two
+the VM, or a program that `nodia agent` started and that has not ended, renews the idle time up to that
+limit. After 15 idle minutes the VM is paused, with a warning two
 minutes before. Explicit extension adds four hours. A resume or reconnect by hand starts a new window.
 An SSH connection alone does not renew it. This holds whether or not the local AgentBox hub answers.
 
@@ -215,8 +216,8 @@ nodia away 2h       # 15m, 1h, 2h, 4h, 8h or 12h
 An idle VM is billed for that time too: a medium one costs about $1.33 in 4 hours and $3.99 in 12. A VM
 made from the command line without a client that reports activity runs for the chosen time as well. When
 this computer comes back, each VM whose time ran out meanwhile gets two minutes, once, in which its chats
-can reconnect. With [phone access](access.md) the VM is asked first, and a working agent or somebody
-typing on a phone keeps it running. A choice that cannot be read never counts as "no limit": creating and
+can reconnect. With [phone access](access.md) the VM is asked first, and an agent that reported work or
+somebody who typed on a phone in the last 15 minutes keeps it running, across the limit too. A choice that cannot be read never counts as "no limit": creating and
 resuming stop until you choose again, and running VMs keep the 15-minute rule.
 
 | `--size` | vCPU | RAM | Disk | Estimated USD/hour |

@@ -81,7 +81,7 @@ come to compare directories (never listed, never forwarded to), and pairing mail
 | Workspace | Address | Made by |
 | --- | --- | --- |
 | Luxor VM | A public preview URL with a random name | Luxor `exposePort`. While the VM is paused it answers 404 |
-| Container on an SSH machine | `https://MACHINE.NETWORK.ts.net:PORT`, reachable in that Tailscale network only | Tailscale Serve on the machine, forwarding to the container's reserved port |
+| SSH machine | `https://MACHINE.NETWORK.ts.net:PORT`, reachable in that Tailscale network only | Tailscale Serve on the machine, forwarding to the container's reserved port. An older workspace without a container gets a free port there |
 | Local container | The same, on this computer and only while it is on | Tailscale Serve here |
 | Anything else | Your own | `nodia access direct ID --url URL --listen HOST:PORT` |
 
@@ -89,12 +89,16 @@ come to compare directories (never listed, never forwarded to), and pairing mail
   down first, so that a crash cannot leave one behind unnoticed. They go when the last phone is revoked,
   when a workspace is excluded, replaced or destroyed, and on `disable` and `reset`. One that cannot be
   taken away now is tried again at every sync, and `nodia access status` counts them.
+- `reset` first ends every invitation, and waits up to about two minutes for a pairing that is making
+  something. It tries each address once, says how many stayed, and forgets them. A paired phone may keep
+  its access at those for up to its access window.
 - Nodia changes only what it made. A port that already serves something else is refused.
-- All Luxor VMs also share one **home** address, at the newest running one, so that a phone that knows
-  only paused VMs still finds the list. It is announced only while Luxor keeps its name the same.
+- All Luxor VMs also share one **home** address, at the newest running one that paired phones see, so that
+  a phone that knows only paused VMs still finds the list. It is announced only while Luxor keeps its name the same.
 - Every new container, here or over SSH, reserves one port from 20000 to 29999 on `127.0.0.1` for this.
   Nothing listens there until phone access is on. A container made before that has to be created again.
-- With a relay configured, no new addresses are made.
+- With a relay configured, no new addresses are made, except at the workspace that `--via` names. Earlier
+  ones stay.
 - After signing in to another Luxor account, addresses in the old one can no longer be found or removed.
   Run `nodia access disable --confirm` first.
 
@@ -132,9 +136,11 @@ anything. Replicas see device and node keys, scopes and how many there are.
 
 1. `nodia pair` chooses where to meet: a relay if one is configured, else the newest running Luxor VM, an
    SSH machine whose Tailscale is ready, or this computer if its own Tailscale is. `--via NAME` decides
-   otherwise. A workspace is set up and given its address for this, and both are undone if nobody pairs.
-   Phones that are already paired learn nothing of it.
-2. A local broker, which outlives the command and exits when the invitation ends, registers a mailbox there
+   otherwise. Only workspaces that the new phone will see count, and for an SSH machine this computer has to
+   be in the same Tailscale network. The workspace is set up and given its address for this, and both are
+   undone if nobody pairs. Paired phones learn nothing of it, unless they see that workspace already: then
+   they learn its address.
+2. A local broker, which outlives the command and ends soon after the invitation, registers a mailbox there
    on a route of its own that no phone or workspace can see. A workspace accepts it only with a pass signed
    by the owner key for exactly that route, peer and mailbox. Host and candidates reach each other and
    nothing else.
@@ -146,11 +152,17 @@ anything. Replicas see device and node keys, scopes and how many there are.
 5. Both screens show six digits derived from both nonces and both keys. Because the phone committed
    first, neither side can search for a match. The owner confirms on the computer that started pairing.
 6. The first approved key consumes the invitation. The same key may ask again after a lost reply. An
-   approval that fails or is cut off leaves no member. The next sync takes back whatever it wrote.
+   approval that fails or is cut off leaves no member: whoever asked, the next approval or the next sync
+   takes back whatever it wrote. One moment is left. If this computer stops after the phone was let in and
+   before the phone was told, the phone is a member. `nodia devices` and `nodia access status` say so until
+   it is paired again or revoked.
+
+A workspace holds two open invitations, a computer four, and one phone is let in at a time. A phone that
+is revoked while it is being let in is not paired, and both sides are told.
 
 Before the comparison Nodia says what the phone will be able to do. When phone and computer meet at this
-computer, it also shows the Tailscale account the phone came through. That is a hint, the digits are the
-check. A phone that was removed pairs again with new keys.
+computer through the Tailscale account it is signed in to, it also shows that account. That is a hint, the
+digits are the check. A phone that was removed pairs again with new keys.
 
 Only a workspace that has proven a key from the signed list can tell a phone that it was removed. Any
 other refusal is shown as a hint, so that a stranger at an address cannot lock a phone out.

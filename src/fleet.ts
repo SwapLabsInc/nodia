@@ -125,16 +125,24 @@ async function building(session: Session) {
   return result.exitCode === 0
 }
 
-const report = z.object({ active: z.boolean(), inputAt: z.number().optional() })
+const report = z.object({
+  active: z.boolean(),
+  workedAt: z.number().optional(),
+  inputAt: z.number().optional()
+})
 
 // Asks the workspace's own runtime when an agent last worked or somebody last typed there, and the
 // guest what time it thinks it is: its clock stops while it is paused, so only the difference
 // means anything here. No runtime, an error, a timeout or an answer that makes no sense is
-// "unknown", which is `undefined` like "nothing recent": only a clear answer keeps a machine
-// running.
+// "unknown", which is the same as "nothing recent": only a clear answer keeps a machine running.
+//
+// `busy` is a program that has not ended, or an agent that has not said that it is done. That can
+// be true for ever, of a server or of an agent that was interrupted, so it is worth what a build
+// is. Only `at`, the last time somebody or something was heard from, carries past the limit.
 async function seenAt(session: Session, dir: string, vm: Candidate) {
+  const unknown: { busy: boolean; at?: number } = { busy: false }
   // Only phone access installs that runtime. Without it nothing new runs in the guest.
-  if (!existsSync(join(root, 'access', 'state.json'))) return
+  if (!existsSync(join(root, 'access', 'state.json'))) return unknown
   try {
     const result = await session.exec(
       [
@@ -146,17 +154,16 @@ async function seenAt(session: Session, dir: string, vm: Candidate) {
       ],
       { timeoutMs: 5000, signal: AbortSignal.timeout(patience.probeMs), maxOutputBytes: 4096 }
     )
-    if (result.exitCode !== 0 || result.status !== 'SUCCEEDED') return
+    if (result.exitCode !== 0 || result.status !== 'SUCCEEDED') return unknown
     const lines = Buffer.from(result.stdout).toString().trim().split('\n')
     const clock = lines.pop() ?? ''
-    if (!/^\d{1,16}$/.test(clock)) return
-    const { active, inputAt } = report.parse(JSON.parse(lines.join('\n')))
-    if (active) return Date.now()
-    const age = Number(clock) - (inputAt ?? NaN)
-    // Typed after the guest's own "now" cannot be, and proves nothing.
-    if (age >= 0) return Date.now() - age
+    if (!/^\d{1,16}$/.test(clock)) return unknown
+    const { active, workedAt, inputAt } = report.parse(JSON.parse(lines.join('\n')))
+    // After the guest's own "now" cannot be, and proves nothing.
+    const ages = [workedAt, inputAt].map((at) => Number(clock) - (at ?? NaN)).filter((a) => a >= 0)
+    return { busy: active, at: ages.length ? Date.now() - Math.min(...ages) : undefined }
   } catch {
-    // Unknown.
+    return unknown
   }
 }
 
@@ -182,6 +189,12 @@ async function updateLease(
   }
   const active = req.action === 'tick' && req.active.has(key(vm))
   const extend = req.action === 'extend'
+  // Nothing takes this machine's lock to give it to an authority. From then on it is not ours.
+  const handedOver = () => {
+    if (req.action !== 'tick' || !delegationOf(key(vm))) return false
+    if (active) throw new Fault('delegated')
+    return true
+  }
   if (extend && (!previous || req.limitAt !== previous.limitAt))
     throw new Error('Runtime limit changed. Refresh before extending.')
   let reason: 'refresh' | 'active' | 'extend' | undefined = extend
@@ -199,18 +212,20 @@ async function updateLease(
     // Ask the machine only near its deadline. After this computer was away that deadline can be
     // long past while an agent or somebody on a phone is still at work there.
     if (until - now <= 180000) {
-      // A build defers the idle deadline and never the limit. Both questions are put at once. A
-      // build that cannot be asked about is reported while there is time to ask again, and after
+      // A build defers the idle deadline and never the limit, and so does whatever else is busy
+      // there. Both questions are put at once. A build that cannot be asked about is reported while there is time to ask again, and after
       // that it defers nothing.
       const idle = previous.limitAt > until && previous.limitAt > now
-      const [seen, built] = await Promise.all([
+      const [{ at: seen, busy }, built] = await Promise.all([
         seenAt(session, dir, vm),
         idle && building(session).catch((error: unknown) => !expired && (error ?? new Error()))
       ])
+      // Asking takes time, and an authority may have been given this machine meanwhile.
+      if (handedOver()) return
       if (seen !== undefined && seen + policy.idleMs > Math.max(until, now)) {
         reason = 'active'
         since = seen
-      } else if (built === true) reason = 'refresh'
+      } else if (idle && (busy || built === true)) reason = 'refresh'
       else if (built) throw built
       else if (!previous.graceUntil && now - until > back.missedMs) {
         // The provider's own deadline stays as it is, so nothing here can fail and come again.
@@ -241,6 +256,7 @@ async function updateLease(
       }
     }
   }
+  if (handedOver()) return
   let away = 0
   let unreadable: unknown
   if (hub)
@@ -333,6 +349,7 @@ async function change(
     if (req.action === 'tick') {
       // A hub that is down, or that no longer knows this machine, changes nothing about whose it
       // is: the local record says so. The tick then deals with the provider alone, and says why.
+      if (delegationOf(key(vm))) return
       let unvouched: unknown
       const hub =
         !direct &&
@@ -464,11 +481,21 @@ function describe(vm: Candidate) {
   }
 }
 
+// Whether an authority holds the lease of this machine. A record of that which cannot be read stops
+// no list: each machine it could be about fails by itself, when something is to be done with it.
+function elsewhere(vm: Candidate, unreadable = false) {
+  try {
+    return Boolean(delegationOf(key(vm)))
+  } catch {
+    return unreadable
+  }
+}
+
 function selected(vm: Candidate, req: Request) {
   if (req.action === 'list') return false
   if (req.action === 'pauseAll') return actionable(vm) && vm.state === 'RUNNING'
   if (req.action === 'tick')
-    return vm.kind === 'managed' && vm.state === 'RUNNING' && !delegationOf(key(vm))
+    return vm.kind === 'managed' && vm.state === 'RUNNING' && !elsewhere(vm)
   if (req.target !== key(vm)) return false
   if (!actionable(vm) || (req.action === 'extend' && vm.kind !== 'managed'))
     throw new Fault('stale_instance', 'Cannot confirm local ownership')
@@ -542,7 +569,7 @@ function strays(seen: Set<string>, inventory?: Candidate[]) {
     if (!boxId || !sandboxId) return []
     const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
     const running = (i: Candidate) => i.sandboxId === sandboxId && i.state === 'RUNNING'
-    const mine = !seen.has(key(vm)) && !delegationOf(key(vm))
+    const mine = !seen.has(key(vm)) && !elsewhere(vm)
     return mine && (!inventory || inventory.some(running)) ? [vm] : []
   })
 }
@@ -552,12 +579,15 @@ async function renew(client: LuxorSandbox, req: Request) {
   const renewed = new Map<string, Candidate>()
   const failures: (ReturnType<typeof failure> & { id: string })[] = []
   const pending = new Set(req.active)
-  for (const instance of await reportWork([...pending])) pending.delete(instance)
   const ours = [...localRecords()].flatMap(([name, { boxId, sandboxId }]): Candidate[] => {
     if (!boxId || !sandboxId) return []
     const vm: Candidate = { name, boxId, sandboxId, local: true, kind: 'managed' }
-    return pending.has(key(vm)) && !delegationOf(key(vm)) ? [vm] : []
+    return pending.has(key(vm)) && !elsewhere(vm) ? [vm] : []
   })
+  // Chats in machines that an authority holds are reported to it, and no other chat waits for that.
+  const none = new Set<string>()
+  const told = pending.size ? reportWork([...pending]) : Promise.resolve(none)
+  const reported = limited(patience.machineMs, told, { waited: true }).catch(() => none)
   await sideBySide(ours, async (vm) => {
     try {
       const turn = { waited: true }
@@ -571,6 +601,7 @@ async function renew(client: LuxorSandbox, req: Request) {
       // Report unacknowledged activity without losing the remaining renewals.
     }
   })
+  for (const instance of await reported) pending.delete(instance)
   return { pending: [...pending], renewed, failures }
 }
 
@@ -645,15 +676,7 @@ async function runFleet(req: Request) {
     // Taking a machine back from an authority goes through one connection as this owner, and a
     // second one replaces the first where they meet. Machines that have to be taken back are
     // therefore dealt with one after the other, beside all the rest.
-    // A record of them that cannot be read fails each machine by itself, as it always did.
-    const mayBeHeld = (vm: Candidate) => {
-      try {
-        return Boolean(delegationOf(key(vm)))
-      } catch {
-        return true
-      }
-    }
-    const held = tick ? [] : chosen.filter(mayBeHeld)
+    const held = tick ? [] : chosen.filter((vm) => elsewhere(vm, true))
     const inTurn = async () => {
       for (const vm of held) await tend(vm)
     }

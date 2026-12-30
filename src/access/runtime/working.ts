@@ -28,9 +28,13 @@ export async function working(workspace: string): Promise<GuestActivity> {
       )
     })
   const infos = await Promise.all(asked.map((answer) => Promise.race([answer, late])))
-  const typed = infos.flatMap((info) => info?.inputAt ?? [])
+  const last = (of: 'inputAt' | 'workedAt') => {
+    const times = infos.flatMap((info) => info?.[of] ?? [])
+    return times.length ? Math.max(...times) : undefined
+  }
   return {
     active: infos.some((info) => info?.activity === 'active'),
-    inputAt: typed.length ? Math.max(...typed) : undefined
+    workedAt: last('workedAt'),
+    inputAt: last('inputAt')
   }
 }

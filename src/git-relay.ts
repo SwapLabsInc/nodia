@@ -71,7 +71,8 @@ export function guestDoctor(
       answer(fetched, {
         id: 'git.push',
         status: 'fail',
-        message: 'This branch pushes to a remote other than origin, which this VM cannot reach.',
+        message:
+          'A plain push of this branch does not go to origin, the only remote this VM can reach.',
         remediation: 'Push to origin here, or push the branch from the host.'
       })
     ]

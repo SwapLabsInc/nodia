@@ -34,6 +34,8 @@ export type HostInfo = Omit<TerminalInfo, 'writer' | 'state'> & {
   writer?: string
   // The last accepted input from a person, for the activity report.
   inputAt?: number
+  // When the agent in it last said that it works. An agent that was interrupted says nothing more.
+  workedAt?: number
 }
 
 const scrollback = 1024 * 1024
@@ -62,6 +64,7 @@ export async function hostTerminal(dir: string, spec: Launch) {
   let exited = false
   let writer: string | undefined
   let inputAt: number | undefined
+  let workedAt: number | undefined
   let { cols, rows } = spec
   // A supervised task is busy until it exits. An agent says so itself, and until its first word nothing
   // is known about it. A shell is never assumed busy.
@@ -99,7 +102,8 @@ export async function hostTerminal(dir: string, spec: Launch) {
     rows,
     writer,
     activity: exited ? 'idle' : state,
-    inputAt
+    inputAt,
+    workedAt
   })
   const announce = () => {
     for (const viewer of viewers) viewer.peer.send({ info: info() })
@@ -216,6 +220,7 @@ export async function hostTerminal(dir: string, spec: Launch) {
         // Sent by the hooks that this process gave the agent it started.
         if (spec.kind === 'claude' && !exited) {
           state = activity.parse(message.state)
+          if (state === 'active') workedAt = Date.now()
           announce()
         }
         return {}

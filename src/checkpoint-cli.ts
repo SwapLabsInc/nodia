@@ -253,7 +253,8 @@ export async function checkpointCli(args: string[], workspace: Workspace): Promi
     if (current?.workspaceId === id && current.target.provider === 'luxor')
       save({
         ...current,
-        state: current.state === 'paused' ? 'running' : current.state,
+        // An earlier run made that VM, and it may have been paused since.
+        state: started && current.state === 'paused' ? 'running' : current.state,
         target: { provider: 'luxor', instance: result.instanceId }
       })
     scheduleSync()

@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { atomic } from '../acceleration'
+import { Fault } from '../errors'
 import { exclusive } from '../policy'
 import { key, target } from './protocol/schema'
 
@@ -22,7 +23,12 @@ const path = join(root, 'delegations.json')
 
 export function delegations(): Delegation[] {
   // An unreadable file throws. Guessing "not delegated" could put two writers on one instance.
-  return existsSync(path) ? file.parse(JSON.parse(readFileSync(path, 'utf8'))).delegations : []
+  if (!existsSync(path)) return []
+  try {
+    return file.parse(JSON.parse(readFileSync(path, 'utf8'))).delegations
+  } catch {
+    throw new Fault('delegations')
+  }
 }
 export const delegationOf = (instance: string) => delegations().find((d) => d.instance === instance)
 

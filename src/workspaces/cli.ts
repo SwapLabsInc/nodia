@@ -5,6 +5,12 @@ import { control } from './docker'
 import { lookup, readable } from './registry'
 import { defaultName, portable, projectRoot, run, selected } from './service'
 import { word } from './provider'
+import { awayMs, words } from '../power'
+
+// Nobody was shown a plan here. A choice that cannot be read has stopped the command before this.
+const unattended = () =>
+  `This VM can run, and be billed, for up to ${words(awayMs())} after this computer goes away. ` +
+  'nodia away changes that.'
 
 export const usage = `nodia init
 nodia providers | ls [--json]
@@ -124,6 +130,7 @@ export async function cli(mode: string, args: string[]) {
       // Also when setting it up failed: its record names the machine from now on.
       if (first && named()) console.error(control(host))
     }
+    if (values.provider === 'luxor') console.error(unattended())
     return print(result, values.json)
   }
   const entry = selected(name, values.expect)
@@ -150,5 +157,6 @@ export async function cli(mode: string, args: string[]) {
             acceptCharges: acceptCharges ? true : undefined
           }
   )
+  if (mode === 'resume' && entry.target.provider === 'luxor') console.error(unattended())
   print(result, values.json)
 }

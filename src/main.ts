@@ -250,29 +250,7 @@ async function instance(
               ? `An earlier attempt left ${name} behind. nodia fleet lists it. Destroy it, ${again}`
               : 'Workspace already exists. Check its inventory.'
           )
-        // Nobody learned whether that submission started a VM. Look for it before another try,
-        // and not before it had the time to show. A time that lies ahead is no time to wait for.
-        const wait = sentAt + settleMs - Date.now()
-        if (wait > 0 && wait <= settleMs)
-          throw new Fault(
-            'pending',
-            `It is not known yet whether an earlier attempt started a VM named ${name}. One ` +
-              'that was started can take a while to show. ' +
-              `Run the same command again in ${minutes(wait)}.`
-          )
-        const there = await launched(name).catch(() => undefined)
-        if (there)
-          throw new Fault(
-            'pending',
-            `An earlier attempt started a VM named ${name} and never attached it. ` +
-              `Destroy it in AgentBox, ${again}`
-          )
-        if (there === undefined)
-          throw new Fault(
-            'pending',
-            `It is still not known whether an earlier attempt started a VM named ${name}: ` +
-              'AgentBox or the provider did not answer. Run the same command again when they do.'
-          )
+        await settle(sentAt, `Destroy it in AgentBox, ${again}`)
         rmSync(dir, { recursive: true, force: true })
       }
       credentials()
@@ -426,6 +404,31 @@ async function instance(
     }
   }
 
+  // Nobody learned whether that submission started a VM. Look for it before its record is taken
+  // away, and not before it had the time to show. A time that lies ahead is no time to wait for.
+  async function settle(sentAt: number, found: string) {
+    const wait = sentAt + settleMs - Date.now()
+    if (wait > 0 && wait <= settleMs)
+      throw new Fault(
+        'pending',
+        `It is not known yet whether an earlier attempt started a VM named ${name}. One ` +
+          'that was started can take a while to show. ' +
+          `Run the same command again in ${minutes(wait)}.`
+      )
+    const there = await launched(name).catch(() => undefined)
+    if (there)
+      throw new Fault(
+        'pending',
+        `An earlier attempt started a VM named ${name} and never attached it. ${found}`
+      )
+    if (there === undefined)
+      throw new Fault(
+        'pending',
+        `It is still not known whether an earlier attempt started a VM named ${name}: ` +
+          'AgentBox or the provider did not answer. Run the same command again when they do.'
+      )
+  }
+
   async function cancelJob(jobId: string) {
     const job = await hub.cancel(jobId)
     if (job.id !== jobId) throw new Fault('stale_instance')
@@ -457,6 +460,11 @@ async function instance(
       (!existsSync(operation) || readFileSync(operation, 'utf8') !== operationId)
     )
       throw new Fault('stale_instance')
+    const sentAt = unsettledSince()
+    if (mode === 'destroy' && !expected && sentAt !== undefined) {
+      await settle(sentAt, 'Destroy it in AgentBox, then destroy the workspace again.')
+      return rmSync(dir, { recursive: true, force: true })
+    }
     const saved = JSON.parse(readFileSync(state, 'utf8'))
     if (saved.pendingAt && !saved.jobId)
       throw new Fault(

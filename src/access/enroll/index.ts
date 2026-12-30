@@ -163,7 +163,9 @@ export async function status(guest: Guest, wanted: Target): Promise<RuntimeStatu
 }
 // What is going on in there right now: a supervised program at work, and the last thing a person typed.
 // The program answers `activity WORKSPACE` with this on one line, also when nothing else is running.
-export type GuestActivity = { active: boolean; inputAt?: number }
+// `active` holds for as long as a program runs or an agent has not said that it is done. The times
+// are when an agent last said that it works, and when somebody last typed.
+export type GuestActivity = { active: boolean; workedAt?: number; inputAt?: number }
 // Stops only the processes and removes only the files that this runtime created. Terminals end too.
 export async function remove(guest: Guest, target: Target): Promise<void> {
   await command(guest, target, z.object({}), 'remove')

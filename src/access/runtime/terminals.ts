@@ -154,7 +154,7 @@ export class Terminals {
 export type HostInfoOrLost = Omit<HostInfo, 'state'> & { state: TerminalInfo['state'] }
 
 export function viewed(info: HostInfoOrLost, viewer: string): TerminalInfo {
-  const { inputAt: _inputAt, writer, ...rest } = info
+  const { inputAt: _inputAt, workedAt: _workedAt, writer, ...rest } = info
   return { ...rest, writer: writer === undefined ? 'none' : writer === viewer ? 'you' : 'other' }
 }
 

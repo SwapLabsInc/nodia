@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import http2 from 'node:http2'
 import { syncBuiltinESMExports } from 'node:module'
@@ -247,7 +247,12 @@ async function world(clock = true) {
     },
     // Somebody else keeps this machine's lease from now on.
     async delegate(m: Machine) {
-      const authority = (await actor()).me.key
+      this.authority = (await actor()).me.key
+      this.delegateNow(m)
+    },
+    authority: '',
+    delegateNow(m: Machine) {
+      const { authority } = this
       mkdirSync(join(homedir(), '.nodia', 'access'), { recursive: true })
       writeFileSync(
         join(homedir(), '.nodia', 'access', 'delegations.json'),
@@ -334,6 +339,75 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     assert.deepEqual([held.state, held.updates, held.asked], ['RUNNING', 0, []])
   },
 
+  async stuck(w) {
+    // A server that never ends, an agent that was interrupted and says no more, and one at work.
+    const [server, interrupted, agent] = [1, 2, 3].map(w.machine)
+    w.phoneAccess()
+    const says = (answer: object) => ({
+      exitCode: 0,
+      status: 'SUCCEEDED',
+      stdout: JSON.stringify(answer)
+    })
+    server.runtime = () => says({ active: true })
+    interrupted.runtime = () => says({ active: true, workedAt: t0 + hour, inputAt: t0 + hour })
+    agent.runtime = (now) => says({ active: true, workedAt: now - minute })
+    let last = await w.tick()
+    while (Date.now() < t0 + 4 * hour - beat) {
+      w.pass(beat)
+      last = await w.tick()
+    }
+    // Inside the window all three count as work.
+    for (const m of [server, interrupted, agent]) assert.equal(row(last, m).state, 'RUNNING')
+    assert.equal(row(last, server).limitAt, t0 + 4 * hour)
+    w.pass(beat)
+    last = await w.tick()
+    assert.deepEqual(w.changes, ['/api/v1/boxes/box1/pause', '/api/v1/boxes/box2/pause'])
+    for (let at = 0; at < 2 * idle; at += beat) {
+      w.pass(beat)
+      last = await w.tick()
+    }
+    assert.equal(row(last, agent).state, 'RUNNING')
+    assert.equal(w.changes.length, 2)
+  },
+
+  async unread(w) {
+    const [idler, chat] = [w.machine(1), w.machine(2)]
+    await w.tick(chat)
+    const record = join(homedir(), '.nodia', 'access', 'delegations.json')
+    mkdirSync(join(homedir(), '.nodia', 'access'), { recursive: true })
+    writeFileSync(record, '{"version":2}')
+    // Whose lease it is cannot be known, so nothing is changed. The list still comes, and says so.
+    for (const last of [await w.tick(chat), await w.pauseAll()]) {
+      assert.deepEqual(
+        last.machines.map((m) => m.state),
+        ['RUNNING', 'RUNNING']
+      )
+      assert(last.failures.some((f) => f.id === idler.key && f.code === 'delegations'))
+    }
+    assert.deepEqual((await w.tick(chat)).pending, [chat.key])
+    assert.deepEqual(w.changes, [])
+    rmSync(record)
+    w.pass(idle)
+    assert.equal(row(await w.tick(chat), idler).state, 'PAUSED')
+  },
+
+  async handed(w) {
+    const m = w.machine(1)
+    await w.tick()
+    w.pass(idle)
+    // An authority is given the machine while the VM is being asked whether anybody is at work.
+    w.phoneAccess()
+    m.runtime = () => {
+      w.delegateNow(m)
+      return { exitCode: 1, status: 'FAILED' }
+    }
+    const updates = m.updates
+    await w.delegate(w.machine(2))
+    const last = await w.tick()
+    assert.equal(row(last, m).state, 'RUNNING')
+    assert.deepEqual([w.changes, m.updates, last.failures], [[], updates, []])
+  },
+
   async gone(w) {
     const [chat, quiet] = [w.machine(1), w.machine(2)]
     await w.tick(chat)
@@ -380,7 +454,8 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     // What a guest that last saw typing so long ago says from now on, by its own clock.
     const typedAgo = (m: Machine, ms: number) =>
       (m.runtime = says({ active: false, inputAt: Date.now() + m.guestAhead - ms }))
-    agent.runtime = says({ active: true })
+    const works = (now: number) => says({ active: true, workedAt: now })()
+    agent.runtime = works
     // A guest's clock stops while it is paused and may run ahead. Only its own "ago" counts.
     typed.guestAhead = -8 * hour
     fast.guestAhead = hour
@@ -396,7 +471,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     }
     typedAgo(future, -minute)
     // Even "active" is no answer from a guest that does not say what time it is.
-    clockless.runtime = says({ active: true })
+    clockless.runtime = works
     clockless.clockless = true
     hung.hung = true
     w.patience.probeMs = 1000
@@ -922,6 +997,9 @@ const titles = {
   halflist: 'a hub that answers for each machine and cannot list them leaves the local rule on',
   paused: 'a hub that never answers for a paused machine costs nothing',
   gaveup: 'a look that a tick gave up on does not pause the machine afterwards',
+  stuck: 'a program that never ends, or an agent that was cut off, does not outlast the limit',
+  unread: 'a record of authorities that cannot be read stops no list and changes nothing',
+  handed: 'a machine that goes to an authority during a look is left alone',
   closed: 'a look that outlives its tick asks the provider nothing more',
   naps: 'a computer that wakes again and again spares an idle VM once, and moves nothing',
   returned: 'a person who reconnects to a VM that ran past its window starts a new one'

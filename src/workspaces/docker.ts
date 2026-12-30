@@ -364,7 +364,14 @@ ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')
       // A machine that restarts must not start what was paused. Resume puts the policy back, and
       // either of the two repairs what the other left half done.
       if (policy) run('update', '--restart', 'no', key)
-      if (state !== 'paused') run('pause', key)
+      if (state === 'paused') return
+      try {
+        run('pause', key)
+      } catch (error) {
+        // It goes on running, and has to come back by itself as before.
+        if (policy) attempt(cmd('update', '--restart', policy, key))
+        throw error
+      }
     },
     async resume() {
       const found = inspect()

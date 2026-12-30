@@ -836,6 +836,33 @@ if (process.env.NODIA_ORCA_STANDIN) {
     assert.equal((await w.rpc(cancel)).ok, true)
     assert.equal(w.requests.at(-1), 'POST /api/v1/boxes/box1/destroy')
     assert.deepEqual([w.records(), w.boxes], [[], []])
+
+    // A record that knows only when something was submitted is settled by looking for the VM. One
+    // that is there keeps its record, and without one the workspace can be destroyed.
+    const lost = w.record('lost', { pendingAt: Date.now() - hour })
+    const destroy = {
+      instance: 'lost',
+      payload: { schemaVersion: 1, mode: 'destroy', instanceId: 'lost' }
+    }
+    w.boxes.push({
+      id: 'box7',
+      sandboxId: 'sb7',
+      name: machineOf('lost'),
+      projectRoot: 'p0',
+      state: 'RUNNING'
+    })
+    w.publish()
+    refused(await w.recipe('destroy', destroy))
+    assert(existsSync(lost))
+    // Gone from the local service alone is not gone.
+    w.boxes.pop()
+    w.publish()
+    refused(await w.recipe('destroy', destroy))
+    delete w.cloud.sessions.sb7
+    w.publish()
+    const done = await w.recipe('destroy', destroy)
+    assert.equal(done.code, 0, done.stderr)
+    assert(!existsSync(lost))
   })
 
   test('the shipped file speaks the recipe protocol and refuses what is not its own', async (t) => {
@@ -898,6 +925,15 @@ if (process.env.NODIA_ORCA_STANDIN) {
     const nothing = await w.shipped('destroy', { instance: 'two', payload: cancel })
     assert.deepEqual(nothing, { code: 0, stdout: '', stderr: '' })
     assert.equal(w.requests.filter((r) => r.startsWith('POST')).length, 2)
+
+    // Nor may a create whose submission nobody heard back from be stuck for ever. While its VM
+    // could still show up, and while nobody can say, the record stays.
+    const lost = w.record('two', { pendingAt: Date.now() })
+    refused(await w.shipped('destroy', { instance: 'two', payload: cancel }))
+    w.record('two', { pendingAt: Date.now() - hour })
+    refused(await w.shipped('destroy', { instance: 'two', payload: cancel }))
+    assert(existsSync(lost))
+    rmSync(lost, { recursive: true })
 
     // With the way out closed the provider cannot be asked what a VM would need. The shipped
     // file then starts nothing, and what went wrong inside it stays inside.
