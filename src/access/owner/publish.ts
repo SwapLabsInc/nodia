@@ -84,6 +84,18 @@ const visitMs = 20_000
 // How long everybody else waits for a runtime that is given its first directory.
 const newcomerMs = 5000
 
+// A workspace is spoken to through its own shell by one thing at a time. A delivery starts its
+// runtime and an installation starts it again, and the two would trip over each other.
+const turns = new Map<string, Promise<unknown>>()
+function inTurn<T>(workspace: string, task: () => Promise<T>): Promise<T> {
+  const mine = (turns.get(workspace) ?? Promise.resolve()).then(task, task)
+  turns.set(
+    workspace,
+    mine.catch(() => {})
+  )
+  return mine
+}
+
 const nodeFor = (state: State, row: { workspace: string; incarnation: string }) =>
   state.nodes.find((n) => n.workspace === row.workspace && n.incarnation === row.incarnation)
 // Runtimes the directory names. `state.nodes` also holds those that were left out and do not know yet.
@@ -498,12 +510,9 @@ async function settle(candidate: Candidate, again: boolean): Promise<'unreached'
   if (known && !again && alike(known.direct, direct)) return
   try {
     const { owner } = await ownerKeys()
-    const installed = await install(candidate.guest(), {
-      network: state.network,
-      owner: owner.key,
-      target,
-      direct
-    })
+    const installed = await inTurn(workspace, () =>
+      install(candidate.guest(), { network: state.network, owner: owner.key, target, direct })
+    )
     await checkSealKey(installed.seal)
     await change((s) => {
       const others = s.nodes.filter((n) => n.workspace !== workspace)
@@ -881,10 +890,8 @@ async function distribute(snapshot: Snapshot, looking: Promise<Guests>, patient 
     if (!candidate?.running || (online.has(node.key) && !waiting.has(node.key))) return
     const { workspace, incarnation, generation } = node
     try {
-      const { revision } = await deliver(
-        candidate.guest(),
-        { workspace, incarnation, generation },
-        snapshot
+      const { revision } = await inTurn(workspace, () =>
+        deliver(candidate.guest(), { workspace, incarnation, generation }, snapshot)
       )
       await acknowledge(node.key, revision)
     } catch (error) {
