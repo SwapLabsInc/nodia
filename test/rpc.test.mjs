@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -30,6 +31,23 @@ test('reject incompatible clients and malformed consent before reading credentia
   })
   assert.equal(result.error.code, 'invalid_request')
   assert(!JSON.stringify(result).includes('private-value'))
+})
+
+test('a failure in the background is an answer too, and says nothing of itself', async (t) => {
+  const dir = mkdtempSync(join(homedir(), '.cache', 'nodia-rpc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const breaks = join(dir, 'breaks.cjs')
+  writeFileSync(breaks, "setTimeout(() => { throw new Error('/home/person/secret') }, 300)")
+  // Nobody has finished asking yet when it breaks.
+  const child = spawn(process.execPath, ['--require', breaks, 'dist/nodia.cjs', 'rpc'], {
+    env: { HOME: dir, PATH: process.env.PATH }
+  })
+  let said = ''
+  for (const from of [child.stdout, child.stderr]) from.on('data', (chunk) => (said += chunk))
+  const [code] = await once(child, 'close')
+  const { ok, error } = JSON.parse(said)
+  assert.deepEqual([code, ok, error.code], [1, false, 'crashed'])
+  assert(error.remediation && !said.includes('secret'))
 })
 
 test('an old cancellation or instance cannot destroy replacement compute', (t) => {

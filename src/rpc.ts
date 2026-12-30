@@ -1,3 +1,5 @@
+import { writeSync } from 'node:fs'
+import { supportsAgentBox } from './runtime'
 import { launchSetup, configureAcceleration, updateRelay } from './launch'
 import { access } from './access/owner'
 import { scheduleSync } from './access/owner/schedule'
@@ -185,6 +187,18 @@ async function readRequest() {
 
 export async function rpc(workspace: Workspace, extraArgs: boolean) {
   let readOnly = false
+  let answered = false
+  // Something that was left running can fail by itself and end this process. Whoever asked still gets
+  // an answer that they can show, and nothing of the error.
+  process.once('uncaughtException', () => {
+    if (!answered) {
+      const code = supportsAgentBox(process.versions.node) ? 'crashed' : 'node_version'
+      const error = failure(new Fault(code), false)
+      writeSync(1, JSON.stringify({ version: 1, ok: false, error }) + '\n')
+      process.exitCode = 1
+    }
+    process.exit()
+  })
   try {
     if (extraArgs) throw new Fault('invalid_request')
     const input = await readRequest()
@@ -206,8 +220,10 @@ export async function rpc(workspace: Workspace, extraArgs: boolean) {
       'checkpoint.list'
     ].includes(input.method)
     const result = await dispatch(input, workspace)
+    answered = true
     console.log(JSON.stringify({ version: 1, ok: true, result: result ?? null }))
   } catch (error) {
+    answered = true
     // SDK exceptions and validation details can contain credentials or fragments of stdin.
     console.log(JSON.stringify({ version: 1, ok: false, error: failure(error, readOnly) }))
     process.exitCode = 1

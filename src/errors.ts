@@ -15,7 +15,9 @@ const remedies = {
   vault: 'Unlock the system credential store.',
   hub: 'The local service that Luxor needs on this computer is not working. Check the Luxor setup, then try again.',
   node_version:
-    'Luxor needs Node.js 22.15 or newer on this computer. Install Node.js 24, then restart this app.',
+    'Nodia needs Node.js 22.15 or newer on this computer. Install Node.js 24, then restart this app.',
+  crashed:
+    'Nodia stopped unexpectedly. Try again. If it happens again, install the current Node.js 24 and restart this app.',
   provider:
     'The Luxor tools on this computer could not be set up. If you also use AgentBox here, remove any other Luxor plugin from it, then try again.',
   install:
