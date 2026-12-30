@@ -113,7 +113,6 @@ export function endPairing(state: State, invitation: string) {
   const over = state.pairings?.find((p) => p.invitation === invitation)
   if (over?.here) leave(state, { kind: 'here', port: over.here })
   state.pairings = state.pairings?.filter((p) => p !== over)
-  if (!state.pairings?.length) delete state.pairings
 }
 // Moves what is no longer wanted to the list of addresses to take away. Only a record changes here.
 function retire(state: State, found: Found) {
@@ -362,7 +361,6 @@ async function withdraw() {
   await within(roundMs, lanes(work))
   await change((s) => {
     s.leaving = s.leaving?.filter((made) => !done.some((gone) => same(gone, made)))
-    if (!s.leaving?.length) delete s.leaving
   })
 }
 

@@ -309,6 +309,11 @@ export function change<T>(edit: (current: State) => T | Promise<T>): Promise<T> 
   return locked('state', async () => {
     const current = read()
     const result = await edit(current)
+    // What came with addresses is written only while it holds something. Once the last one is
+    // gone the file is again one that the program from before them reads.
+    if (!Object.keys(current.addresses ?? {}).length) delete current.addresses
+    if (!current.leaving?.length) delete current.leaving
+    if (!current.pairings?.length) delete current.pairings
     durable(statePath, JSON.stringify(state.parse(current)))
     return result
   })

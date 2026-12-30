@@ -685,7 +685,7 @@ describe('without a relay', { concurrency: true }, () => {
     assert.deepEqual(two.served(), [])
     for (const port of ours) assert.equal(await listening(port), false)
     const after = stateOf(pc)
-    assert.deepEqual([after.addresses ?? {}, after.leaving ?? []], [{}, []])
+    assert.ok(!('addresses' in after) && !('leaving' in after) && !('home' in after))
     assert.deepEqual(Object.keys(after.direct), [third.workspaceId])
     assert.equal(await listening(manual), true)
   })
