@@ -57,4 +57,17 @@ describe('workspaces', { concurrency: true }, () => {
       )
     }
   })
+
+  test('what Docker on a machine amounts to is said also when its first workspace fails in setup', async (t) => {
+    const { pc } = owner(t)
+    const cwd = pc.project('shop')
+    writeFileSync(join(cwd, 'nodia.yaml'), 'version: 1\nsetup:\n  - exit 3\n')
+    const command = ['up', '--name', 'shop', '--trust', '--provider', 'ssh', '--host', 'one']
+    const failed = await pc.nodia(command, { cwd })
+    assert.notEqual(failed.code, 0)
+    assert.match(failed.stderr, /Setup step 1/)
+    assert.match(failed.stderr, /full control/)
+    // Once for a machine is enough.
+    assert.doesNotMatch((await pc.nodia(command, { cwd })).stderr, /full control/)
+  })
 })
