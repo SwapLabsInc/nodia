@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { AccessFault, target } from '../protocol/schema'
 import { runAgent } from './agent'
 import { ask as askPhone } from './chat/ask'
 import { bridge } from './chat/bridge'
 import { exits, runDaemon } from './daemon'
+import { hook } from './hook'
 import { hostTerminal, launch } from './host'
 import { dial } from '../local/peer'
 import { directory, enroll, runningPid, software } from './store'
@@ -146,18 +147,10 @@ async function main(): Promise<unknown> {
     case 'host':
       await hostTerminal(argument, launch.parse(JSON.parse(await text(process.stdin))))
       process.exit(0)
-    case 'hook': {
-      // Runs inside an agent, so it must never fail loudly or hold the agent up.
-      const socket = process.env.NODIA_TERMINAL
-      if (!socket) process.exit(0)
-      setTimeout(() => process.exit(0), 1000).unref()
-      // A socket's full path may be longer than the system allows. Its name never is.
-      process.chdir(dirname(socket))
-      const peer = await dial(basename(socket))
-      await peer.ask({ do: 'activity', state: argument }, 800)
+    // All three run inside Claude Code, where nothing may fail loudly or hold it up.
+    case 'hook':
+      await hook(argument)
       process.exit(0)
-    }
-    // Both run inside Claude Code, under the same rule as the hook above.
     case 'ask':
       await askPhone()
       process.exit(0)

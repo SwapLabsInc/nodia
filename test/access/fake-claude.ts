@@ -414,7 +414,7 @@ async function main() {
         await row('response', 'assistant', uses, {}, agentId)
         for (const [n, call] of calls.entries()) {
           const { tool, input } = call
-          hooked('PreToolUse')
+          await hooked('PreToolUse')?.printed
           const verdict: Verdict =
             'free' in call && call.free
               ? { behavior: 'allow' }
@@ -479,7 +479,8 @@ async function main() {
     await row('prompt', 'user', words(text), origin)
     state('busy')
     await row('attachment', 'user', words('<system-reminder>\nA day.\n</system-reminder>'), {})
-    hooked('UserPromptSubmit')
+    // Claude Code waits for these, so what they say arrives in the order in which it happened.
+    await hooked('UserPromptSubmit')?.printed
     await raise('turn.start', $, { text, turnId }, (e) => e)
     started?.({ text, origin })
     const word = Object.keys(all).find((key) => text.includes(key))
@@ -487,8 +488,8 @@ async function main() {
     const reason = await played(steps, stop.signal).then(() => 'answer', String)
     if (reason === 'aborted') say('Interrupted')
     await raise('turn.complete', $, { turnId, reason, isAborted: reason === 'aborted' }, (e) => e)
+    await hooked('Stop', { background_tasks: Array(helpers).fill({ type: 'subagent' }) })?.printed
     running = undefined
-    hooked('Stop')
     // Idle after every turn, also when a prompt waits for it.
     if (!helpers) state('idle')
     const next = waiting.shift()

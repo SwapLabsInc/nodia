@@ -48,6 +48,9 @@ const scrollback = 1024 * 1024
 const windowBytes = 256 * 1024
 const chunkBytes = 32 * 1024
 const keepExitedMs = 60 * 60_000
+// How long the last word of a session in the background counts. One that is ended from outside, or that
+// waits for an answer nobody sees, never says that it is done.
+const behindMs = Number(process.env.NODIA_TEST_BEHIND_MS ?? 60 * 60_000)
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
 
 type Viewer = {
@@ -102,8 +105,10 @@ const notConfirmed =
   'The agent was given this message from a phone and never said so. It may not have run:'
 
 // The conversation of the agent in one terminal: what its adapter reports is kept here, and phones
-// read it, send into it and answer its requests through the daemon. `typed` counts as a person's input.
-function chatOf(spec: Launch, typed: () => void) {
+// read it, send into it and answer its requests through the daemon. `typed` counts as a person's input,
+// and `rested` is the agent saying that neither it nor a helper works: its hooks say nothing when
+// somebody stopped a turn.
+function chatOf(spec: Launch, typed: () => void, rested: () => void) {
   const planned = spec.chat !== undefined && spec.chat.why === undefined
   let journal = new Journal()
   let adapter: Viewer | undefined
@@ -322,6 +327,7 @@ function chatOf(spec: Launch, typed: () => void) {
       }
       if (said.status === 'idle' && status !== 'idle') idleAt = Date.now()
       status = said.status
+      if (status === 'idle') rested()
       turn = status === 'idle' ? undefined : (said.turn ?? turn)
       if (said.turn !== undefined && said.turn !== stopped) stopped = undefined
       if (status !== 'idle') halted = false
@@ -534,9 +540,16 @@ export async function hostTerminal(dir: string, spec: Launch) {
   // A supervised task is busy until it exits. An agent says so itself, and until its first word nothing
   // is known about it. A shell is never assumed busy.
   let state: z.infer<typeof activity> = spec.kind === 'task' ? 'active' : 'unknown'
+  // The session that said so, and those at work in the background of this terminal.
+  let front: string | undefined
+  const behind = new Map<string, NodeJS.Timeout>()
+  const heard = new Set<string>()
   const viewers = new Set<Viewer>()
   const writes = new Map<string, string[]>()
-  const chat = chatOf(spec, typed)
+  const chat = chatOf(spec, typed, () => {
+    state = 'idle'
+    announce()
+  })
 
   const save = () =>
     durable(
@@ -567,7 +580,8 @@ export async function hostTerminal(dir: string, spec: Launch) {
     cols,
     rows,
     writer,
-    activity: exited ? 'idle' : state,
+    // The agent goes on in the background when the program on the screen has ended.
+    activity: behind.size ? 'active' : exited ? 'idle' : state,
     inputAt,
     workedAt
   })
@@ -636,7 +650,9 @@ export async function hostTerminal(dir: string, spec: Launch) {
     }
     announce()
     chat.end()
-    setTimeout(finish, stopping ? 0 : keepExitedMs)
+    // Whatever works in the background says so here, and nowhere else.
+    const end = () => void (behind.size ? setTimeout(end, 60_000) : finish())
+    setTimeout(stopping ? finish : end, stopping ? 0 : keepExitedMs)
   })
 
   function resize(next: { cols: number; rows: number }) {
@@ -703,10 +719,28 @@ export async function hostTerminal(dir: string, spec: Launch) {
         return {}
       case 'activity':
         // Sent by the hooks that this process gave the agent it started.
-        if (spec.kind === 'claude' && !exited) {
-          state = activity.parse(message.state)
-          chat.alive()
-          if (state === 'active') workedAt = Date.now()
+        if (spec.kind === 'claude') {
+          const next = activity.parse(message.state)
+          const session = typeof message.session === 'string' ? message.session : undefined
+          const hidden = session !== undefined && message.behind === true
+          if (exited && !hidden) return {}
+          if (hidden) {
+            // At its first word: the one on the screen was moved there, and says nothing more here.
+            if (front && message.from === front && !heard.has(session)) state = 'idle'
+            heard.add(session)
+            clearTimeout(behind.get(session))
+            behind.delete(session)
+            const over = () => {
+              behind.delete(session)
+              announce()
+            }
+            if (next === 'active') behind.set(session, setTimeout(over, behindMs).unref())
+          } else {
+            state = next
+            front = session
+          }
+          if (!exited) chat.alive()
+          if (next === 'active') workedAt = Date.now()
           announce()
         }
         return {}
