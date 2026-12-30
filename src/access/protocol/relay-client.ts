@@ -62,9 +62,14 @@ async function websocket(url: string, sink: Sink, signal: AbortSignal): Promise<
   const socket = new WebSocket(url.replace(/^http/, 'ws') + 'v1/connect', 'nodia.relay.1')
   socket.binaryType = 'arraybuffer'
   await new Promise<void>((resolve, reject) => {
+    let stopped = false
     const stop = () => {
-      socket.close()
+      // Closing one that is not open yet is a failure too, and older Node.js says so at once: from
+      // in here, and again for that, until its stack is full.
+      if (stopped) return
+      stopped = true
       reject(new AccessFault('unavailable', 'Relay unreachable over WebSocket'))
+      socket.close()
     }
     signal.addEventListener('abort', stop, { once: true })
     socket.onopen = () => {
