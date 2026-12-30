@@ -35,16 +35,17 @@ const hiding =
   '\\u2060-\\u206f\\ufeff\\ufff9-\\ufffb\\u{e0000}-\\u{e007f}]'
 const hidden = new RegExp(hiding, 'gu')
 const none = new RegExp(`^(?:(?!${hiding})[\\s\\S])*$`, 'u')
-// Colours and other orders to a terminal, which mean nothing to a reader.
-const orders = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g
-
-// Text that a person can take for what it is. What would hide is written out instead: a command that
-// somebody is asked to approve must never look like another one.
+// Text that a person can take for what it is. What would hide is written out and nothing is left out:
+// a command that somebody is asked to approve must never look like another one.
 export const legible = (text: string) =>
   text
-    .replace(orders, '')
     .replace(/\r\n?/g, '\n')
     .replace(hidden, (c) => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`)
+
+// Colours and movements of a terminal, which mean nothing to a reader. Only for what a program printed,
+// before `legible`. Never for anything a person decides about, or for what was run: a shell reads on
+// where a terminal sees an order.
+export const uncoloured = (text: string) => text.replace(/\u001b\[[0-9;:?]*[A-Za-z]/g, '')
 
 // At most `max` characters, never ending in half a pair. Says whether something is missing.
 export function clipped(text: string, max: number): { text: string; cut?: true } {
@@ -111,7 +112,8 @@ export const ask = z.object({
   cut: z.boolean().optional(),
   questions: z.array(question).min(1).max(4).optional(),
   since: time,
-  // False when a phone may not decide this. A request that is not shown whole never can be.
+  // False when a phone may not decide this. A request that is not shown whole never can be, and
+  // neither can a permission or a plan with nothing in it.
   answerable: z.boolean(),
   reason: z.enum(['too_long', 'helper', 'terminal_only']).optional().catch(undefined)
 })
@@ -185,7 +187,8 @@ export const chatMethods = {
     })
   },
   // Plain text only. A first `/` or `!` is refused: those are for the terminal. Repeating a `send`
-  // after a lost reply is safe. A second message while one waits is refused with `limit`.
+  // after a lost reply is safe, and says what became of the first. A second message while one waits is
+  // refused with `limit`. One that waits is withdrawn when the phone that sent it loses its access.
   'chat.send': {
     caller: allowed,
     params: z.strictObject({
@@ -197,7 +200,8 @@ export const chatMethods = {
     }),
     result: z.object({ state: z.enum(['started', 'waiting']), duplicate: z.boolean() })
   },
-  // Takes back a message that still waits. `not_found` when it has gone out.
+  // Takes back a message that still waits. `not_found` as soon as the agent has it, confirmed or not:
+  // whoever gets a text back sends it again.
   'chat.unsend': {
     caller: allowed,
     params: z.strictObject({ ...chat, send: sendId }),
@@ -225,7 +229,8 @@ export const chatMethods = {
     result: done
   },
   // Ends this turn and no later one. A message that was waiting for its end is taken back and is the
-  // reply: whoever stops the agent does not mean to start it again.
+  // reply: whoever stops the agent does not mean to start it again. One that the agent has already is
+  // not taken back, and is stopped too if it still begins.
   'chat.stop': {
     caller: allowed,
     params: z.strictObject({ ...chat, turn: turnId }),
@@ -236,3 +241,5 @@ export const chatMethods = {
 export type ChatAnswer = z.infer<(typeof chatMethods)['chat.answer']['params']>['answer']
 
 export const chatChanged = z.strictObject({ event: z.literal('chat.changed'), ...terminal })
+// A phone that loses its access to a terminal and stays connected gets `terminal.detached` for each chat
+// it follows, as for a terminal it shows.
