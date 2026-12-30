@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { chatLimits, clipped, legible, uncoloured } from '../../protocol/chat'
 import type { Upsert } from './seam'
 
-// Claude Code's rows, as its `session.append` hands them to a mod, as entries of the chat. The shapes
-// are Claude's own and change between its versions, so they are read loosely: what is known is shown,
-// what is not is one neutral entry, and nothing is guessed.
+// Claude Code's rows, as its `session.append` hands them to a mod, as entries of the chat. The
+// shapes are Claude's own and change between its versions, so they are read loosely: what is known
+// is shown, what is not is one neutral entry, and nothing is guessed.
 
 type Loose = Record<string, unknown>
 export const loose = (value: unknown): Loose =>
@@ -44,8 +44,8 @@ const changes: Record<string, { of: string[]; show: (...given: string[]) => stri
 }
 const named = ['file_path', 'notebook_path', 'path', 'pattern', 'url', 'query', 'prompt', 'command']
 
-// One line about a tool call, and all of what it was given: the command of a shell, the path and the
-// change of an edit, and whatever else there is as JSON, so that nothing of it stays unseen.
+// One line about a tool call, and all of what it was given: the command of a shell, the path and
+// the change of an edit, and whatever else there is as JSON, so that nothing of it stays unseen.
 export function described(name: string, input: unknown): { title: string; body: string } {
   const rest = { ...loose(input) }
   const label = words(rest.description)

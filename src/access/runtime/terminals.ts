@@ -45,8 +45,8 @@ function loginShell() {
     candidates.find((path) => path && /^\/[\w./-]+$/.test(path) && existsSync(path)) ?? '/bin/sh'
   )
 }
-// Claude Code, with what was found out about it beforehand. What it is given comes in variables, and
-// the command holds nothing but their names: a login shell such as fish has no `$0`.
+// Claude Code, with what was found out about it beforehand. What it is given comes in variables,
+// and the command holds nothing but their names: a login shell such as fish has no `$0`.
 export function claudeArgv(shell: string, program: string, start: ClaudeStart = {}) {
   const given = ['NODIA_CLAUDE_SETTINGS=' + claudeSettings(program, start.asks)]
   const flags = ['--settings "$NODIA_CLAUDE_SETTINGS"']
@@ -144,7 +144,8 @@ export class Terminals {
       for (const suffix of ['json', 'sock', 'tty'])
         rmSync(join('t', `${oldest.terminal.slice(3)}.${suffix}`), { force: true })
     }
-    // Found out before it runs, because afterwards nothing can be added to what it was started with.
+    // Found out before it runs, because afterwards nothing can be added to what it was started
+    // with.
     const start =
       input.kind === 'claude' ? await claudeStart(loginShell(), this.program, this.dir) : undefined
     const argv = input.kind === 'task' ? input.argv : argvFor(input.kind, this.program, start)

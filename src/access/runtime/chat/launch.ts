@@ -5,8 +5,8 @@ import { dirname, join } from 'node:path'
 import type { ChatPlan } from './seam'
 
 // How Claude Code is started so that its terminal can have a chat: with our mod, for this session
-// only, and with the hook that asks a phone. Whatever cannot be found out beforehand leaves the start
-// exactly as it was without a chat.
+// only, and with the hook that asks a phone. Whatever cannot be found out beforehand leaves the
+// start exactly as it was without a chat.
 
 // The mod's files by their place in its folder, as the build read them from `claude-mod`.
 declare const NODIA_CLAUDE_MOD: Record<string, string>
@@ -25,8 +25,8 @@ export type ClaudeStart = {
   asks?: boolean
 }
 
-// What the `claude` of a login shell says of itself, where people put it on PATH. It gets two seconds,
-// and whatever it started is gone afterwards.
+// What the `claude` of a login shell says of itself, where people put it on PATH. It gets two
+// seconds, and whatever it started is gone afterwards.
 function asked(shell: string, env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve) => {
     // Nothing that only one kind of shell understands: a login shell may be fish.
@@ -83,7 +83,8 @@ function written(dir: string, program: string): string {
   return folder
 }
 
-// Once for each start. An older Claude Code would stop at a flag that it does not know, so it gets none.
+// Once for each start. An older Claude Code would stop at a flag that it does not know, so it gets
+// none.
 export async function claudeStart(
   shell: string,
   program: string,

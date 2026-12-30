@@ -30,8 +30,8 @@ import { fakeClaude, modsIn, scripts, type Fake } from './fake-claude'
 import { eventually, sweep } from './guest'
 
 // One course of events for the stand-in `claude` of the other tests and for a real Claude Code, so
-// that the stand-in cannot drift from it. The real one runs when NODIA_TEST_CLAUDE names its program:
-// with an empty home, a made-up key, a model on loopback and nowhere else to go.
+// that the stand-in cannot drift from it. The real one runs when NODIA_TEST_CLAUDE names its
+// program: with an empty home, a made-up key, a model on loopback and nowhere else to go.
 const real = process.env.NODIA_TEST_CLAUDE
 const program = process.env.NODIA_TEST_RUNTIME!
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
@@ -113,7 +113,8 @@ async function model(t: TestContext) {
   t.after(() => server.close())
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
-// What a real Claude Code needs so that it asks nothing at its start, knows nobody and reaches nothing.
+// What a real Claude Code needs so that it asks nothing at its start, knows nobody and reaches
+// nothing.
 async function sealed(t: TestContext, home: string, work: string, fake: Fake) {
   const config = join(home, '.claude')
   mkdirSync(config)
@@ -154,8 +155,9 @@ const spoken = (told: string[]) =>
   String(told.filter((said) => /^(person|agent|tool|note)/.test(said)))
 const finished = 'agent The command is finished.'
 
-// Claude Code in a terminal of its own, started as `terminals.ts` starts it, and a stand-in for that
-// terminal's host: it takes what the bridge tells and what the hook asks, as the real host would.
+// Claude Code in a terminal of its own, started as `terminals.ts` starts it, and a stand-in for
+// that terminal's host: it takes what the bridge tells and what the hook asks, as the real host
+// would.
 async function open(t: TestContext, fake: Fake = {}, more: Record<string, string> = {}) {
   // Not beneath a home: a real Claude Code reads the instructions of every folder above its own.
   const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
@@ -200,7 +202,8 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
   let screen = ''
   child.stdout.on('data', (data) => (screen += data))
   const heard = () => told.map(brief)
-  // A real Claude Code places its words one by one, so what it has drawn is compared without spaces.
+  // A real Claude Code places its words one by one, so what it has drawn is compared without
+  // spaces.
   const bare = (text: string) => text.replace(/\u001b\[[0-9;?]*[A-Za-z]|\s/g, '')
   const until = <T>(task: () => T | undefined | false, ms?: number) =>
     eventually(task, ms).catch(() =>
@@ -274,7 +277,8 @@ test('a message from a phone is the prompt of its person, whole and as plain tex
   assert.ok(first.includes('sent started'), String(first))
   assert.equal(spoken(first), 'person two\nlines,agent You said: lines')
   assert.ok(c.shows('Prompt from the nodia plugin'))
-  // It would run a command as the person. Claude Code refuses that, and the mod has to live with it.
+  // It would run a command as the person. Claude Code refuses that, and the mod has to live with
+  // it.
   c.order({ chat: 'submit', send: id(2), text: '/clear' })
   await c.until(() => c.heard().includes('sent refused'))
   // Nothing is run and nothing is read for these.
@@ -453,7 +457,8 @@ test('a helper agent asks at the computer only, and what it says is its own', as
   await c.say('do-helper')
   // It works on beside the main agent, whose turn is over when the helper needs to be allowed.
   await c.until(() => c.heard().includes('ended done'))
-  // Claude Code draws this request only when the hook has returned, and nobody answers from a phone.
+  // Claude Code draws this request only when the hook has returned, and nobody answers from a
+  // phone.
   await c.until(() => c.shows('Do you want to proceed?'))
   await c.drawn()
   assert.deepEqual(c.asks, [])
@@ -548,7 +553,8 @@ test('what the agent says in a way nobody knows is a note', { skip: !!real }, as
   assert.ok((await c.turned()).includes('ended failed'))
 })
 
-// As it was before there was a chat. The settings come in a variable, which every login shell knows.
+// As it was before there was a chat. The settings come in a variable, which every login shell
+// knows.
 const hooksBefore = 'SessionStart,UserPromptSubmit,PreToolUse,Stop,StopFailure,SessionEnd'
 const hooksOf = (argv: string[]) => JSON.parse(argv[1].replace('NODIA_CLAUDE_SETTINGS=', '')).hooks
 const before = ({ argv }: { argv: string[] }) => {
@@ -569,7 +575,8 @@ test('an older or unreadable claude is started exactly as before', { skip: !!rea
   assert.deepEqual(odd.start, {})
   before(odd)
   await odd.until(() => odd.shows('Claude Code vnonsense'))
-  // A wrapper that drops what it is given, and runs on: asked for two seconds, and ended after them.
+  // A wrapper that drops what it is given, and runs on: asked for two seconds, and ended after
+  // them.
   const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
   t.after(() => sweep(home))
   const env = { HOME: home, ...fakeClaude(home) }
@@ -629,7 +636,8 @@ test('the mod is written once, whole and private, and never where the code is', 
   const source = join(process.env.NODIA_ROOT!, 'src/access/runtime/chat/claude-mod')
   for (const file of ['.claude-plugin/plugin.json', 'hooks/hooks.json', 'hooks/register.js'])
     assert.equal(readFileSync(join(mod!, file), 'utf8'), readFileSync(join(source, file), 'utf8'))
-  // A session may be running on it, and Claude Code loads a mod again whenever a file of it changes.
+  // A session may be running on it, and Claude Code loads a mod again whenever a file of it
+  // changes.
   const types = join(mod!, '.claude-plugin', 'types')
   mkdirSync(types)
   const stamp = () =>

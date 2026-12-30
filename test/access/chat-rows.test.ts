@@ -53,7 +53,8 @@ test('a conversation becomes entries, and what is not one stays out', () => {
   ])
   assert.deepEqual(shown(row('response', reply))[0], { kind: 'agent', text: 'I will look.' })
 
-  // Not the person's words and not the agent's: reminders, a machine's notices, a helper's own talk.
+  // Not the person's words and not the agent's: reminders, a machine's notices, a helper's own
+  // talk.
   assert.deepEqual(entries(row('prompt', [text('<system-reminder>…')], { isMeta: true })), [])
   assert.deepEqual(entries(row('response', [text('Said by a helper')], { agentId: 'a1' })), [])
   assert.deepEqual(entries(row('prompt', [text('Do this')], { agentId: 'a1' })), [])
@@ -122,7 +123,8 @@ test('a tool call ends as its result says, with or without its call', () => {
   const phone = decision(asking('Bash', bash), bash, { is: 'deny', note: 'Not now' }) as any
   assert.equal(result(phone.message, true)[0].state, 'refused')
   assert.equal(result(phone.message, false)[0].state, 'done')
-  // The same key as its call, so that the host changes that entry, and makes one if it never saw it.
+  // The same key as its call, so that the host changes that entry, and makes one if it never saw
+  // it.
   const [alone] = entries(row('tool-result', [{ type: 'tool_result', tool_use_id: 'toolu_9' }]))
   assert.deepEqual(alone, {
     do: 'chat.entry',

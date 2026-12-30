@@ -4,9 +4,9 @@ import { dial } from '../../local/peer'
 import { entries, loose, note, words } from './rows'
 import { fromAdapter, type FromAdapter } from './seam'
 
-// `runtime.cjs bridge`, started by the mod inside Claude Code. The mod writes one line for each thing
-// that happens, and reads one line for each order. Here those become what the terminal host is told,
-// and what it wants done. Nothing of the conversation is kept.
+// `runtime.cjs bridge`, started by the mod inside Claude Code. The mod writes one line for each
+// thing that happens, and reads one line for each order. Here those become what the terminal host
+// is told, and what it wants done. Nothing of the conversation is kept.
 
 // The mod writes no line longer than this, so a longer one is not the mod's.
 const most = 8 * 1024 * 1024
@@ -14,7 +14,8 @@ const failures: Record<string, string> = {
   error: 'Claude could not finish this turn.',
   refusal: 'Claude refused to go on.'
 }
-// What is remembered between lines: the turn of the main agent, and how often the session was swapped.
+// What is remembered between lines: the turn of the main agent, and how often the session was
+// swapped.
 export type Heard = { turn?: string; swaps: number }
 
 export function told(line: unknown, heard: Heard): FromAdapter[] {
@@ -62,7 +63,8 @@ export function told(line: unknown, heard: Heard): FromAdapter[] {
       case 'sent': {
         const send = sendId.safeParse(said.send)
         if (!send.success) return []
-        // Claude Code takes nothing from a mod after somebody stopped it at the computer, and says so.
+        // Claude Code takes nothing from a mod after somebody stopped it at the computer, and says
+        // so.
         const halted = /\bstopped\b/.test(words(said.drop) ?? '')
         const taken = said.refused !== true && said.drop === undefined
         const how = taken ? 'started' : halted && said.refused !== true ? 'halted' : 'refused'

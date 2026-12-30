@@ -6,9 +6,9 @@ import { dial } from '../../local/peer'
 import { described, line, loose, refusedOnPhone, words } from './rows'
 import type { Request, Settled } from './seam'
 
-// Claude Code's `PermissionRequest` hook: `runtime.cjs ask`. It runs inside the agent while the same
-// request is open at the computer. So it never fails, prints one decision or nothing, and gives up by
-// saying nothing: then the dialog at the computer is all there is.
+// Claude Code's `PermissionRequest` hook: `runtime.cjs ask`. It runs inside the agent while the
+// same request is open at the computer. So it never fails, prints one decision or nothing, and
+// gives up by saying nothing: then the dialog at the computer is all there is.
 
 // A question as Claude Code asks it. Anything more than this could not be shown on a phone.
 const asked = z.strictObject({

@@ -4,14 +4,14 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-// A stand-in for Claude Code: a program named `claude` that reads `--settings` and `--plugin-dir` as
-// the real one does, loads the real mod from that folder with a small `$`, lets it start the real
-// bridge, runs the real hooks of the settings, and plays an agent from a script. What it does, and in
-// which order, is what Claude Code 2.1.358 was seen to do: `claude-contract.test.ts` holds both to the
-// same course of events.
+// A stand-in for Claude Code: a program named `claude` that reads `--settings` and `--plugin-dir`
+// as the real one does, loads the real mod from that folder with a small `$`, lets it start the
+// real bridge, runs the real hooks of the settings, and plays an agent from a script. What it does,
+// and in which order, is what Claude Code 2.1.358 was seen to do: `claude-contract.test.ts` holds
+// both to the same course of events.
 //
-// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows a
-// request, and `/clear` and `/resume` swap the conversation.
+// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows
+// a request, and `/clear` and `/resume` swap the conversation.
 
 // What the agent does in a turn, one after the other.
 export type Step =
@@ -67,7 +67,8 @@ export const scripts: Record<string, Step[]> = {
   'do-fail': [{ fail: 'error' }]
 }
 
-// A shell that takes a command as fish does: nothing is `$0` or `$1` in it, and `\${…}` is an error.
+// A shell that takes a command as fish does: nothing is `$0` or `$1` in it, and `\${…}` is an
+// error.
 const strict = `#!/bin/sh
 [ "$1" = -lc ] || exec /bin/sh "$@"
 case "$2" in *'$'[0-9@*{]*) echo 'This shell knows no such parameter' >&2; exit 2;; esac
@@ -75,8 +76,8 @@ exec /bin/sh -c "$2"
 `
 
 // Puts a `claude` where a terminal finds it, and returns what the workspace's environment needs for
-// that. The shell beside it is no login shell: the profile of the machine that runs the tests may put
-// another `claude`, with a real account, first on PATH.
+// that. The shell beside it is no login shell: the profile of the machine that runs the tests may
+// put another `claude`, with a real account, first on PATH.
 export function fakeClaude(home: string, fake: Fake = {}): { PATH: string; SHELL: string } {
   const bin = join(home, 'bin')
   mkdirSync(bin, { recursive: true })
@@ -386,7 +387,8 @@ async function main() {
     const stop = new AbortController()
     const turnId = randomUUID()
     running = { id: turnId, stop }
-    // A prompt that waited for the turn before it is in the conversation before the agent works on it.
+    // A prompt that waited for the turn before it is in the conversation before the agent works on
+    // it.
     if (!waited) state('busy')
     await row('prompt', 'user', words(text), origin)
     state('busy')

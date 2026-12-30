@@ -1,9 +1,9 @@
-// Runs inside Claude Code, for one session. It tells the bridge what happens and does what the bridge
-// orders. Every event goes on unchanged and at once, nothing here is ever waited for, and once the
-// bridge is gone this says no more.
+// Runs inside Claude Code, for one session. It tells the bridge what happens and does what the
+// bridge orders. Every event goes on unchanged and at once, nothing here is ever waited for, and
+// once the bridge is gone this says no more.
 //
-// `./bridge.js` is not in the checkout: the runtime writes it beside this file, with how to start the
-// bridge on this machine.
+// `./bridge.js` is not in the checkout: the runtime writes it beside this file, with how to start
+// the bridge on this machine.
 import { bridge } from './bridge.js'
 
 // Longer than any text that is shown whole. What is longer is cut here, and the bridge is told.
@@ -30,7 +30,8 @@ function say($, message) {
 }
 
 function obey($, order) {
-  // Not awaited: a message is taken only when its turn starts, and a stop has to get through meanwhile.
+  // Not awaited: a message is taken only when its turn starts, and a stop has to get through
+  // meanwhile.
   if (order.chat === 'submit')
     $.prompt.submit({ text: order.text, asUser: true }).then(
       (sent) => say($, { is: 'sent', send: order.send, drop: sent.drop }),
