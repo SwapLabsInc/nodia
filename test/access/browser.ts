@@ -17,6 +17,7 @@ import {
 import { connectRelay } from '../../src/access/protocol/relay-client'
 import type { Snapshot } from '../../src/access/protocol/schema'
 import { forReader } from '../../src/access/protocol/snapshot'
+import { eventually } from './guest'
 import type { Actor, network } from './network'
 
 const types: Record<string, string> = {
@@ -291,6 +292,9 @@ export async function pairAt(
     /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
   )
   const digits = (await page.textContent('.digits'))!.replace(' ', '')
+  // The phone shows its digits as soon as it has them. On a slow route the owner's are a moment
+  // behind: it works them out when the phone asks for the next step.
+  await eventually(() => shown !== '')
   assert.equal(digits, shown)
   await page.getByRole('heading', { name: 'Workspaces', exact: true }).waitFor()
   link.close()
