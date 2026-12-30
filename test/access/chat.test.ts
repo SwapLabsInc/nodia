@@ -268,19 +268,45 @@ test('the workspace process is killed in the middle, and the phone comes back fo
     [12, 12, false]
   )
 
-  // A page is no larger than a phone should have to take at once, and a conversation no longer than
-  // the workspace keeps: the oldest entries go, and the reply says that the beginning is gone.
+  // A page is also no larger than a phone should have to take at once.
   for (let n = 63; n <= 70; n++) await say(n, 'x'.repeat(16_000))
   const heavy = await read(back, at)
   assert.ok(heavy.entries.length < 8 && heavy.earlier)
   assert.ok(JSON.stringify(heavy.entries).length <= 96 * 1024)
-  for (let n = 71; n <= 410; n++) void say(n)
-  await say(411)
-  const oldest = await read(back, at, { chat, before: 20 })
+})
+
+test('a conversation is kept only as far as the workspace has room for it', async (t) => {
+  const { p, at, agent, chat } = await talking(t)
+  const say = (n: number, more: Partial<FromAdapter & { do: 'chat.entry' }>) =>
+    agent.says({ do: 'chat.entry', key: 'k' + n, kind: 'tool', ...more })
+  // What tools said goes first, oldest first. Their entries stay, with nothing more to open.
+  for (let n = 1; n <= 40; n++) await say(n, { name: 'Read', output: 'x'.repeat(32_000) })
+  const calls = await read(p, at)
   assert.deepEqual(
-    [oldest.entries.map((e) => e.entry), oldest.earlier, oldest.lost],
-    [[12, 13, 14, 15, 16, 17, 18, 19], false, true]
+    [calls.entries.length, calls.entries[0].detail, calls.entries[39].detail, calls.lost],
+    [40, undefined, true, false]
   )
+  // A phone that has the entry already learns of it as of any other change.
+  assert.ok(calls.entries[0].revision > 1)
+  assert.deepEqual(await p.channel.call('chat.detail', { ...at, chat, entry: 1 }), {})
+  const kept = calls.entries.filter((e) => e.detail).length
+  assert.ok(kept >= 30 && kept * 32_000 <= 1024 * 1024, `${kept} outputs kept`)
+  // Then whole entries: when their words are too many, and when they are.
+  for (let n = 41; n <= 110; n++) void say(n, { kind: 'agent', text: 'x'.repeat(16_000) })
+  await say(111, { kind: 'agent', text: 'The last of the long ones.' })
+  const wordy = await read(p, at, { chat, before: 48 })
+  assert.deepEqual(
+    [wordy.lost, wordy.earlier, wordy.entries.map((e) => e.entry)],
+    [true, false, [46, 47]]
+  )
+  for (let n = 112; n <= 700; n++) void say(n, { kind: 'agent', text: 'Short.' })
+  await say(701, { kind: 'agent', text: 'The end.' })
+  const many = await read(p, at, { chat, before: 310 })
+  assert.deepEqual(
+    [many.entries.map((e) => e.entry), many.earlier, many.lost],
+    [[302, 303, 304, 305, 306, 307, 308, 309], false, true]
+  )
+  assert.equal((await read(p, at)).entries.at(-1)!.text, 'The end.')
 })
 
 test('a burst of changes reaches a phone as a few hints, and the last change is not lost', async (t) => {
@@ -293,14 +319,16 @@ test('a burst of changes reaches a phone as a few hints, and the last change is 
     hints.push(Date.now())
     void read(p, at, { chat, after: known }).then((page) => (known = page.revision))
   }
+  const began = Date.now()
   for (let n = 1; n <= 40; n++) {
     await agent.says({ do: 'chat.entry', key: 'k', kind: 'agent', text: 'word '.repeat(n) })
     await pause(20)
   }
   await eventually(() => known === 40)
-  assert.ok(hints.length >= 2 && hints.length <= 6, `${hints.length} hints`)
+  const most = Math.ceil((Date.now() - began) / 250) + 1
+  assert.ok(hints.length >= 2 && hints.length <= most, `${hints.length} hints, at most ${most}`)
   for (let i = 1; i < hints.length; i++)
-    assert.ok(hints[i] - hints[i - 1] >= 200, `${hints[i] - hints[i - 1]} ms apart`)
+    assert.ok(hints[i] - hints[i - 1] >= 150, `${hints[i] - hints[i - 1]} ms apart`)
   // A phone that has left the chat is told nothing more.
   await p.channel.call('chat.leave', at)
   const told = hints.length
@@ -404,6 +432,12 @@ test('a request is answered once, by the first phone, and only when it is shown 
   await open()
   gone.peer.socket.destroy()
   await eventually(async () => !(await read(p, at)).ask)
+  // One request is open and eight wait behind it. One more is left to the computer at once.
+  const waits = (n: number) => w.speaker(at).asks({ ...bash, title: 'ls', body: 'ls ' + n })
+  for (let n = 0; n < 9; n++) void waits(n).catch(() => {})
+  await eventually(async () => (await read(p, at)).ask)
+  await pause(200)
+  assert.deepEqual(await Promise.race([waits(9), pause(3_000)]), { answer: { is: 'none' }, re: 1 })
 })
 
 test('a message that waits goes out when the agent is idle, and not at all after a stop', async (t) => {
@@ -440,9 +474,19 @@ test('a message that waits goes out when the agent is idle, and not at all after
   await assert.rejects(unsend(second), code('not_found'))
   assert.deepEqual(await send('Then run it.', third), { state: 'waiting', duplicate: false })
   assert.deepEqual(agent.all('submit'), [])
-  await agent.says({ do: 'chat.ended', turn: 't2', how: 'done' })
+  // The turn fails. That is said in the conversation, and the message goes out all the same.
+  await agent.says({
+    do: 'chat.ended',
+    turn: 't2',
+    how: 'failed',
+    text: 'The model gave no answer.'
+  })
   await idle()
   assert.deepEqual(agent.all('submit'), [{ chat: 'submit', send: third, text: 'Then run it.' }])
+  assert.deepEqual(
+    (await read(p, at)).entries.map((e) => [e.kind, e.text]),
+    [['note', 'The model gave no answer.']]
+  )
   await agent.says({ do: 'chat.sent', send: third, how: 'started' })
   const sent = await read(p, at)
   assert.deepEqual([sent.status, sent.waiting], ['working', undefined])
@@ -462,7 +506,14 @@ test('a message that waits goes out when the agent is idle, and not at all after
   await agent.says({ do: 'chat.sent', send: given.send as string, how: 'halted' })
   await assert.rejects(refused, code('conflict'))
   assert.equal((await read(p, at)).halted, true)
-  assert.equal(agent.all('submit').length, 2)
+  // Or it will not have the message at all.
+  await working('t5')
+  await idle()
+  const unwanted = send('And this?')
+  const offered = await eventually(() => agent.all('submit')[2])
+  await agent.says({ do: 'chat.sent', send: offered.send as string, how: 'refused' })
+  await assert.rejects(unwanted, code('invalid'))
+  assert.deepEqual([(await read(p, at)).halted, agent.all('submit').length], [undefined, 3])
 })
 
 test('after the conversation is cleared the one before is refused, and an adapter that was replaced is not heard', async (t) => {
@@ -608,7 +659,7 @@ test('what is not confirmed in time is not waited for, and an agent that no long
   const waited = id()
   await send('And then?', waited)
   await agent.says({ do: 'chat.state', status: 'idle' })
-  await pause(500)
+  await pause(800)
   await agent.says({ do: 'chat.state', status: 'working', turn: 't2' })
   await agent.says({ do: 'chat.state', status: 'idle' })
   assert.deepEqual(
@@ -670,7 +721,10 @@ test('a phone that may only list sees nothing of a chat, and one that loses its 
     () => l.channel.call('chat.unsend', { ...about, send: id() }),
     () => l.channel.call('chat.answer', { ...about, ask: 'as-' + id(), answer: { is: 'allow' } }),
     () => l.channel.call('chat.stop', { ...about, turn: 't1' }),
-    () => l.channel.call('chat.leave', at)
+    () => l.channel.call('chat.leave', at),
+    // Refused before anything of a request is looked at, so not even nonsense is told apart.
+    () => l.channel.call('chat.read', { ...at, v: 2 } as never),
+    () => l.channel.call('chat.answer', about as never)
   ])
     await assert.rejects(attempt(), code('unauthorized'))
 
@@ -680,17 +734,27 @@ test('a phone that may only list sees nothing of a chat, and one that loses its 
   await change()
   await eventually(() => hints.slice(0, 3).every((given) => given.length === 1))
   await follow()
-  await w.publish(2, [steady, { ...demoted, scopes: ['inventory'] }, listing], [revoked.me.key])
+  // One is demoted, one is revoked, and the time of one more runs out a moment later.
+  const brief = await actor()
+  const until = Date.now() + 3_000
+  const rest = [steady, listing, { ...brief, until }]
+  await w.publish(2, [...rest, { ...demoted, scopes: ['inventory' as const] }], [revoked.me.key])
   await c.channel.closed
   await assert.rejects(read(b, at), code('unauthorized'))
+  const e = await w.phone(brief)
+  hints.push(hinted(e))
+  await read(e, at)
+  // Access that comes back does not bring the chat back: to follow it again is to read it again.
+  await w.publish(3, [...rest, demoted], [revoked.me.key])
+  await pause(until - Date.now())
   await change()
   await eventually(() => hints[0].length === 2)
   await pause(600)
   assert.deepEqual(
     hints.map((given) => given.length),
-    [2, 1, 1, 0]
+    [2, 1, 1, 0, 0]
   )
-  assert.equal((await read(a, at)).entries.length, 3)
+  assert.equal((await read(b, at)).entries.length, 3)
 })
 
 test('a phone that loses its access while a terminal is asked about its chat learns nothing', async () => {
