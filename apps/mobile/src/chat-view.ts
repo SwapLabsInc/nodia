@@ -139,6 +139,8 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
     current?.sync()
   })
   resized.observe(talk)
+  // What is out of sight has only a guessed height until it is laid out: the end moves then.
+  resized.observe(items)
 
   const opened = new Set<number>()
   function tool(e: Entry) {

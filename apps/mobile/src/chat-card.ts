@@ -89,17 +89,26 @@ export function card(ask: Ask, around: Around) {
     !mine && around.openTerminal()
   )
   let [settled, read, covered] = [false, false, false]
+  const answers = element.querySelector('.answers')
+  // The end of it is on screen: scrolled to in its own box, and the lower edge of that box in
+  // sight, which is above the buttons that stay at the bottom of a card with too little room.
+  const seen = () => {
+    if (!body) return true
+    const [box, card] = [body.getBoundingClientRect(), element.getBoundingClientRect()]
+    const floor = answers?.getBoundingClientRect().top ?? card.bottom
+    const inside = body.scrollTop + body.clientHeight >= body.scrollHeight - 4
+    return box.height > 0 && inside && box.bottom > card.top && box.bottom <= floor + 1
+  }
   const sync = () => {
-    const end =
-      !body ||
-      (body.clientHeight > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 4)
-    if (end && !covered) read = true
+    if (!covered && seen()) read = true
     more.hidden = read
     if (!settled) return
     const off = !around.open() || around.answered()
     change(yes, { off: off || !read || chosen().some((picked) => !picked.length) })
     if (no) change(no, { off })
   }
+  // The box of the command scrolls, and so does the card around it where room is short.
+  element.addEventListener('scroll', sync)
   body?.addEventListener('scroll', sync)
   element.addEventListener('change', sync)
   const moment = unhurried(element, '.answers button', () => {

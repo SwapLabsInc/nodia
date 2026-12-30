@@ -15,7 +15,8 @@ type Listener = {
 type Order = 'chat.send' | 'chat.unsend' | 'chat.answer' | 'chat.stop'
 type Own<M extends Order> = Omit<Params<'runtime', M>, 'terminal' | 'life' | 'chat'>
 type Said = Partial<Record<FaultCode, string>>
-type Message = { send: string; text: string }
+// `chat` is the conversation that a message waits in.
+type Message = { send: string; text: string; chat?: string }
 // What a phone still holds of its own messages when somebody leaves the chat: kept in memory beside
 // the draft, and given to the next look at the same session.
 export type Held = { unsent?: Message; queued?: Message }
@@ -43,6 +44,8 @@ const refused = {
 } satisfies Record<Order, Said>
 // As many entries as a workspace keeps of one conversation.
 const kept = 400
+// How long a stop may take before it is taken to have done nothing.
+const stopMs = 10_000
 
 // The conversation of the agent in one terminal, as its workspace tells it. Reading is one and the
 // same call for the first load, for what is new and for coming back after a lost connection: what
@@ -157,8 +160,9 @@ export class ChatSession {
     if (!over) [this.chat, this.revision] = [page.chat, page.revision]
     this.merge(page.entries, false)
     const before = this.page
-    // What was said about the turn before says nothing about this one.
-    if (before && before.turn !== page.turn) this.note = ''
+    // What was said about the turn before says nothing about this one, except that an answer
+    // came too late.
+    if (before && before.turn !== page.turn && this.note !== late) this.note = ''
     const was = before?.ask
     // The same request stays the same object, so that whoever shows it can tell when it is another.
     if (was && JSON.stringify(was) === JSON.stringify(page.ask)) page.ask = was
@@ -175,18 +179,20 @@ export class ChatSession {
     const waiting = page.waiting?.send
     // It waits there, so it did arrive.
     if (this.unsent && this.unsent.send === waiting) {
-      this.queued = this.unsent
+      this.queued = { ...this.unsent, chat: page.chat }
       this.unsent = undefined
     }
     // A message that waited is gone and nobody has said it since. Taken back or stopped from here
     // without a reply, stopped at the computer, or cleared away with its conversation: nobody says
-    // whether it went out, so it is shown as not confirmed.
-    const gone = (message?: Message) =>
+    // whether it went out, so it is shown as not confirmed. One that is gone from a conversation
+    // that goes on has gone out, however much was said after it.
+    const gone = (message?: Message | false) =>
       message &&
       message.send !== waiting &&
       !page.entries.some((e) => e.kind === 'person' && e.text === message.text) &&
       message
-    const lost = gone(this.recalled) || ((page.halted || fresh) && gone(this.queued))
+    const cleared = !over && this.queued?.chat !== page.chat
+    const lost = gone(this.recalled) || gone((page.halted || cleared) && this.queued)
     if (lost) this.unsent ??= { ...lost, lost: true }
     if (this.queued?.send !== waiting) this.queued = undefined
     this.recalled = undefined
@@ -264,7 +270,7 @@ export class ChatSession {
     else if (this.unsent === message) {
       this.unsent = undefined
       if (!reply) this.listener.back(text)
-      else if (reply.state === 'waiting') this.queued = message
+      else if (reply.state === 'waiting') this.queued = { ...message, chat: this.chat }
     }
     this.listener.changed()
   }
@@ -296,11 +302,18 @@ export class ChatSession {
     this.listener.changed()
     return reply
   }
-  // It is stopping from the tap until its turn is over, or until somebody says that it is not.
+  // It is stopping from the tap until its turn is over, or until somebody says that it is not. A
+  // stop that did nothing leaves the request as it was, to be answered after a while.
   stop() {
-    const { turn, waiting } = this.page ?? {}
+    const { turn, waiting, ask } = this.page ?? {}
     if (!turn) return
     this.stopping = turn
+    setTimeout(() => {
+      if (this.line.closed || this.page?.turn !== turn) return
+      this.stopping = undefined
+      if (ask && this.answered === ask.ask) this.answered = undefined
+      this.listener.changed()
+    }, stopMs)
     const stopped = this.settle('chat.stop', { turn }, '').then((reply) => {
       if (!reply || reply === 'lost') this.stopping = undefined
       return reply
