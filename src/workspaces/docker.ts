@@ -14,9 +14,26 @@ import {
 } from './provider'
 
 // A session over SSH that is not a terminal often has a shorter PATH than a terminal there, on a
-// Mac above all. These places are looked in after the session's own.
+// Mac above all. These places are looked in when the session's own has no docker.
 const places = ['/usr/local/bin', '/opt/homebrew/bin', '$HOME/.docker/bin', '/usr/bin']
-const usual = `PATH="$PATH:${places.join(':')}"\n`
+const each = places.map((p) => `"${p}"`).join(' ')
+// On a machine that others use too, a docker that one of them put there, or can replace, would run
+// as this account. So one is taken from outside the PATH only when it and its folder belong to root
+// or to the account itself and nobody else may write to them, which is asked again every time.
+const usual = `if ! command -v docker >/dev/null 2>&1; then
+  nodia_own() {
+    set -- $(ls -ldnL "$1" 2>/dev/null)
+    case "$1" in ?????w*|????????w*) return 1;; esac
+    [ "$3" = 0 ] || [ "$3" = "$(id -u)" ]
+  }
+  for place in ${each}; do
+    if [ -x "$place/docker" ] && nodia_own "$place" && nodia_own "$place/docker"; then
+      PATH="$PATH:$place"
+      break
+    fi
+  done
+fi
+`
 
 // Where `docker` runs: on this computer, or on a machine reached over SSH.
 export type Engine = {
@@ -60,9 +77,11 @@ function probe(engine: Engine) {
     : `at=$(docker context inspect --format '{{.Endpoints.docker.Host}}'${
         context ? ' -- ' + word(context) : ''
       } 2>/dev/null) || at=`
-  // Something called docker that cannot be run is not the same as no Docker at all.
+  // Something called docker that cannot be run, or that was not taken because another account has
+  // a hand in it, is not the same as no Docker at all.
   const broken = engine.path
-    ? `  for place in ${places.map((p) => `"${p}"`).join(' ')}; do
+    ? `  for place in ${each}; do
+    if [ -x "$place/docker" ]; then echo foreign; exit 0; fi
     if [ -e "$place/docker" ] || [ -L "$place/docker" ]; then echo broken; exit 0; fi
   done
 `
@@ -98,6 +117,8 @@ function refusal(problem: string, host?: string) {
       return `No docker command on ${machine}: install Docker (https://docs.docker.com/engine/install/)${again}`
     case 'broken':
       return `The docker on ${machine} is outside the PATH of an SSH session and cannot be run: repair Docker there${again}`
+    case 'foreign':
+      return `The docker on ${machine} is outside the PATH of an SSH session, and it or its folder belongs to another account or can be changed by one, so it is not run: put a docker that you trust in the PATH of SSH sessions there${again}`
     case 'denied':
       return `Your account on ${machine} may not use Docker: ask its administrator for access${again} Whoever may use Docker on a machine has full control of it.`
     case 'stopped':
