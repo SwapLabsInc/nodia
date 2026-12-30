@@ -1238,13 +1238,14 @@ describe('without a relay', { concurrency: 4 }, () => {
       assert.equal(asked.length, before)
     }
     await scrollThrough()
-    // The rows at the bottom are on screen now. They are asked before those that were scrolled past:
-    // in the order of scrolling, all thirty in the middle would come before the last one.
-    const last = await eventually(() => asked.find((ask) => ask.row === 71))
-    const middle = new Set(
-      asked.filter((ask) => ask.row > 19 && ask.row < 50 && ask.at < last.at).map((ask) => ask.row)
-    )
-    assert.ok(middle.size < 15, `${middle.size} rows in the middle were asked first`)
+    // The rows at the bottom are on screen now. They are asked before those that were scrolled past.
+    // Rows that have answered move to the last group, so which rows are at the bottom changes by
+    // the second: what is looked at is who is asked next. In the order of scrolling that would be
+    // the fifty rows before these, and of the last fourteen only what a round picks at random.
+    const scrolled = asked.length
+    await eventually(() => asked.length >= scrolled + 16)
+    const next = asked.slice(scrolled, scrolled + 16).filter((ask) => ask.row >= 58)
+    assert.ok(next.length >= 6, `${next.length} of the next sixteen asked were on screen`)
 
     await page.getByRole('button', { name: 'Settings' }).click()
     // Coming back to the app does not start anything either while another screen is showing.
@@ -2305,10 +2306,10 @@ describe('without a relay', { concurrency: 4 }, () => {
     { skip },
     async (t) => {
       const w = await directWorld(t, [])
-      // Four workspaces behind something that takes a second to let a connection through. Two are
-      // asked at a time, so two are always still waiting their turn.
+      // Six workspaces behind something that takes a second to let a connection through. Two are
+      // asked at a time, so when the first has answered two are being asked and two still wait.
       const slow: Direct[] = []
-      for (const label of ['alpha', 'bravo', 'charlie', 'delta'])
+      for (const label of ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot'])
         slow.push(await w.create(label, 1000))
       const { page } = await w.phone()
       await w.pair(page, async () => {
@@ -2328,9 +2329,8 @@ describe('without a relay', { concurrency: 4 }, () => {
         const late = calls().filter((call) => call.closed === undefined || call.closed > at + 500)
         assert.deepEqual(late, [])
       }
-      for (const { label } of slow) await says(page, label, /Online/)
-      const before = calls().length
-      await eventually(() => calls().length > before)
+      await page.locator('li[data-workspace]', { hasText: 'No sessions' }).first().waitFor()
+      assert.ok(calls().some((call) => call.closed === undefined))
       await page.getByRole('button', { name: 'Settings' }).click()
       await quiet(Date.now())
 
@@ -2360,10 +2360,14 @@ describe('without a relay', { concurrency: 4 }, () => {
       })
       // It answers, and is asked at once what runs in it. That takes 1.2 s like every connection
       // to it. Most of that time has passed when somebody opens it.
+      // First it is found, and asked for a newer list. Those connections are over when the list
+      // says that it is up to date, and the one still open after that is the question.
       await says(page, 'alpha', /Online/)
-      const asked = a.calls.length
-      await eventually(() => a.calls.length > asked)
-      await settle(700)
+      await upToDate(page)
+      await eventually(() => {
+        const open = a.calls.filter((call) => call.closed === undefined)
+        return open.length === 1 && Date.now() - open[0].at >= 700
+      })
       const tapped = Date.now()
       await page.getByRole('button', { name: 'Open alpha' }).click()
       await page.getByText('Nothing is running here yet.').waitFor()
@@ -2530,6 +2534,99 @@ describe('without a relay', { concurrency: 4 }, () => {
       await settle(1500)
       await page.getByRole('heading', { name: 'Connect to another computer?' }).waitFor()
       assert.equal(await page.getByRole('heading', { name: 'alpha' }).count(), 0)
+    }
+  )
+  test(
+    'a workspace reached only through a relay is not called online after it has stopped',
+    { skip },
+    async (t) => {
+      const w = await world(t, { hosts: ['checkout-api', 'billing-worker'] })
+      const [a] = w.hosts
+      // The second one never starts, and at its own address something turns the phone away. So
+      // soon after pairing that reads as getting ready, and has the list ask again every few
+      // seconds without anybody tapping Refresh.
+      const other = await impostor(t)
+      other.say.hello = 'revoked'
+      const { page } = await w.phone()
+      await w.pair(page, async (r) => {
+        const s = await w.snapshot(r, w.hosts, {
+          change: (row) => (row.label === 'billing-worker' ? { ...row, direct: [other.url] } : row)
+        })
+        await deliver(a.guest, a.target, s)
+        return s
+      })
+      // It is there at the relay, and has itself said what runs in it.
+      await says(page, 'checkout-api', /No sessions/)
+      await says(page, 'billing-worker', /Getting ready/)
+      await w.run(a, 'stop')
+      // The next look does not find it. What it said before that look does not count any more.
+      await says(page, 'checkout-api', unreachable)
+      assert.equal(await page.getByRole('button', { name: 'Open checkout-api' }).count(), 0)
+      await explains(page, 'checkout-api', "Can't reach it right now")
+    }
+  )
+
+  test(
+    'the rows of the start sheet stay where they are while answers arrive',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['alpha'])
+      const [a] = w.hosts
+      // A dozen more than fit: eleven that drop the connection after a second, one after another,
+      // and a last one that says nothing for longer than this test looks.
+      const rows: Row[] = []
+      const sleeper = async (label: string, url: string): Promise<Row> => ({
+        ...targetOf(100 + rows.length),
+        label,
+        provider: 'luxor',
+        origin: 'cli',
+        node: (await actor()).me.key,
+        direct: [url],
+        observed: { value: 'paused', source: 'provider', at: Date.now() - 3_600_000 },
+        capabilities: { attach: true, wake: false, idle: 'provider-deadline' }
+      })
+      for (let i = 0; i < 11; i++) {
+        const server = createServer((socket) => {
+          socket.on('error', () => {})
+          setTimeout(() => socket.destroy(), 1000)
+        }).listen(0, '127.0.0.1')
+        await once(server, 'listening')
+        t.after(() => server.close())
+        const { port } = server.address() as AddressInfo
+        rows.push(
+          await sleeper(`sleeper-${String(i).padStart(2, '0')}`, `http://127.0.0.1:${port}/`)
+        )
+      }
+      rows.push(await sleeper('quiet-one', await silence(t)))
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1, { rows })
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      await says(page, 'alpha', online)
+      const sheet = page.getByRole('dialog')
+      const list = sheet.getByRole('radiogroup')
+      const row = (label: string) => sheet.locator('label', { hasText: label })
+      // Everything is asked afresh, as when the phone is picked up again, with the sheet open and
+      // scrolled to its end.
+      await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')))
+      await page.getByRole('button', { name: 'Start something new' }).click()
+      await row('quiet-one').waitFor()
+      // Measured where the sheet comes to rest, not on its way there.
+      await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)).then())
+      await list.evaluate((choices) => choices.scrollTo(0, choices.scrollHeight))
+      const scrolled = await list.evaluate((choices) => choices.scrollTop)
+      assert.ok(scrolled > 0)
+      const box = (await row('quiet-one').boundingBox())!
+      // Answers have arrived, and rows above have changed what they say.
+      await eventually(async () => /Paused/.test(await row('sleeper-00').innerText()))
+      assert.equal(await list.evaluate((choices) => choices.scrollTop), scrolled)
+      // A finger that was on its way to the last row lands on the last row.
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+      await sheet.getByText('Waiting for quiet-one to answer…').waitFor()
+      assert.equal(await sheet.getByRole('radio', { name: /quiet-one/ }).isChecked(), true)
+      assert.equal(await sheet.getByRole('radio', { checked: true }).count(), 1)
     }
   )
 })

@@ -1010,9 +1010,15 @@ function list(from?: Row) {
       clearTimeout(settle)
       standDown()
     })
-    // Whatever was known is from before the list was left. Every workspace on screen is asked again.
+    // Whatever was known is from before the list was left. Every workspace on screen is asked
+    // again: by the round that is due anyway after a longer absence, and otherwise now. Not by
+    // both, which would connect to each of them twice.
     surveyed.clear()
-    current()
+    const due = freshness !== 'offline' && !gettingReady() && Date.now() >= lookedAt + lookEveryMs
+    if (due && !refreshing && !blocked) {
+      render()
+      void refresh()
+    } else current()
     // Back to where the list was, and onto the row that was opened.
     if (from) {
       scrollTo(0, listAt)
@@ -1166,28 +1172,34 @@ function starter() {
     .find((row) => row && usable(row))
   let chosen = last ?? (first.length === 1 && usable(first[0]) ? first[0] : undefined)
   let lost: string | undefined
-  let shown: string | undefined
-  const draw = () => {
-    if (!opened.open) return
-    const rows = may()
-    const now = chosen && rows.find((row) => sameTarget(row, chosen!))
-    if (chosen && !(now && usable(now))) {
-      lost = chosen.label
-      chosen = undefined
-    } else chosen = now
-    const key = JSON.stringify([rows.map((row) => [life(row), row.label, facts(row).short]), lost])
-    if (key === shown) return
-    shown = key
-    const note = h('p', { class: 'small', attrs: { role: 'status' } })
-    const starts = startNew((kind) => {
-      if (chosen && facts(chosen).state === 'online') workspace(chosen, { start: kind })
-    })
-    // What can be done follows the choice without drawing the sheet again under a finger.
-    const follow = () => {
-      const state = chosen && facts(chosen).state
-      for (const start of starts.querySelectorAll('button'))
-        start.ariaDisabled = String(state !== 'online')
-      note.textContent = chosen
+  let rows: Row[] = []
+  const choices = h('div', {
+    class: 'choices',
+    attrs: { role: 'radiogroup', 'aria-label': 'Workspace' }
+  })
+  const note = h('p', { class: 'small', attrs: { role: 'status' } })
+  const starts = startNew((kind) => {
+    if (chosen && facts(chosen).state === 'online') workspace(chosen, { start: kind })
+  })
+  const retry = h(
+    'div',
+    { class: 'items' },
+    item(
+      'Try again',
+      () => {
+        closeSheet()
+        startOver()
+      },
+      icon('refresh')
+    )
+  )
+  // What can be done follows the choice.
+  const follow = () => {
+    const state = chosen && facts(chosen).state
+    for (const start of starts.querySelectorAll('button'))
+      change(start, { off: state !== 'online' })
+    change(note, {
+      text: chosen
         ? state === 'online'
           ? ''
           : `Waiting for ${chosen.label} to answer…`
@@ -1198,58 +1210,69 @@ function starter() {
             : rows.length
               ? 'No workspace answers right now.'
               : 'Nothing can be opened from this phone right now.'
-      note.hidden = !note.textContent
+    })
+    change(note, { hidden: !note.textContent })
+  }
+  // One row for each workspace, made once and then changed only where something differs. Answers
+  // arrive while a finger is on its way to a row, and the row has to be where it was.
+  const views = new Map<string, ReturnType<typeof choice>>()
+  const choice = () => {
+    let row: Row
+    const input = h('input', { type: 'radio', attrs: { name: 'where' } })
+    input.addEventListener('change', () => {
+      chosen = row
+      lost = undefined
+      follow()
+    })
+    const name = h('span')
+    const value = h('span', { class: 'value' })
+    const element = h('label', { class: 'choice' }, input, name, value)
+    return {
+      element,
+      update(next: Row) {
+        row = next
+        const { state, short } = facts(row)
+        const picked = chosen !== undefined && sameTarget(row, chosen)
+        if (input.checked !== picked) input.checked = picked
+        if (input.disabled === usable(row)) input.disabled = !usable(row)
+        change(element, { class: usable(row) ? 'choice' : 'choice off' })
+        change(name, { text: row.label })
+        change(value, { text: state === 'online' ? providers[row.provider] : short })
+      }
     }
+  }
+  const draw = () => {
+    if (!opened.open) return
+    rows = may()
+    const now = chosen && rows.find((row) => sameTarget(row, chosen!))
+    if (chosen && !(now && usable(now))) {
+      lost = chosen.label
+      chosen = undefined
+    } else chosen = now
+    const kept = new Set(rows.map(life))
+    for (const [id, view] of views)
+      if (!kept.has(id)) {
+        view.element.remove()
+        views.delete(id)
+      }
+    rows.forEach((row, index) => {
+      let view = views.get(life(row))
+      if (!view) views.set(life(row), (view = choice()))
+      view.update(row)
+      if (choices.children[index] !== view.element)
+        place(choices, view.element, choices.children[index] ?? null)
+    })
+    change(choices, { hidden: !rows.length })
+    change(starts, { hidden: !rows.some(usable) })
+    change(retry, { hidden: rows.some(usable) })
     follow()
-    opened.fill(
-      rows.length > 0 &&
-        h(
-          'div',
-          { class: 'choices', attrs: { role: 'radiogroup', 'aria-label': 'Workspace' } },
-          ...rows.map((row) => {
-            const { state, short } = facts(row)
-            const input = h('input', {
-              type: 'radio',
-              attrs: {
-                name: 'where',
-                checked: chosen !== undefined && sameTarget(row, chosen),
-                disabled: !usable(row)
-              }
-            })
-            input.addEventListener('change', () => {
-              chosen = row
-              lost = undefined
-              follow()
-            })
-            return h(
-              'label',
-              { class: usable(row) ? 'choice' : 'choice off' },
-              input,
-              h('span', {}, row.label),
-              h('span', { class: 'value' }, state === 'online' ? providers[row.provider] : short)
-            )
-          })
-        ),
-      note,
-      rows.some(usable)
-        ? starts
-        : h(
-            'div',
-            { class: 'items' },
-            item(
-              'Try again',
-              () => {
-                closeSheet()
-                startOver()
-              },
-              icon('refresh')
-            )
-          )
-    )
   }
   redraw = draw
   onOptions(draw, leave.signal)
   draw()
+  // Filled once. From here on only what differs is changed, so nothing moves under a finger and
+  // a long list stays where it was scrolled to.
+  opened.fill(choices, note, starts, retry)
 }
 function listMenu() {
   living('Workspaces', () => ({

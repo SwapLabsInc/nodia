@@ -19,7 +19,7 @@ addEventListener(
   },
   true
 )
-const settleMs = 350
+const settleMs = 250
 // What was pressed to open a sheet: the control under the finger that has just come up, or without
 // a finger the control that has the focus. Not every browser moves the focus to a button on a tap.
 function pressed(focused: HTMLElement | null) {
@@ -46,40 +46,54 @@ export function sheet(title: string, ...parts: Part[]) {
   const heading = h('h2', { attrs: { id, tabindex: '-1' } }, title)
   const body = h('div', { class: 'sheet-body' }, ...parts)
   const inner = h('div', { class: 'sheet-in' }, h('div', { class: 'grab' }), heading, body)
-  // A second tap of the finger that opened the sheet would land on whatever the sheet put there.
-  // So the sheet takes no tap until that finger is up and a moment has passed. While it is
-  // `opening` the style sheet lets no pointer through to it.
-  const dialog = h('dialog', { class: 'sheet opening', attrs: { 'aria-labelledby': id } }, inner)
-  const settle = () => setTimeout(() => dialog.classList.remove('opening'), settleMs)
-  if (down)
-    for (const up of ['pointerup', 'pointercancel'])
-      addEventListener(up, () => dialog.classList.contains('opening') && settle(), {
-        capture: true,
-        once: true
-      })
-  else settle()
+  const dialog = h('dialog', { class: 'sheet', attrs: { 'aria-labelledby': id } }, inner)
+  // A second tap of the finger that opened the sheet would land on whatever the sheet put under
+  // it. So that spot, and only that spot, takes no tap until the finger is up and a moment has
+  // passed: something that is in the way there for so long. Everything else answers at once.
+  if (opener?.width) {
+    const guard = h('div', { class: 'guard', attrs: { 'aria-hidden': 'true' } })
+    for (const side of ['left', 'top', 'width', 'height'] as const)
+      guard.style.setProperty(side, opener[side] + 'px')
+    dialog.append(guard)
+    const settle = () => setTimeout(() => guard.remove(), settleMs)
+    if (down)
+      for (const up of ['pointerup', 'pointercancel'])
+        addEventListener(up, () => guard.isConnected && settle(), { capture: true, once: true })
+    else settle()
+  }
   // What cannot be undone never lies where the control that opened the sheet is: a slow second tap
-  // there must not reach it either. The sheet stands on the bottom edge, so room under its content
-  // lifts all of it.
+  // there must not reach it either. It goes to the far end of its row, or failing that to the top
+  // of the sheet. Only when neither clears the spot is the whole sheet lifted over it.
+  const finals = () => [...body.querySelectorAll<HTMLElement>('[data-final]')]
+  const clear = () => {
+    // The sheet slides in, and is measured where it comes to rest.
+    const sliding = inner.getBoundingClientRect().bottom - dialog.getBoundingClientRect().bottom
+    const under = finals()
+      .map((final) => final.getBoundingClientRect())
+      .filter(
+        (final) =>
+          final.width > 0 &&
+          final.left < opener!.right &&
+          final.right > opener!.left &&
+          final.top - sliding < opener!.bottom &&
+          final.bottom - sliding > opener!.top
+      )
+    return under.length ? Math.max(...under.map((final) => final.bottom - sliding)) : undefined
+  }
   const apart = () => {
+    for (const moved of body.querySelectorAll('.far, .first'))
+      moved.classList.remove('far', 'first')
     inner.style.removeProperty('--lift')
-    if (!opener?.width) return
-    let lift = 0
-    for (let pass = 0; pass < 3; pass++) {
-      const under = [...body.querySelectorAll('[data-final]')]
-        .map((final) => final.getBoundingClientRect())
-        .filter(
-          (final) =>
-            final.width > 0 &&
-            final.left < opener.right &&
-            final.right > opener.left &&
-            final.top < opener.bottom &&
-            final.bottom > opener.top
-        )
-      if (!under.length) break
-      lift += Math.max(...under.map((final) => final.bottom)) - opener.top + 8
-      inner.style.setProperty('--lift', lift + 'px')
+    if (!opener?.width || clear() === undefined) return
+    const rows = new Set(finals().map((final) => final.parentElement!))
+    for (const row of rows) row.classList.add('far')
+    if (clear() === undefined) return
+    for (const row of rows) {
+      row.classList.remove('far')
+      ;[...body.children].find((part) => part.contains(row))?.classList.add('first')
     }
+    const lowest = clear()
+    if (lowest !== undefined) inner.style.setProperty('--lift', lowest - opener.top + 8 + 'px')
   }
   // Only the dimmed area outside is the dialog element itself.
   dialog.addEventListener('click', (event) => event.target === dialog && dialog.close())

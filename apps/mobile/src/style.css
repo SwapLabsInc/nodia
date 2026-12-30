@@ -161,12 +161,15 @@ input[type='text'], input[type='search'] {
 .add { width: calc(var(--tap) + 0.75rem); height: calc(var(--tap) + 0.75rem); background: var(--accent); color: var(--on-accent); }
 .add:active { background: var(--accent); opacity: 0.85; }
 
-/* Sheets rise from the bottom for every small decision. */
-.sheet { margin: auto auto 0; width: 100%; max-width: 36rem; max-height: 88dvh; padding: 0; border: 0; border-radius: 1.25rem 1.25rem 0 0; background: var(--raised); color: var(--text); overscroll-behavior: contain; }
+/* Sheets rise from the bottom for every small decision. The dialog is where the sheet comes to rest.
+   What is drawn, and what slides, is the panel inside it. */
+.sheet { margin: auto auto 0; width: 100%; max-width: 36rem; max-height: 88dvh; padding: 0; border: 0; background: none; color: var(--text); overscroll-behavior: contain; }
 .sheet::backdrop { background: rgb(0 0 0 / 0.45); }
-/* Until the finger that opened it is up and a moment has passed, a sheet takes no tap. */
-.sheet.opening { pointer-events: none; }
-.sheet-in { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.5rem 1rem calc(env(safe-area-inset-bottom) + 1rem + var(--lift, 0px)); }
+.sheet-in { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.5rem 1rem calc(env(safe-area-inset-bottom) + 1rem + var(--lift, 0px)); border-radius: 1.25rem 1.25rem 0 0; background: var(--raised); }
+/* In the way of a second tap, for a moment, where the finger that opened the sheet was. */
+.guard { position: fixed; z-index: 1; }
+.far > [data-final] { order: 1; margin-left: auto; }
+.sheet-body > .first { order: -1; }
 .sheet h2 { font-size: 1.0625rem; }
 .sheet-body { display: flex; flex-direction: column; gap: 0.5rem; }
 .grab { align-self: center; width: 2.25rem; height: 0.25rem; margin-bottom: 0.25rem; border-radius: 999px; background: var(--line); }
@@ -243,6 +246,6 @@ dd { overflow-wrap: anywhere; }
   .button, .key, .tap, .row, .item { transition: background-color 120ms ease-out, opacity 120ms ease-out; }
   .fold .icon { transition: rotate 120ms ease-out; }
   input[role='switch']::before { transition: translate 120ms ease-out; }
-  .sheet[open] { animation: rise 160ms ease-out; }
+  .sheet[open] .sheet-in { animation: rise 160ms ease-out; }
   @keyframes rise { from { translate: 0 1.5rem; opacity: 0; } }
 }
