@@ -147,6 +147,8 @@ export class Network {
   // What happened at each workspace's own address, the last time somebody looked.
   private own = new Map<string, Reach>()
   private looked = new Map<string, number>()
+  // When each workspace last answered, and whether at an address of its own. Only for showing.
+  private heard = new Map<string, { at: number; own: boolean }>()
   private round = 0
   private waiting: { node: string; ways: string[] }[] = []
   private looking = 0
@@ -209,6 +211,9 @@ export class Network {
     this.looked.clear()
   }
 
+  answered(row: Row) {
+    return row.node ? this.heard.get(row.node) : undefined
+  }
   // Undefined while nobody has looked yet. That is different from having looked and found nothing.
   reach(row: Row): Reach | undefined {
     if (!row.node) return 'silent'
@@ -274,6 +279,7 @@ export class Network {
         if (typeof found !== 'string') found.link.close()
         if (!stop.aborted) {
           this.own.set(node, typeof found === 'string' ? found : 'online')
+          if (typeof found !== 'string') this.heard.set(node, { at: Date.now(), own: true })
           this.onchange?.()
         }
         this.lookNext()
@@ -391,11 +397,14 @@ export class Network {
       relays--
       if (stop.aborted || round !== this.round || (!hosts && relays)) return
       this.atRelay = new Set(listed)
+      for (const peer of listed)
+        if (this.own.get(peer) !== 'online') this.heard.set(peer, { at: Date.now(), own: false })
       this.onchange?.()
     }
     const seen = (node: string, reach: Reach) => {
       if (stop.aborted) return
       this.own.set(node, reach)
+      if (reach === 'online') this.heard.set(node, { at: Date.now(), own: true })
       this.onchange?.()
     }
     await Promise.all(

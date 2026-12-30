@@ -29,6 +29,16 @@ export const button = (label: string, run: () => void, kind = '', attrs: Props['
   element.addEventListener('click', () => element.ariaDisabled !== 'true' && run())
   return element
 }
+// A button that shows a picture and is named for those who cannot see it.
+export const press = (label: string, picture: Node, run: () => void, kind = '') => {
+  const element = h(
+    'button',
+    { class: ('tap ' + kind).trim(), attrs: { 'aria-label': label } },
+    picture
+  )
+  element.addEventListener('click', () => element.ariaDisabled !== 'true' && run())
+  return element
+}
 // Changes an element only where it differs. Whatever is focused or under a finger stays as it is.
 export function change(
   element: HTMLElement,
