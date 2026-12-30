@@ -44,6 +44,8 @@ const root = join(homedir(), '.nodia')
 // How long a VM that was started can take to show at the hub and the provider. Until then a look
 // that finds nothing has not found out anything.
 const settleMs = 5 * 60_000
+// How long a create that was told to stop is left alone to take back what it began.
+const stopMs = 30_000
 const minutes = (ms: number) => (ms > 60_000 ? Math.ceil(ms / 60_000) + ' minutes' : 'a minute')
 const usage = `${standaloneUsage}
 
@@ -273,9 +275,20 @@ async function instance(
       checkRemote(restore?.project ?? process.cwd())
       await hub.doctor()
       const abort = new AbortController()
-      const cancel = () => abort.abort()
-      process.once('SIGTERM', cancel)
-      process.once('SIGINT', cancel)
+      // The first signal cancels, and what follows is the cancelling: taking back a job, or a VM
+      // that was started all the same. Whoever stops a whole group of processes reaches this one
+      // more than once, and a later signal must not cut that short. It is ignored for a while,
+      // and after that ends the process as it always would.
+      const cancel = () => {
+        if (abort.signal.aborted) return
+        abort.abort()
+        setTimeout(() => {
+          process.off('SIGTERM', cancel)
+          process.off('SIGINT', cancel)
+        }, stopMs).unref()
+      }
+      process.on('SIGTERM', cancel)
+      process.on('SIGINT', cancel)
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(10 * 60 * 1000)])
       let fast: Launch | 1 | undefined
       if (!restore) {

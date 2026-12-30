@@ -113,8 +113,9 @@ async function run(cli: string) {
     }
   }
   const stop = new AbortController()
-  process.once('SIGTERM', () => stop.abort())
-  process.once('SIGINT', () => stop.abort())
+  // A group that is stopped is signalled more than once. Each time means the same.
+  process.on('SIGTERM', () => stop.abort())
+  process.on('SIGINT', () => stop.abort())
   // The request runs in a process of its own. What that one prints is read here and never passed
   // on, except for progress, which the client lets through only when it is a plain sentence.
   const result = await nodeClient(cli, {
