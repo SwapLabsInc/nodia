@@ -8,7 +8,7 @@ import { connectRelay, type RelayOptions } from '../../src/access/protocol/relay
 import { AccessFault } from '../../src/access/protocol/schema'
 import { sign } from '../../src/access/protocol/signed'
 import { startRelay } from '../../src/access/relay/server'
-import { socketTo } from './guest'
+import { eventually, socketTo } from './guest'
 import { actor, network } from './network'
 
 const app = 'https://app.example'
@@ -371,16 +371,18 @@ test('a host that reconnects does not make the relay forget who was revoked', as
 async function embedded(t: { after: (f: () => unknown) => void }) {
   const net = await network([])
   const host = await actor()
+  let ahead = 0
   const relay = await startRelay({
     origins: [app],
+    now: () => Date.now() + ahead,
     only: { host: host.me.key, owner: net.owner.me.key, route: () => net.route }
   })
   t.after(() => relay.close())
-  return { net, relay }
+  return { net, relay, later: (ms: number) => void (ahead += ms) }
 }
 
 test("a workspace's own relay holds two pairing mailboxes on the owner's word, and only while it lasts", async (t) => {
-  const { net, relay } = await embedded(t)
+  const { net, relay, later } = await embedded(t)
   const links: { close: () => void }[] = []
   t.after(() => links.forEach((l) => l.close()))
   const join = async (options: RelayOptions) => {
@@ -389,14 +391,14 @@ test("a workspace's own relay holds two pairing mailboxes on the owner's word, a
     return link
   }
   // Whoever pairs brings a key and a route of its own making, and a pass from `by`.
-  async function lodging(lifeMs = 60_000, by = net.owner) {
+  async function lodging(lifeMs = 600_000, by = net.owner) {
     const [who, signer] = await Promise.all([actor(), actor()])
     const mailbox = 'mb-' + toBase64(random(16))
     const issued = {
       route: await routeId(signer.me.key),
       peer: who.me.key,
       issuedAt: Date.now(),
-      expiresAt: Date.now() + 60_000
+      expiresAt: Date.now() + 600_000
     }
     return {
       url: url(relay),
@@ -412,7 +414,7 @@ test("a workspace's own relay holds two pairing mailboxes on the owner's word, a
   }
   const closing = (link: { onclose?: (reason: string) => void }) =>
     new Promise<string>((resolve) => (link.onclose = resolve))
-  const short = await lodging(1500)
+  const short = await lodging(30_000)
   const brief = closing(await join(short))
   const steady = await lodging()
   const first = await join(steady)
@@ -431,6 +433,7 @@ test("a workspace's own relay holds two pairing mailboxes on the owner's word, a
   assert.equal(await oldest, 'replaced')
 
   // The mailbox goes when the pass ends, although its ticket would have lasted, and makes room.
+  later(31_000)
   assert.equal(await brief, 'expired')
   await assert.rejects(connectRelay({ ...waiting, mailbox: short.mailbox }), code('unavailable'))
   await join(await lodging())
@@ -440,7 +443,7 @@ test("a workspace's own relay holds two pairing mailboxes on the owner's word, a
   t.after(() => anywhere.close())
   const stranger = await actor()
   for (let i = 0; i < 3; i++)
-    await join({ ...(await lodging(60_000, stranger)), url: url(anywhere) })
+    await join({ ...(await lodging(600_000, stranger)), url: url(anywhere) })
 })
 
 test("a crowd at a workspace's own relay makes room among itself, not by pushing out a visitor from elsewhere", async (t) => {
@@ -455,26 +458,20 @@ test("a crowd at a workspace's own relay makes room among itself, not by pushing
       ws.on('message', () => resolve(ws))
     })
   const still = (list: ReturnType<typeof socketTo>[]) => list.map((ws) => ws.readyState === ws.OPEN)
-  const settled = () => new Promise((resolve) => setTimeout(resolve, 100))
+  // The first `gone` of them have had to go, and nobody else.
+  const leaves = (list: ReturnType<typeof socketTo>[], gone: number) =>
+    eventually(() => still(list).join() === list.map((_, i) => i >= gone).join())
 
   // Told nothing about its visitors, it lets the one that has waited longest go.
   const { relay: bare } = await embedded(t)
   const unknown: ReturnType<typeof socketTo>[] = []
   for (let i = 0; i < 33; i++) unknown.push(await visit(bare))
-  await settled()
-  assert.deepEqual(
-    still(unknown),
-    unknown.map((_, i) => i > 0)
-  )
+  await leaves(unknown, 1)
   // What a proxy says about them is enough to keep the one who came first, and alone.
   const { relay } = await embedded(t)
   const lone = await visit(relay, '203.0.113.7')
   const crowd: ReturnType<typeof socketTo>[] = []
   for (let i = 0; i < 40; i++) crowd.push(await visit(relay, '198.51.100.9'))
-  await settled()
+  await leaves(crowd, 9)
   assert.deepEqual(still([lone]), [true])
-  assert.deepEqual(
-    still(crowd),
-    crowd.map((_, i) => i >= 9)
-  )
 })

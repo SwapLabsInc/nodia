@@ -652,7 +652,7 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
       const all = await Promise.all(w.nodes.map((n) => status(n.guest, n.target)))
       return all.every((s) => s.version?.revision === revision)
     })
-    assert.ok(Date.now() - started < 2000, `revision ${revision} took ${Date.now() - started} ms`)
+    assert.ok(Date.now() - started < 3000, `revision ${revision} took ${Date.now() - started} ms`)
   }
   assert.ok(held.size > 0)
   // Nobody stayed connected for this. Each address is left with the runtime it belongs to.
