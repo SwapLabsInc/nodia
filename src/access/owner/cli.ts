@@ -252,10 +252,14 @@ async function manage(args: string[]) {
       if (configured()) {
         // First every phone is revoked, and every workspace that can be reached hears of it. What
         // follows can fail half way or leave something behind, and then no phone uses it.
+        let unheard = 0
         try {
-          const paired = read().devices
-          for (const { key } of paired) await revoke(key)
-          if (paired.length) await sync({ force: true })
+          const { devices, nodes } = read()
+          if (devices.length) {
+            unheard = nodes.length
+            for (const { key } of devices) await revoke(key)
+            unheard = (await sync({ force: true })).replication.pending
+          }
         } catch {
           // Records that cannot be read are what a reset is for.
         }
@@ -267,6 +271,10 @@ async function manage(args: string[]) {
         if (left.length)
           console.log(
             `${left.length} address(es) could not be taken away, because where they are did not answer. They are forgotten now, and a phone that was paired may keep its access there for up to 7 days.`
+          )
+        if (unheard)
+          console.log(
+            `${unheard} workspace(s) have not heard that the phones are revoked. A phone that was paired may keep its access there for up to 7 days.`
           )
       } else await erase()
       return console.log('Phone access was reset. Run nodia pair.')

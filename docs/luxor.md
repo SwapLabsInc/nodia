@@ -200,10 +200,14 @@ workspace checkpoint takes precedence over these optimizations.
 
 **While this computer is on**, a client such as Orca reports activity every 30 seconds. User input or
 an active chat keeps a VM running for another 15 minutes, even across the four-hour limit. A build in
-the VM, or a program that `nodia agent` started and that has not ended, renews the idle time up to that
-limit. After 15 idle minutes the VM is paused, with a warning two
+the VM renews the idle time up to that limit. After 15 idle minutes the VM is paused, with a warning two
 minutes before. Explicit extension adds four hours. A resume or reconnect by hand starts a new window.
 An SSH connection alone does not renew it. This holds whether or not the local AgentBox hub answers.
+
+With [phone access](access.md), terminals that a phone or `nodia agent` started count as well. Typing, and
+Claude while it reports work, are worth 15 minutes each time, across the limit too. Claude in one step that
+takes longer, and a command after `nodia agent --`, count like a build. Codex does not say when it works, so
+without typing or a chat in Orca its VM is paused after 15 minutes.
 
 **Once this computer is gone**, asleep or closed, nobody decides any more, and the provider pauses the VM
 at its own deadline: 4 hours after the last check, or the time you choose.

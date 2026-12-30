@@ -213,8 +213,8 @@ async function updateLease(
     // long past while an agent or somebody on a phone is still at work there.
     if (until - now <= 180000) {
       // A build defers the idle deadline and never the limit, and so does whatever else is busy
-      // there. Both questions are put at once. A build that cannot be asked about is reported while there is time to ask again, and after
-      // that it defers nothing.
+      // there. Both questions are put at once. A build that cannot be asked about is reported while
+      // there is time to ask again, and after that it defers nothing.
       const idle = previous.limitAt > until && previous.limitAt > now
       const [{ at: seen, busy }, built] = await Promise.all([
         seenAt(session, dir, vm),

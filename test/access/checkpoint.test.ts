@@ -465,13 +465,27 @@ if (process.env.NODIA_STANDIN_CLOUD) {
       [made.instanceId, made.previousInstance, made.started],
       ['box4.sb4', 'box1.sb1', true]
     )
+    // The run that made it may have ended before the registry heard: a repeat puts that right.
+    const demo = join(registry, 'demo.json')
+    const entry = JSON.parse(readFileSync(demo, 'utf8'))
+    writeFileSync(
+      demo,
+      JSON.stringify({
+        ...entry,
+        state: 'paused',
+        target: { ...entry.target, instance: 'box1.sb1' }
+      })
+    )
     const repeated = await restore(one)
     assert.equal(repeated.code, 0)
     assert.deepEqual(repeated.json(), { ...made, started: false })
+    assert.deepEqual(JSON.parse(readFileSync(demo, 'utf8')), { ...entry, state: 'running' })
     // The same words still mean the same VM after it sat idle and was paused.
     w.boxes.find((b) => b.id === 'box4')!.state = 'PAUSED'
     w.publish()
+    writeFileSync(demo, JSON.stringify({ ...entry, state: 'paused' }))
     assert.deepEqual((await restore(one)).json(), repeated.json())
+    assert.equal(JSON.parse(readFileSync(demo, 'utf8')).state, 'paused')
     assert.equal(attempts(), 5)
 
     // Only --again asks for another VM from the same checkpoint.
