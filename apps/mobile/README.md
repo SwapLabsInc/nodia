@@ -22,10 +22,12 @@ address, and to a relay only when you run one.
   the list. With none or several there is a screen to choose or start one.
 - **The round button** starts a shell, Claude or Codex in a workspace that answers. The one opened
   last is chosen to begin with. After that only you change the choice: answers arriving in another
-  order do not. When the chosen workspace stops answering, the sheet says so and chooses nothing.
-- **Sheets** take no tap for a third of a second after they open, so a double tap never reaches
-  what a sheet puts under the finger. Disconnect and the buttons that start something are also
-  kept away from where the button that opened the sheet is.
+  order do not, and the rows stay where they are while they arrive. When the chosen workspace
+  stops answering, the sheet says so and chooses nothing.
+- **Sheets.** For a quarter of a second after a sheet opens, the spot where the finger was takes
+  no tap, so a double tap never reaches what the sheet put there. The rest of the sheet answers
+  at once. Disconnect and the buttons that start something are also kept away from where the
+  button that opened the sheet is: at the far end of their row, or at the top of the sheet.
 - **A terminal** has two rows of keys. Ctrl, Shift and Alt stay down for the next key. Arrows repeat
   while held. Holding the keyboard key, or More keys in the menu, shows the rest: Home, End, PgUp,
   PgDn, ^C, ^D, ^Z, ^L and a few characters. Resting a finger on the output selects the word under
@@ -137,6 +139,9 @@ allowed. Inline scripts, `eval` and style attributes are not.
   list names. Anything else that answers, at the owner's well-known address for instance, counts only
   if it brings a list that the owner signed and that is newer than the one on the phone.
 - A row with several addresses is usable as soon as one of them works.
+- A workspace that let the phone in counts as online until the next look, and no longer. One that
+  is reached only through a relay and has stopped is "Not reachable" after the look that no longer
+  finds it there.
 - An address ending in `.ts.net` answers only while Tailscale is connected on the phone. When such a
   workspace does not answer, its menu says "Check that Tailscale is on". The app cannot know whether
   it is.
