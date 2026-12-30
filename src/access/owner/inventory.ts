@@ -156,7 +156,9 @@ export async function discover(
       const { workspaceId: workspace, instanceId } = vm
       const known = candidates.get(workspace)
       const instance = instanceId && ['luxor', instanceId].join('\0')
-      const named = state.labels[workspace] ?? known?.label ?? 'Workspace ' + workspace.slice(-6)
+      // The name kept beside the machine is renewed at every resume, so it is the newest one.
+      const named =
+        vm.label ?? state.labels[workspace] ?? known?.label ?? 'Workspace ' + workspace.slice(-6)
       // The machine a restore replaced is still listed. It is not this workspace any more.
       if (instance && !vm.current && known?.instance !== instance) continue
       if (!instance || !vm.current) {

@@ -33,8 +33,15 @@ test('one machine known twice is one workspace, and a cloud listing alone adds n
   portable('half', 'c', { provider: 'ssh', host: 'h' }, 'creating')
   // One local record of an Orca machine is what allows the fleet to be asked at all.
   mkdirSync(join(home, '.nodia', 'nodia-' + 'd'.repeat(24)), { recursive: true })
-  const vm = (c: string, instanceId: string | undefined, state: string, current = true) =>
+  const vm = (
+    c: string,
+    instanceId: string | undefined,
+    state: string,
+    current = true,
+    label?: string
+  ) =>
     ({
+      label,
       workspaceId: id(c),
       instanceId,
       state,
@@ -45,7 +52,7 @@ test('one machine known twice is one workspace, and a cloud listing alone adds n
   const fleet = async () => ({
     machines: [
       vm('a', 'box1.sb1', 'RUNNING'),
-      vm('d', 'box4.sb4', 'PAUSED'),
+      vm('d', 'box4.sb4', 'PAUSED', true, 'Renamed since'),
       vm('e', undefined, 'RUNNING', false),
       vm('d', 'box3.sb3', 'PAUSED', false)
     ]
@@ -69,7 +76,8 @@ test('one machine known twice is one workspace, and a cloud listing alone adds n
     ['box', 'running', 'registry', 'cli'],
     // The provider's reading replaces the registry's older one.
     ['cloud', 'running', 'provider', 'cli'],
-    ['My feature', 'paused', 'provider', 'orca']
+    // The name beside the machine is newer than the one it was paired under.
+    ['Renamed since', 'paused', 'provider', 'orca']
   ])
   assert.deepEqual(
     found.excluded.map((e) => e.workspace),
