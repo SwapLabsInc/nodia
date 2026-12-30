@@ -84,7 +84,7 @@ test('a snapshot opens only for its reader and refuses tampering, rollback and f
 
 test('membership ends at revocation, at the device limit and at the offline window', async () => {
   const net = await network([])
-  const [phone, short, gone] = await Promise.all([actor(), actor(), actor()])
+  const [phone, short, gone, other] = await Promise.all([actor(), actor(), actor(), actor()])
   const now = Date.now()
   const { manifest } = await verifySnapshot(
     await net.snapshot(1, {
@@ -98,7 +98,7 @@ test('membership ends at revocation, at the device limit and at the offline wind
   assert.throws(() => memberOf(manifest, short.me.key, now + 1000), code('expired'))
   assert.throws(() => memberOf(manifest, gone.me.key, now), code('revoked'))
   assert.throws(() => memberOf(manifest, phone.me.key, now + day), code('expired'))
-  assert.throws(() => memberOf(manifest, gone.me.key.slice(0, -1) + 'A', now), code('unauthorized'))
+  assert.throws(() => memberOf(manifest, other.me.key, now), code('unauthorized'))
 })
 
 test('a signature of one kind is never accepted as another', async () => {
