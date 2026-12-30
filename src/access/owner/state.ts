@@ -17,6 +17,7 @@ import {
 } from '../protocol/keys'
 import { limits } from '../protocol/limits'
 import { key, label, membership, relayUrl, row, target, tombstone } from '../protocol/schema'
+import { host } from '../../workspaces/schema'
 import { durable } from '../local/files'
 
 export const root = join(homedir(), '.nodia', 'access')
@@ -25,6 +26,30 @@ const secretPath = join(root, 'secrets.json')
 const workspace = target.shape.workspace
 const time = z.number().int().positive()
 const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+const port = z.number().int().min(1).max(65535)
+const listen = z.strictObject({ host: z.string().min(1).max(255), port })
+// Part of a host name that nobody can guess, so only who was told the address can find it.
+const slug = z.string().regex(/^[a-z0-9]{20,40}$/)
+
+const instance = z.string().regex(/^[\w-]{1,128}\.[\w-]{1,128}$/)
+
+// What made an address. This much is enough to take it away again, with or without its workspace.
+const exposure = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('luxor'), instance, slug, port }),
+  // Served by Tailscale on the SSH machine that holds the workspace.
+  z.strictObject({ kind: z.literal('machine'), host, port }),
+  // Served by Tailscale on this computer.
+  z.strictObject({ kind: z.literal('here'), port })
+])
+export type Exposure = z.infer<typeof exposure>
+// What a runtime was last told to serve. A change in any of it means installing it again.
+const served = z.strictObject({
+  listen,
+  url: relayUrl,
+  also: z.array(relayUrl).max(4).optional(),
+  origins: z.array(relayUrl).max(8)
+})
+export type Served = z.infer<typeof served>
 
 const device = z.strictObject({
   key,
@@ -45,7 +70,8 @@ const node = z.strictObject({
   // The newest revision this runtime has said is on its disk.
   acknowledged: z.number().int().nonnegative(),
   // Left out of the directory since then, and still to be told.
-  droppedAt: time.optional()
+  droppedAt: time.optional(),
+  direct: served.optional()
 })
 export type Node = z.infer<typeof node>
 const wakePolicy = z.strictObject({
@@ -100,9 +126,58 @@ const state = z.strictObject({
   // Authorities that were removed or replaced and have not yet confirmed that they know it. Until then
   // they may still act, so nobody else gets their leases.
   retiring: z.array(key).max(8),
-  cold: relayUrl.optional()
+  cold: relayUrl.optional(),
+  // Everything below came with addresses that Nodia makes itself. All of it is optional, so that a
+  // file from before is read as it is, and one that uses none of it still suits the older program.
+  //
+  // One address per workspace, written before it is made: a crash can leave a record of an address
+  // that does not exist, never an address without a record.
+  addresses: z
+    .record(
+      workspace,
+      z.strictObject({
+        made: exposure,
+        incarnation: target.shape.incarnation,
+        listen,
+        // Known once it has been made. `since` orders workspaces by when they first had one.
+        url: relayUrl.optional(),
+        since: time
+      })
+    )
+    .optional(),
+  // No longer wanted, and not taken away yet: its machine was paused or did not answer.
+  leaving: z.array(exposure).max(limits.rows).optional(),
+  // One more Luxor address that follows the newest running workspace. `url` is what phones were told,
+  // and is left out whenever it would have to be made anew.
+  home: z
+    .strictObject({
+      slug,
+      instance: instance.optional(),
+      port: port.optional(),
+      url: relayUrl.optional(),
+      // The machine a move to was begun for. Until it has ended well nobody is told this address,
+      // and that machine is not tried a second time.
+      tried: instance.optional()
+    })
+    .optional(),
+  // Invitations that are out. Whoever finds the process of one gone undoes what was set up for it.
+  pairings: z
+    .array(
+      z.strictObject({
+        invitation: z.string().regex(/^iv-[a-f0-9]{32}$/),
+        expiresAt: time,
+        pid: z.number().int().positive(),
+        // The workspace the phone meets this computer in, set up before any phone is paired.
+        workspace: workspace.optional(),
+        // Or the port of a server on this computer that exists for this invitation alone.
+        here: port.optional()
+      })
+    )
+    .max(4)
+    .optional()
 })
 export type State = z.infer<typeof state>
+export type Address = NonNullable<State['addresses']>[string]
 
 const pair = z.strictObject({ sign: z.string(), seal: z.string() })
 const secrets = z.strictObject({
@@ -174,6 +249,37 @@ export function read(): State {
   return value.data
 }
 export const enabled = () => configured() && read().enabled
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+// How long the process of an invitation may outlive it, to answer a phone whose reply got lost.
+export const pairingGraceMs = 2 * 60_000
+// The invitations that are out and whose process is there to look after them. The time limit is
+// for a process number that was given to something else since.
+export const pairingsOf = (state: State, now = Date.now()) =>
+  (state.pairings ?? []).filter((p) => now < p.expiresAt + pairingGraceMs + 60_000 && alive(p.pid))
+export const included = (state: State, workspace: string) =>
+  !state.excluded.includes(workspace) &&
+  (state.include === 'all' ||
+    state.selected.includes(workspace) ||
+    // A phone that is being paired meets this computer there, whatever else it will see.
+    (state.pairings ?? []).some((p) => p.workspace === workspace))
+// Addresses exist for phones: for one that is paired, or for one that is being paired.
+export const phoneAccess = (state: State): 'on' | 'pairing' | 'off' =>
+  state.devices.length ? 'on' : pairingsOf(state).length ? 'pairing' : 'off'
+// Whether anything is left for a pass in the background to do.
+export const unsettled = (state: State) =>
+  state.enabled ||
+  state.nodes.length > 0 ||
+  (state.pairings?.length ?? 0) > 0 ||
+  (state.leaving?.length ?? 0) > 0 ||
+  Object.keys(state.addresses ?? {}).length > 0
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 export async function locked<T>(name: string, task: () => Promise<T>, waitMs = 10_000): Promise<T> {
