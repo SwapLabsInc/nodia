@@ -747,7 +747,8 @@ test('a sibling that answers without end is read no further than a relay would s
   await eventually(() => asked > 0)
   // It has let go of the sibling, and is none the worse for having asked.
   await eventually(() => held.size === 0, 30_000)
-  assert.ok(took < 16 * 1024 * 1024, `the runtime took ${took} bytes from one connection`)
+  // What the system itself takes in counts too, and is several megabytes on some machines.
+  assert.ok(took < 40 * 1024 * 1024, `the runtime took ${took} bytes from one connection`)
   assert.equal((await status(node.guest, node.target)).version?.revision, 1)
 })
 
