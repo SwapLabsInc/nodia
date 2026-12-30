@@ -58,7 +58,7 @@ export async function withSeed(
 export const checkout =
   'tar -xof - && git config core.ignorecase false && git -c core.hooksPath=/dev/null reset -q --hard HEAD'
 
-type Options = { interactive?: boolean; input?: number; timeout?: number }
+export type Options = { interactive?: boolean; input?: number; timeout?: number }
 
 // The raw outcome, for the few callers that have to tell one failure from another.
 export function attempt({ program, args, luxorProxy }: Command, options: Options = {}) {
@@ -103,8 +103,10 @@ export function settled(
   return { code: 0, text: r.stdout.trim() }
 }
 
+// Quotes and backslashes go between the quoted parts, where every shell reads them alike. A word
+// is often quoted twice, and inside quotes a login shell such as fish gives a backslash a meaning.
 export function word(value: string) {
-  return "'" + value.replaceAll("'", "'\\''") + "'"
+  return "'" + value.replace(/['\\]/g, "'\\$&'") + "'"
 }
 
 export function ssh(
