@@ -676,6 +676,11 @@ test('a real owner and a real phone: typed code, then the workspace', { skip }, 
   const shown = (await page.textContent('.digits'))!.replace(' ', '')
   const waiting = await pc.rpc({ method: 'access.pair.status', invitation: again.invitation })
   assert.equal(waiting.candidate?.verification, shown)
+  // Nothing is approved yet, so what is stored is still the old pairing, whole. Another tab opens it.
+  const other = await context.newPage()
+  await other.goto(site.origin)
+  await other.getByRole('heading', { name: 'storefront' }).waitFor()
+  await other.close()
   const approved = await pc.rpc({
     method: 'access.pair.approve',
     invitation: again.invitation,
@@ -715,6 +720,7 @@ async function impostor(t: TestContext, port?: number) {
     open?: string
     greet?: FaultCode
     snapshot?: Snapshot
+    slowMs?: number
   } = {}
   const seen = { connections: 0, greeted: 0, fetched: 0 }
   const server = await eventually(async () => {
@@ -759,8 +765,9 @@ async function impostor(t: TestContext, port?: number) {
           welcome: { software: 'impostor' },
           callers: () => ['inventory'],
           handlers: {
-            'directory.fetch': () => {
+            'directory.fetch': async () => {
               seen.fetched++
+              await new Promise((resolve) => setTimeout(resolve, say.slowMs ?? 0))
               return { snapshot: say.snapshot }
             }
           } as unknown as Handlers<'runtime'>
@@ -825,7 +832,8 @@ async function directWorld(t: TestContext, labels: string[]) {
   // Every route is a ticket alone, unless `relay` names one, and every row carries the address of its
   // own workspace. `removed` takes the phone out again: with `refuse` every workspace's own server
   // also learns to turn it away, with `say` only the workspace itself knows. `rerouted` puts the
-  // later route first in the phone's copy, which is what no workspace has heard of yet.
+  // later route first in the phone's copy, which is what no workspace has heard of yet. `also` keeps
+  // phones that were paired before as members beside the newest one.
   async function snapshot(
     revision: number,
     extra: {
@@ -835,6 +843,7 @@ async function directWorld(t: TestContext, labels: string[]) {
       removed?: 'refuse' | 'say'
       rerouted?: boolean
       change?: (row: Row) => Row
+      also?: Actor[]
     } = {}
   ) {
     const issuedAt = Date.now()
@@ -856,9 +865,9 @@ async function directWorld(t: TestContext, labels: string[]) {
       ),
       ...(extra.rows ?? [])
     ].map(extra.change ?? ((row) => row))
-    const member = extra.removed ? undefined : device
+    const members = extra.removed || !device ? [] : [device, ...(extra.also ?? [])]
     const audience: Parameters<typeof createSnapshot>[2] = []
-    if (member)
+    for (const member of members)
       audience.push({
         to: member.me.key,
         seal: member.seal,
@@ -920,7 +929,7 @@ async function directWorld(t: TestContext, labels: string[]) {
       {
         ...common,
         expiresAt: until,
-        devices: member ? [{ key: member.me.key, scopes, until }] : [],
+        devices: members.map((member) => ({ key: member.me.key, scopes, until })),
         nodes: hosts.map((host) => host.me.key),
         revoked: extra.removed ? [device!.me.key] : []
       },
@@ -950,8 +959,9 @@ async function directWorld(t: TestContext, labels: string[]) {
     host.guest.run(
       `node "$HOME/.nodia-runtime/${host.target.workspace}/runtime.cjs" stop ${host.target.workspace}`
     )
+  const member = () => device!
   const reader = () => device!.me.key
-  return { site, net, hosts, create, snapshot, pair, phone, stop, reader }
+  return { site, net, hosts, create, snapshot, pair, phone, stop, member, reader }
 }
 // An address where something takes every connection and never says a word.
 async function silence(t: TestContext) {
@@ -1347,8 +1357,10 @@ describe('without a relay', { concurrency: 4 }, () => {
     async (t) => {
       const w = await directWorld(t, ['checkout-api', 'billing-worker'])
       const [a] = w.hosts
-      // What answers at the owner's well-known address proves a key that no list names.
+      // What answers at the owner's well-known address proves a key that no list names, and takes
+      // longer to say that it knows nothing newer than the workspaces take to refuse.
       const stranger = await impostor(t)
+      stranger.say.slowMs = 500
       const { page } = await w.phone()
       // The phone's list is newer than what the workspaces hold, and names a newer route first.
       // They refuse the ticket for that one, and let the phone in with the older one it also has.
@@ -1381,6 +1393,63 @@ describe('without a relay', { concurrency: 4 }, () => {
       await page.getByRole('heading', { name: 'checkout-api' }).waitFor()
       await page.getByText('This phone may have been removed').waitFor()
       void a
+    }
+  )
+
+  test(
+    'a second tab neither loses a pairing that is being replaced nor overwrites the new one',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api'])
+      const [a] = w.hosts
+      const { page, context } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      const first = w.member()
+      const other = await context.newPage()
+      await other.goto(w.site.origin)
+      await other.getByRole('heading', { name: 'checkout-api' }).waitFor()
+
+      // The first tab pairs again, and the owner keeps the old keys as a member.
+      await page.bringToFront()
+      await w.pair(page, async () => {
+        // Nothing is approved yet. What is stored is still the old pairing, and it still opens.
+        await other.reload()
+        await other.getByRole('heading', { name: 'checkout-api' }).waitFor()
+        const two = await w.snapshot(2, { also: [first] })
+        await deliver(a.guest, a.target, two)
+        return two
+      })
+      assert.notEqual(w.reader(), first.me.key)
+
+      // The other tab still works with the old keys. It asks, is given the newer list for those
+      // keys, and finds that what is stored belongs to another pairing now: it loads that instead.
+      await other.bringToFront()
+      await other.evaluate(() => void Object.assign(window, { before: true }))
+      await refresh(other)
+      await eventually(() => other.evaluate(() => !('before' in window)))
+      await other.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      const sealedFor = await other.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((resolve) => {
+          const r = indexedDB.open('nodia')
+          r.onsuccess = () => resolve(r.result)
+        })
+        const list = await new Promise<{ value: Snapshot }>((resolve) => {
+          const r = db.transaction('records').objectStore('records').get('snapshot')
+          r.onsuccess = () => resolve(r.result)
+        })
+        db.close()
+        return Object.keys(list.value.envelopes)
+      })
+      assert.deepEqual(sealedFor, [w.reader()])
+      // And the next launch opens the new pairing.
+      await context.close()
+      const again = await w.phone()
+      await again.page.goto(w.site.origin)
+      await again.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
     }
   )
 
