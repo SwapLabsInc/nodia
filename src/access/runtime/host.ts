@@ -7,6 +7,7 @@ import { fromBase64, type Bytes } from '../protocol/bytes'
 import { AccessFault, activity, label, terminalInfo, type TerminalInfo } from '../protocol/schema'
 import { LocalPeer } from '../local/peer'
 import { durable } from '../local/files'
+import { chatPlan } from './chat/seam'
 
 // One process per terminal. It owns the PTY, so the network side can crash or be upgraded freely.
 export const launch = z.strictObject({
@@ -17,12 +18,15 @@ export const launch = z.strictObject({
   argv: z.array(z.string()).min(1).max(256),
   cwd: z.string().min(1),
   cols: terminalInfo.shape.cols,
-  rows: terminalInfo.shape.rows
+  rows: terminalInfo.shape.rows,
+  // Whether this terminal's agent can have a chat, as it was found before it was started.
+  chat: chatPlan.optional()
 })
 export type Launch = z.infer<typeof launch>
 export const record = z.strictObject({
   version: z.literal(1),
-  ...launch.omit({ argv: true, cwd: true }).shape,
+  // Not the chat: this file is read by whatever version comes next or before.
+  ...launch.omit({ argv: true, cwd: true, chat: true }).shape,
   createdAt: z.number().int().positive(),
   exitCode: z.number().int().optional(),
   exited: z.boolean()
