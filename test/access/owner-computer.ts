@@ -115,7 +115,11 @@ const tailscale = String.raw`
 const fs = require('fs'), path = require('path')
 const file = path.join(__dirname, 'tailscale.json')
 const s = JSON.parse(fs.readFileSync(file, 'utf8'))
-const save = () => fs.writeFileSync(file, JSON.stringify(s))
+// In one step, so that a command that only reads never finds half a file.
+const save = () => {
+  fs.writeFileSync(file + '.' + process.pid, JSON.stringify(s))
+  fs.renameSync(file + '.' + process.pid, file)
+}
 const args = process.argv.slice(2)
 fs.appendFileSync(path.join(__dirname, 'tailscale.log'), args.join(' ') + '\n')
 const wait = () => setInterval(() => {}, 1000)
@@ -175,9 +179,12 @@ export function installTailscale(dir: string, change: Partial<TailscaleState> = 
   writeFileSync(join(dir, 'tailscale'), `#!${process.execPath}\n${tailscale}`, { mode: 0o755 })
   const file = join(dir, 'tailscale.json')
   const state = (): TailscaleState => JSON.parse(readFileSync(file, 'utf8'))
-  const set = (next: Partial<TailscaleState>) =>
-    writeFileSync(file, JSON.stringify({ ...state(), ...next }))
-  writeFileSync(file, JSON.stringify({ ...signedIn, ...change }))
+  const write = (value: TailscaleState) => {
+    writeFileSync(file + '.test', JSON.stringify(value))
+    renameSync(file + '.test', file)
+  }
+  const set = (next: Partial<TailscaleState>) => write({ ...state(), ...next })
+  write({ ...signedIn, ...change })
   const log = join(dir, 'tailscale.log')
   return {
     state,
