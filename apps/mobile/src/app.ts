@@ -1499,7 +1499,10 @@ function session(row: Row, info: TerminalInfo, running: number) {
     counted(running)
     let menu = () => {}
     const out = () => (running > 1 ? workspace(row, { choose: true }) : list(row))
-    const views: View[] = ['chat', 'terminal']
+    // Only an agent has a conversation. A shell or a task is its terminal and has nothing to
+    // choose between.
+    const views: View[] =
+      info.kind === 'claude' || info.kind === 'codex' ? ['chat', 'terminal'] : []
     const switches = views.map((view) =>
       press(view === 'chat' ? 'Chat' : 'Terminal', icon(view), () => {
         setOption('view', view)
@@ -1514,7 +1517,7 @@ function session(row: Row, info: TerminalInfo, running: number) {
       others,
       press('More', icon('more'), () => menu())
     )
-    header.classList.add('views')
+    if (views.length) header.classList.add('views')
     show(header, host)
     function switching() {
       const opened = sheet('Sessions', waiting('Loading…'))
@@ -1637,6 +1640,8 @@ function session(row: Row, info: TerminalInfo, running: number) {
         )
       }
       const render = () => {
+        // What a terminal still hears after its view was left is not said under the other one.
+        if (over.aborted) return
         const mine = session.info.writer === 'you'
         const live = state.kind === 'live' && session.info.state === 'running'
         stand(
@@ -1728,9 +1733,8 @@ function session(row: Row, info: TerminalInfo, running: number) {
       void session.run()
       if (!asked) view.focus()
     }
-    // Only an agent has a conversation. Chat first where there is one, and after that whichever
-    // view was chosen last on this phone.
-    use(info.kind === 'claude' || info.kind === 'codex' ? options.view : 'terminal')
+    // Chat first where there is one, and after that whichever view was chosen last on this phone.
+    use(views.length ? options.view : 'terminal')
   })
 }
 // Set while a session is open, so returning to the app reconnects it at once.

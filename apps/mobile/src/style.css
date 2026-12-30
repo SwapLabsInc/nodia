@@ -263,9 +263,11 @@ dd { overflow-wrap: anywhere; }
 .talk pre, .ask pre { margin: 0; padding: 0.625rem 0.75rem; border-radius: 0.625rem; background: var(--raised); line-height: 1.45; white-space: pre-wrap; }
 .said pre code, .ask-body pre code { padding: 0; background: none; font-size: 1em; }
 mark { padding: 0 0.1875rem; border-radius: 0.25rem; background: var(--warn); color: var(--back); font: 600 0.8125em ui-monospace, 'SF Mono', Menlo, 'Roboto Mono', monospace; }
+/* What is out of sight is not laid out before it comes near, and keeps the room it last took. */
+.past > * { content-visibility: auto; contain-intrinsic-size: auto 3rem; }
 .tool-row { display: flex; flex-direction: column; }
 .tool-row + .tool-row { margin-top: -0.875rem; }
-.tool { display: flex; align-items: center; gap: 0.5rem; width: 100%; min-height: var(--tap); margin: 0 -0.25rem; padding: 0 0.25rem; border-radius: 0.625rem; color: var(--soft); font-size: 0.875rem; text-align: left; }
+.tool { display: flex; align-items: center; gap: 0.5rem; width: 100%; min-height: var(--tap); margin: 0; padding: 0 0.25rem; outline-offset: -2px; border-radius: 0.625rem; color: var(--soft); font-size: 0.875rem; text-align: left; }
 .tool > span:first-of-type { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool .value::before { content: '· '; }
 .tool[data-state='failed'] .value { color: var(--bad); }
@@ -297,9 +299,13 @@ button.tool:active { background: var(--fill); }
 .ask-body pre { padding: 0; background: none; }
 .ask fieldset { display: flex; flex-direction: column; }
 .ask legend { padding-bottom: 0.25rem; font-weight: 500; }
-.ask .label, .choice small { display: block; }
+.ask .label, .choice small, pre .label { display: block; }
 .choice small { color: var(--soft); font-size: 0.875rem; }
-.answers { padding-top: 0.25rem; }
+/* The buttons of a request stay in sight however little room there is, and stand under each other
+   where they do not fit side by side. */
+.answers { position: sticky; bottom: -0.875rem; flex-wrap: wrap; margin: 0 -0.875rem -0.875rem; padding: 0.5rem 0.875rem 0.875rem; background: var(--raised); }
+.answers .button { flex: 1 1 auto; white-space: nowrap; }
+.answers .primary { flex-grow: 3; }
 .composer { display: flex; align-items: flex-end; gap: 0.5rem; padding: 0.25rem 0.25rem 0.25rem 1rem; border: 1px solid var(--line); border-radius: 1.5rem; background: var(--raised); }
 .composer:has(textarea:focus-visible) { outline: 2px solid var(--link); outline-offset: 2px; }
 .composer textarea { flex: 1; min-width: 0; max-height: 9rem; margin: 0; padding: 0.625rem 0; border: 0; outline: 0; background: none; font-size: max(1rem, 16px); line-height: 1.4; resize: none; }

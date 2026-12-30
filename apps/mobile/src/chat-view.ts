@@ -1,6 +1,7 @@
 import type { Channel } from '../../../src/access/protocol/channel'
-import type { Ask, ChatAnswer, Entry } from '../../../src/access/protocol/chat'
-import { ChatSession } from './chat-session'
+import type { Entry } from '../../../src/access/protocol/chat'
+import { card, div, quiet } from './chat-card'
+import { ChatSession, type Held } from './chat-session'
 import { button, change, h, press } from './dom'
 import { icon, type IconName } from './icons'
 import { markup, plain } from './markup'
@@ -30,22 +31,24 @@ const reasons: Record<string, string> = {
 }
 const pictures: Record<string, IconName> = { Bash: 'terminal', Edit: 'edit', Write: 'edit' }
 const states = { running: 'Running…', done: '', failed: 'Failed', refused: 'Not allowed' }
-const div = (name: string, ...parts: Part[]) => h('div', { class: name }, ...parts)
-const quiet = (text: string) => h('p', { class: 'small' }, text)
 const longer = () => quiet('This is longer than the chat shows. The terminal has all of it.')
-// What was written and not sent, for as long as the app stays open. It is never stored.
-const drafts = new Map<string, string>()
+// What was written and not sent, and what was sent and nobody has confirmed, for as long as the
+// app stays open. None of it is ever stored.
+const memory = new Map<string, Held & { draft: string }>()
 
 export function chatView(target: { terminal: string; life: string }, events: Events) {
   const { agent } = events
   const onlyTerminal = `${agent} is asking something that only the terminal can answer.`
   const openTerminal = () => button('Open terminal', events.terminal)
-  const [above, items, below] = ['', 'entries', 'entries'].map((name) => div(name))
+  const [above, items, below] = ['', 'entries past', 'entries'].map((name) => div(name))
   const log = { role: 'log', tabindex: '0', 'aria-label': 'Conversation' }
   const talk = h('div', { class: 'talk', attrs: log }, above, items, below)
-  const input = h('textarea', { attrs: { rows: '1', maxlength: '8000', 'aria-label': 'Message' } })
+  const held = memory.get(target.life)
+  // A browser keeps what is in a field with its session, on disk, unless it is told not to.
+  const field = { rows: '1', maxlength: '8000', autocomplete: 'off', 'aria-label': 'Message' }
+  const input = h('textarea', { attrs: field })
   input.placeholder = `Message ${agent}`
-  input.value = drafts.get(target.life) ?? ''
+  input.value = held?.draft ?? ''
   const act = press('Send', icon('send'), () => {
     if (act.dataset.is === 'stop') return void session.stop()
     const text = input.value
@@ -58,7 +61,15 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
   const [banner, request] = [div('banner'), div('request')]
   const toEnd = press('Newest messages', icon('fold'), () => (talk.scrollTop = talk.scrollHeight))
   toEnd.classList.add('round', 'to-end')
-  const dock = div('dock', toEnd, note, banner, request, div('composer', input, act), hint)
+  const composer = div('composer', input, act)
+  const dock = div('dock', toEnd, note, banner, request, composer, hint)
+  // The one button sends or stops. When it becomes the other by anything but typing, it takes no
+  // tap for a moment: a finger may be on its way to what it was.
+  let turning = true
+  const turned = unhurried(composer, '.send', () => {
+    turning = false
+    render()
+  })
   // Whoever was on something that is gone is taken to the conversation, and not left nowhere.
   const kept = (slot: HTMLElement, change: () => void) => {
     const on = slot.contains(document.activeElement)
@@ -80,14 +91,36 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
     }
   }
   const [top, tail, said] = [above, below, banner].map(part)
-  const session = new ChatSession(target, events.open, {
+  const listener = {
     changed: () => render(),
-    back(text) {
+    back(text: string) {
       // Never over what somebody has written meanwhile.
       input.value = input.value ? text + '\n' + input.value : text
       render()
     }
-  })
+  }
+  const session = new ChatSession(target, events.open, listener, held)
+  // Whether something lies over the conversation: a sheet, or whatever the phone shows instead.
+  // What is asked under it has not been seen.
+  const covered = () =>
+    document.visibilityState !== 'visible' || document.querySelector('dialog[open]') !== null
+  const look = () => current?.cover(covered())
+  const sheets = new MutationObserver(look)
+  sheets.observe(document.body, { childList: true })
+  document.addEventListener('visibilitychange', look)
+  // True once something has lasted so long. Until then the screen is drawn again when it has.
+  const lasting = (ms: number) => {
+    let since = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+    return (on: boolean) => {
+      clearTimeout(timer)
+      if (!on) since = 0
+      else if ((since ||= Date.now()) + ms <= Date.now()) return true
+      else timer = setTimeout(render, since + ms - Date.now())
+      return false
+    }
+  }
+  const [unseen, slow] = [lasting(1000), lasting(4000)]
 
   // New text never pulls the list away from somebody who has scrolled up to read.
   let pinned = true
@@ -153,104 +186,6 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
           e.cut && longer()
         )
 
-  // The request that waits for an answer, with everything that would be done. Its buttons belong to
-  // this one request: they name it, and they take no tap in the moment after they appear, when a
-  // finger may still be on its way to what was there before.
-  function card(ask: Ask) {
-    const [plan, question] = [ask.kind === 'plan', ask.kind === 'question']
-    // Whoever cannot see all of it cannot allow it, whatever else is said about it. Neither can
-    // anybody allow what shows nothing.
-    const mine = ask.answerable && !ask.cut && (question || ask.body !== '')
-    const questions = mine ? (ask.questions ?? []) : []
-    const answer = (is: () => ChatAnswer) => () => void session.answer(ask.ask, is())
-    const all = { tabindex: '0', role: 'group', 'aria-label': 'All of it' }
-    const text = plan ? markup(ask.body) : [h('pre', {}, ...plain(ask.body))]
-    const body = ask.body ? h('div', { class: 'ask-body', attrs: all }, ...text) : undefined
-    const more = quiet(`There is more below.${mine ? ' Scroll to the end before you answer.' : ''}`)
-    const chosen = (): number[][] =>
-      questions.map((_, q) =>
-        [...element.querySelectorAll<HTMLInputElement>(`[name=q${q}]`)].flatMap((box, i) =>
-          box.checked ? [i] : []
-        )
-      )
-    const yes = question
-      ? button(
-          'Answer',
-          answer(() => ({ is: 'choose', choices: chosen() })),
-          'primary'
-        )
-      : button(
-          plan ? 'Approve' : 'Allow once',
-          answer(() => ({ is: 'allow' })),
-          'primary'
-        )
-    const no =
-      !question &&
-      button(
-        plan ? 'Keep planning' : 'Deny',
-        answer(() => ({ is: 'deny' }))
-      )
-    const what = plan
-      ? 'has a plan'
-      : question
-        ? 'is asking'
-        : `wants to use ${ask.tool || 'a tool'}`
-    const element: HTMLElement = h(
-      'section',
-      { class: 'ask', attrs: { 'aria-label': `${agent} ${what}` } },
-      h('p', { class: 'label' }, `${agent} ${what}`),
-      // A plan and a question say themselves what they are about.
-      (ask.kind === 'permission' || !mine) && h('h2', {}, ...plain(ask.title)),
-      body,
-      body && more,
-      ...questions.map((q, n) =>
-        h(
-          'fieldset',
-          {},
-          h('legend', {}, q.header && h('span', { class: 'label' }, q.header), ...plain(q.text)),
-          ...q.options.map(({ label, description }) =>
-            h(
-              'label',
-              { class: 'choice' },
-              h('input', { type: q.multi ? 'checkbox' : 'radio', attrs: { name: 'q' + n } }),
-              h('span', {}, ...plain(label), description && h('small', {}, ...plain(description)))
-            )
-          )
-        )
-      ),
-      questions.length > 0 && quiet('For any other answer, use the terminal.'),
-      mine && div('actions answers', no, yes),
-      !mine &&
-        h(
-          'p',
-          {},
-          ask.reason === 'helper'
-            ? `A helper of ${agent} is asking. Only the terminal can answer it.`
-            : ask.cut || ask.reason === 'too_long'
-              ? 'This is too long to show whole, so only the terminal can answer it.'
-              : onlyTerminal
-        ),
-      !mine && openTerminal()
-    )
-    // Not before the end of it has been on screen, and not in the first moment.
-    let [settled, read] = [false, !body]
-    const sync = () => {
-      if (body?.clientHeight && body.scrollTop + body.clientHeight >= body.scrollHeight - 4)
-        read = true
-      more.hidden = read
-      if (!settled) return
-      const off = session.busy || session.link.kind !== 'live'
-      change(yes, { off: off || !read || chosen().some((picked) => !picked.length) })
-      if (no) change(no, { off })
-    }
-    body?.addEventListener('scroll', sync)
-    element.addEventListener('change', sync)
-    unhurried(element, '.answers button', () => {
-      settled = true
-      sync()
-    })()
-    return { ask, element, sync }
-  }
   let current: ReturnType<typeof card> | undefined
 
   const shown = new Map<number, { revision: number; element: HTMLElement }>()
@@ -277,17 +212,14 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
   }
 
   let over = false
-  // Since when the agent has been waiting for somebody without a request that could be shown.
-  let silent = 0
-  let later: ReturnType<typeof setTimeout> | undefined
   let first: number | undefined
-  function render() {
+  function render(typed = false) {
     if (over) return
     const { link } = session
     const closed = link.kind === 'ended'
     // A phone whose access has ended shows nothing of what it was allowed to see before.
     if (closed && (link.code === 'revoked' || link.code === 'unauthorized'))
-      Object.assign(session, { entries: [], page: undefined, unsent: undefined })
+      Object.assign(session, { entries: [], page: undefined, unsent: undefined, queued: undefined })
     const { page, unsent, busy } = session
     const live = link.kind === 'live'
     // An older workspace does not know the question. A newer one says why there is no chat.
@@ -304,9 +236,9 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
     list(entries)
     hide(dock, none || ended || status === 'ended')
     const waiting = !none && page?.waiting
+    const starting = status === 'starting'
     let sentence = loading ? 'Loading…' : ''
-    if (status === 'starting' || status === 'working')
-      sentence = status === 'starting' ? 'Starting…' : 'Working…'
+    if (starting || status === 'working') sentence = starting ? 'Starting…' : 'Working…'
     else if (status === 'idle' && !entries.length && !waiting && !unsent)
       sentence = 'Nothing asked yet.'
     top([session.earlier, page?.lost, none], () => [
@@ -320,7 +252,9 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
       div('after', ...after)
     ]
     const lost = 'This may not have arrived. Look before you send it again.'
-    tail([none && (page?.why ?? 'none'), waiting, unsent, sentence, off], () => [
+    // An agent that takes long to start may be asking something first, which the terminal shows.
+    const stuck = slow(starting)
+    tail([none && (page?.why ?? 'none'), waiting, unsent, sentence, off, stuck], () => [
       none &&
         div(
           'empty',
@@ -339,12 +273,13 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
             unsent.text,
             h('p', { class: 'problem', attrs: { role: 'alert' } }, lost),
             button('Send again', () => void session.sendAgain(), 'quiet', off),
-            button('Discard', () => session.discard(), 'quiet')
+            button('Edit', () => session.edit(), 'quiet')
           )
         : unsent
           ? pending(unsent.text, quiet('Sending…'))
           : []),
-      sentence && h('p', { class: 'quiet' }, sentence)
+      sentence && h('p', { class: 'quiet' }, sentence),
+      stuck && openTerminal()
     ])
     if (pinned) talk.scrollTop = talk.scrollHeight
     // Older entries came in above: what was being read stays where it was.
@@ -355,22 +290,28 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
 
     const ask = page?.ask
     if (ask !== current?.ask) {
-      current = ask && card(ask)
+      current =
+        ask &&
+        card(ask, {
+          agent,
+          open: () => session.link.kind === 'live' && !session.busy,
+          answered: () => session.answered === ask.ask,
+          answer: (answer) => void session.answer(ask.ask, answer),
+          openTerminal
+        })
+      current?.cover(covered())
       fill(request, [current?.element])
     }
     current?.sync()
     // Waiting for somebody, and nothing that a phone could show: a helper that needs permission, or
     // a dialog of the terminal. The request itself may only be a moment behind, so this waits too.
-    clearTimeout(later)
-    later = undefined
-    if (status !== 'waiting' || ask) silent = 0
-    else if (Date.now() - (silent ||= Date.now()) < 1000) later = setTimeout(render, 1000)
+    const mute = unseen(status === 'waiting' && !ask)
     const stale = page?.why === 'stopped'
     const why = stale
       ? reasons.stopped
       : page?.halted
         ? `${agent} was stopped on the computer. Send the next message from the terminal.`
-        : silent && !later
+        : mute
           ? onlyTerminal
           : ''
     said(why, () => (why ? [h('p', {}, why), openTerminal()] : []))
@@ -378,23 +319,29 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
 
     grow()
     const text = input.value.trim()
-    const stop = !text && page?.turn !== undefined && status !== 'ended'
     const command = /^[/!]/.test(text)
     const open = live && !busy && !stale && page?.chat !== undefined
     const takes = open && !page?.halted && ['idle', 'working', 'waiting'].includes(status!)
+    // Stop is offered whenever there is a turn to stop and nothing that could be sent.
+    const nothing = !text || command || !!waiting || !!unsent
+    const mode = nothing && page?.turn !== undefined && status !== 'ended' ? 'stop' : 'send'
     const wait = text && waiting ? 'One message is already waiting.' : ''
     change(hint, { text: command ? 'What begins with / or ! only works in the terminal.' : wait })
-    if (act.dataset.is !== (stop ? 'stop' : 'send')) {
-      act.dataset.is = stop ? 'stop' : 'send'
-      act.replaceChildren(icon(stop ? 'stop' : 'send'))
+    if (act.dataset.is !== mode) {
+      if (act.dataset.is && !typed) {
+        turning = true
+        turned.begin()
+      }
+      act.dataset.is = mode
+      act.replaceChildren(icon(mode))
     }
     change(act, {
-      class: stop ? 'tap send stop' : 'tap send',
-      label: stop ? 'Stop' : 'Send',
-      off: stop ? !open : !takes || !text || command || !!waiting || !!unsent
+      class: mode === 'stop' ? 'tap send stop' : 'tap send',
+      label: mode === 'stop' ? 'Stop' : 'Send',
+      off: turning || (mode === 'stop' ? !open : !takes || nothing)
     })
   }
-  input.addEventListener('input', render)
+  input.addEventListener('input', () => render(true))
   render()
   void session.run()
   return {
@@ -403,11 +350,14 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
     reconnect: () => session.line.reconnect(),
     dispose() {
       over = true
-      clearTimeout(later)
       resized.disconnect()
-      drafts.delete(target.life)
-      if (input.value) drafts.set(target.life, input.value)
-      for (const oldest of drafts.keys()) if (drafts.size > 16) drafts.delete(oldest)
+      sheets.disconnect()
+      document.removeEventListener('visibilitychange', look)
+      const { unsent, queued } = session
+      memory.delete(target.life)
+      if (input.value || unsent || queued)
+        memory.set(target.life, { draft: input.value, unsent, queued })
+      for (const oldest of memory.keys()) if (memory.size > 16) memory.delete(oldest)
       session.line.close()
     }
   }

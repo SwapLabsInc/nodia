@@ -63,7 +63,7 @@ export function sheet(title: string, ...parts: Part[]) {
         addEventListener(up, () => guard.isConnected && settle(), { capture: true, once: true })
     else settle()
   }
-  const hold = unhurried(dialog, forGood)
+  const { hold } = unhurried(dialog, forGood)
   // What cannot be undone never lies where the control that opened the sheet is: a slow second tap
   // there must not reach it either. It goes to the far end of its row, or failing that to the top
   // of the sheet. Only when neither clears the spot is the whole sheet lifted over it.
@@ -130,36 +130,50 @@ export function sheet(title: string, ...parts: Part[]) {
 
 // What cannot be taken back takes no tap at all in its first moment, wherever it lies and wherever
 // the tap lands: a tap meant for what was there before, or a second one a few pixels off, must not
-// reach it. It is shown as not ready for so long. The moment begins once the finger that was down
-// is up, and whatever is put there later waits out the rest of it by calling the result. `then`
-// hears when it is over.
+// reach it. It is shown as not ready for so long, and `then` hears when the moment is over.
 export function unhurried(within: HTMLElement, which: string, then?: () => void) {
-  let ready = down ? Infinity : performance.now() + forGoodMs
+  // No tap is taken before this: never while a finger is down, or while it was told to wait.
+  let ready = Infinity
+  // Counts the moments, so that a finger coming up ends only the one it went down in.
+  let moment = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
   const held = new Set<HTMLElement>()
   const release = () => {
     for (const button of held) button.ariaDisabled = 'false'
     held.clear()
     then?.()
   }
+  // Whatever is put there later waits out the rest of the moment.
   const hold = () => {
     if (performance.now() >= ready) return
     for (const button of within.querySelectorAll<HTMLElement>(which)) {
       button.ariaDisabled = 'true'
       held.add(button)
     }
-    if (ready !== Infinity) setTimeout(release, ready - performance.now())
+    clearTimeout(timer)
+    if (ready !== Infinity) timer = setTimeout(release, ready - performance.now())
   }
-  if (down)
+  // Until `begin`: for what is covered, where no moment may pass without anybody seeing it.
+  const wait = () => {
+    moment++
+    ready = Infinity
+    hold()
+  }
+  // The moment begins now, or once the finger that is down is up. Again for what has been
+  // uncovered or has changed its meaning.
+  const begin = () => {
+    const mine = ++moment
+    const from = () => {
+      if (mine !== moment || ready !== Infinity) return
+      ready = performance.now() + forGoodMs
+      hold()
+    }
+    ready = Infinity
+    hold()
+    if (!down) return from()
     for (const up of ['pointerup', 'pointercancel'])
-      addEventListener(
-        up,
-        () => {
-          if (ready !== Infinity) return
-          ready = performance.now() + forGoodMs
-          hold()
-        },
-        { capture: true, once: true }
-      )
+      addEventListener(up, from, { capture: true, once: true })
+  }
   within.addEventListener(
     'click',
     (event) => {
@@ -169,7 +183,8 @@ export function unhurried(within: HTMLElement, which: string, then?: () => void)
     },
     true
   )
-  return hold
+  begin()
+  return { hold, wait, begin }
 }
 
 // One row of a sheet: a thing to do, with what it currently is at the right when that helps.

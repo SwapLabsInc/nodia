@@ -15,6 +15,10 @@ type Listener = {
 type Order = 'chat.send' | 'chat.unsend' | 'chat.answer' | 'chat.stop'
 type Own<M extends Order> = Omit<Params<'runtime', M>, 'terminal' | 'life' | 'chat'>
 type Said = Partial<Record<FaultCode, string>>
+type Message = { send: string; text: string }
+// What a phone still holds of its own messages when somebody leaves the chat: kept in memory beside
+// the draft, and given to the next look at the same session.
+export type Held = { unsent?: Message; queued?: Message }
 
 const late = 'Answered on the computer'
 const unclear = 'That may not have arrived. Look before you do it again.'
@@ -51,7 +55,11 @@ export class ChatSession {
   entries: Entry[] = []
   earlier = false
   // What this phone sent and nobody has confirmed: on its way, or `lost` with its reply.
-  unsent?: { send: string; text: string; lost: boolean }
+  unsent?: Message & { lost: boolean }
+  // A message of this phone that waits for the agent.
+  queued?: Message
+  // The request that this phone has answered, or does away with by stopping the agent.
+  answered?: string
   // One sentence about what became of the last thing somebody did here.
   note = ''
   busy = false
@@ -59,18 +67,24 @@ export class ChatSession {
   private revision = 0
   private reading = false
   private again = false
-  // A message of this phone that waits for the agent, and the request that this phone answered.
-  private queued?: { send: string; text: string }
-  private answered?: string
+  // Somebody asked for older entries.
+  private wish = false
+  // A message that this phone took back or stopped, and a request it answered, without a reply.
+  private recalled?: Message
+  private doubt?: string
   // The connection: `reconnect` after the app was away, `close` when somebody leaves.
   readonly line: Line
   private target: { terminal: string; life: string }
   constructor(
     { terminal, life }: { terminal: string; life: string },
     open: () => Promise<Channel<'runtime'>>,
-    private listener: Listener
+    private listener: Listener,
+    held: Held = {}
   ) {
     this.target = { terminal, life }
+    // What was on its way when somebody left has no reply any more.
+    this.unsent = held.unsent && { ...held.unsent, lost: true }
+    this.queued = held.queued
     this.line = new Line(open, (status) => {
       this.link = status
       listener.changed()
@@ -93,24 +107,26 @@ export class ChatSession {
       this.line.channel = channel
     })
   }
-  // One read at a time. A hint that arrives meanwhile, and a reply that says there is more, are one
-  // more read after it. `before` asks once for the entries older than that one.
-  private async read(channel: Channel<'runtime'>, before?: number) {
-    if (this.reading) return void (this.again ||= before === undefined)
+  // One read at a time. A read of what is new is owed at first, after every hint that arrives
+  // meanwhile, and while a reply says there is more. A wish for older entries is one read too.
+  private async read(channel: Channel<'runtime'>, owed = true) {
+    if (this.reading) return void (this.again ||= owed)
     this.reading = true
     try {
-      for (let more = true; more && channel.open && !this.line.closed; before = undefined) {
-        this.again = false
+      while ((owed || this.wish) && channel.open && !this.line.closed) {
         const { chat, revision } = this
+        const before = this.wish && chat && this.earlier ? this.entries[0]?.entry : undefined
+        this.wish = false
+        if (before === undefined) owed = this.again = false
         const page = await channel.call('chat.read', {
           ...this.target,
           v: 1,
           ...(chat && (before ? { chat, before } : { chat, after: revision }))
         })
         if (this.line.closed) return
-        this.take(page, chat, before !== undefined && chat !== undefined)
+        this.take(page, chat, before !== undefined)
         // A reply that says there is more without having got any further would be asked for ever.
-        more = this.again || (page.more === true && this.revision > revision)
+        owed ||= this.again || (!before && page.more === true && this.revision > revision)
         this.listener.changed()
       }
     } finally {
@@ -126,38 +142,52 @@ export class ChatSession {
       this.earlier = page.earlier
       return this.merge(page.entries, true)
     }
+    // A session that has finished may say so without naming its conversation. What was read of
+    // it stays.
+    const over = page.status === 'ended' && !page.chat
     // Not the conversation that was asked about: it was cleared, resumed or rewound at the
     // computer, and this is the first page of what there is now.
-    const fresh = !asked || page.chat !== asked
+    const fresh = !over && (!asked || page.chat !== asked)
     if (fresh) {
       this.entries = []
       this.earlier = page.earlier
     }
-    this.chat = page.chat
-    this.revision = page.revision
+    if (!over) [this.chat, this.revision] = [page.chat, page.revision]
     this.merge(page.entries, false)
+    const before = this.page
     // What was said about the turn before says nothing about this one.
-    if (this.page && this.page.turn !== page.turn) this.note = ''
-    const was = this.page?.ask
+    if (before && before.turn !== page.turn) this.note = ''
+    const was = before?.ask
     // The same request stays the same object, so that whoever shows it can tell when it is another.
     if (was && JSON.stringify(was) === JSON.stringify(page.ask)) page.ask = was
-    // Gone, and not left to the terminal: somebody answered it there, if not from here.
-    else if (was && was.ask !== this.answered && (page.ask || page.status !== 'waiting'))
-      this.note = late
+    // Another request: what was said about the one before is over.
+    else if (page.ask) this.note = this.note === late ? '' : this.note
+    // Gone while its turn goes on, left to nobody else and not by anything done here: somebody
+    // answered it at the computer.
+    else if (was && was.ask !== this.answered && page.turn === before?.turn && page.turn)
+      this.note = page.status === 'waiting' ? this.note : late
+    // An answer or a stop from here got no reply, and the request is still asked: it did not
+    // arrive, and can be answered.
+    if (this.doubt && page.ask?.ask === this.doubt) this.answered = undefined
+    this.doubt = undefined
     const waiting = page.waiting?.send
     // It waits there, so it did arrive.
     if (this.unsent && this.unsent.send === waiting) {
       this.queued = this.unsent
       this.unsent = undefined
     }
-    if (this.queued && this.queued.send !== waiting) {
-      const gone = this.queued
-      this.queued = undefined
-      // Stopped at the computer while it waited, or cleared away with its conversation, and not
-      // said by anybody since. Nobody says whether it went out, so it is shown as not confirmed.
-      const out = page.entries.some((e) => e.kind === 'person' && e.text === gone.text)
-      if ((page.halted || fresh) && !out) this.unsent ??= { ...gone, lost: true }
-    }
+    // A message that waited is gone and nobody has said it since. Taken back or stopped from here
+    // without a reply, stopped at the computer, or cleared away with its conversation: nobody says
+    // whether it went out, so it is shown as not confirmed.
+    const gone = (message?: Message) =>
+      message &&
+      message.send !== waiting &&
+      !page.entries.some((e) => e.kind === 'person' && e.text === message.text) &&
+      message
+    const lost = gone(this.recalled) || ((page.halted || fresh) && gone(this.queued))
+    if (lost) this.unsent ??= { ...lost, lost: true }
+    if (this.queued?.send !== waiting) this.queued = undefined
+    this.recalled = undefined
     this.page = page
   }
   // In the order of the conversation. An entry that changed takes the place of what it was.
@@ -165,33 +195,36 @@ export class ChatSession {
     const first = this.entries[0]?.entry ?? 0
     const all = new Map(this.entries.map((e) => [e.entry, e]))
     // A change to something from before what is loaded is seen when that part is.
-    for (const e of entries) if (older || !this.earlier || e.entry > first) all.set(e.entry, e)
+    for (const e of entries) if (older || !this.earlier || e.entry >= first) all.set(e.entry, e)
     this.entries = [...all.values()].sort((a, b) => a.entry - b.entry)
     if (older || this.entries.length <= kept) return
     this.entries = this.entries.slice(-kept)
     this.earlier = true
   }
+  // Remembered while another read is under way, and done right after it.
   showEarlier() {
+    this.wish = true
     const channel = this.line.channel
-    const first = this.entries[0]
-    if (channel && first && this.earlier)
-      this.read(channel, first.entry).catch(() => channel.close())
+    if (channel) this.read(channel, false).catch(() => channel.close())
   }
 
   // A clear no is an answer: it did not happen. Silence is none, and neither is a word that says
-  // nothing about it. What was asked may still happen, so it is `lost`, and only a person asks for
-  // it again.
-  private async order<M extends Order>(method: M, params: Own<M>) {
+  // nothing about it or a reply that cannot be read. What was asked may still happen, so it is
+  // `lost`, and only a person asks for it again. `doing` is what is said while it is under way.
+  private async order<M extends Order>(method: M, params: Own<M>, doing = '') {
     const channel = this.line.channel
     if (!channel || !this.chat) return
     this.busy = true
-    this.note = ''
+    this.note = doing
     this.listener.changed()
     try {
       const all = { ...this.target, chat: this.chat, ...params } as Params<'runtime', M>
-      return (await channel.call(method, all)) as Reply<'runtime', M>
+      const reply = (await channel.call(method, all)) as Reply<'runtime', M>
+      if (this.note === doing) this.note = ''
+      return reply
     } catch (error) {
-      const code = error instanceof AccessFault ? error.code : 'unavailable'
+      const read = error instanceof AccessFault && !error.message.startsWith('Unsupported reply')
+      const code = read ? error.code : 'unavailable'
       const words = (refused[method] as Said)[code]
       const clear = code !== 'unavailable' && (words !== undefined || no.includes(code))
       this.note = words ?? (clear ? failed : unclear)
@@ -213,8 +246,11 @@ export class ChatSession {
   sendAgain() {
     return this.unsent?.lost ? this.post({ ...this.unsent, lost: false }) : undefined
   }
-  discard() {
+  // Or takes it back to write it another way, knowing that it may have arrived.
+  edit() {
+    const text = this.unsent?.text
     this.unsent = undefined
+    if (text) this.listener.back(text)
     this.listener.changed()
   }
   private async post(message: NonNullable<ChatSession['unsent']>) {
@@ -231,27 +267,42 @@ export class ChatSession {
     this.listener.changed()
   }
   // Whoever stops the agent does not mean to start it again: what waited for it comes back, as it
-  // does when somebody takes it back.
-  private async recall(asked: Promise<{ text?: string } | 'lost' | undefined>) {
+  // does when somebody takes it back. Without a reply the next page says whether it is gone.
+  private async recall(asked: Promise<{ text?: string } | 'lost' | undefined>, waiting?: Message) {
     const reply = await asked
+    if (reply === 'lost') this.recalled = waiting
     if (!reply || reply === 'lost' || !reply.text) return
     this.queued = undefined
     this.listener.back(reply.text)
   }
   unsend() {
     const waiting = this.page?.waiting
-    return waiting && this.recall(this.order('chat.unsend', { send: waiting.send }))
+    return waiting && this.recall(this.order('chat.unsend', { send: waiting.send }), waiting)
+  }
+  // An answer, and a stop that does away with the request: it is named here from then on, so that
+  // its buttons stay off and nothing is said about who answered it. Without a reply the next page
+  // tells whether it arrived, and a clear no leaves the request to be answered.
+  private async settle<M extends 'chat.answer' | 'chat.stop'>(
+    method: M,
+    own: Own<M>,
+    doing: string
+  ) {
+    const ask = (this.answered = this.page?.ask?.ask)
+    const reply = await this.order(method, own, doing)
+    if (reply === 'lost') this.doubt = ask
+    else if (!reply && this.note !== late) this.answered = undefined
+    this.listener.changed()
+    return reply
   }
   stop() {
-    const turn = this.page?.turn
-    return turn && this.recall(this.order('chat.stop', { turn }))
+    const { turn, waiting } = this.page ?? {}
+    return turn && this.recall(this.settle('chat.stop', { turn }, 'Stopping…'), waiting)
   }
   // Names the request that was on screen under the finger, and goes out only while that is still
-  // the one that is asked. It is never repeated: the request is gone, or still there to be read.
+  // the one that is asked and has no answer from here. It is never repeated.
   answer(ask: string, answer: ChatAnswer) {
-    if (this.page?.ask?.ask !== ask) return
-    this.answered = ask
-    return this.order('chat.answer', { ask, answer })
+    if (this.page?.ask?.ask !== ask || this.answered === ask) return
+    return this.settle('chat.answer', { ask, answer }, 'Sending your answer…')
   }
   // What a tool was given and what it said: asked for when somebody opens it, and kept nowhere.
   detail(entry: number) {
