@@ -821,6 +821,59 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
 })
 
+test('work is reported to the authority over a relay that was switched on after the address', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  await deliver(node.guest, node.target, await w.snapshot(1, {}))
+  // The runtime is at its own address first, and nowhere else.
+  await eventually(async () => JSON.parse(await w.run(node, 'status')).connected === 1)
+  const relay = await startRelay({ origins: ['https://app.example'] })
+  t.after(() => relay.close())
+  const at = `http://127.0.0.1:${relay.port}/`
+  const authority = await actor()
+  const heard: string[] = []
+  const listening = await connectRelay({
+    url: at,
+    identity: authority.me,
+    ticket: await w.net.ticket(authority.me.key, 'authority'),
+    incoming: (pipe) =>
+      void accept<'authority'>(pipe, authority.me, () => ({
+        welcome: { software: 'test' },
+        callers: () => ['node'],
+        handlers: {
+          activity: ({ kind }) => {
+            heard.push(kind)
+            return { epoch: 1, protected: 'active' }
+          }
+        }
+      })).catch(() => {})
+  })
+  t.after(() => listening.close())
+  await deliver(
+    node.guest,
+    node.target,
+    await w.snapshot(2, {
+      authority: authority.me.key,
+      routes: async (peer, role) => [{ relay: at, ticket: await w.net.ticket(peer, role) }]
+    })
+  )
+  const desk = spawn(
+    process.execPath,
+    [
+      join(node.home, '.nodia-runtime', workspace, 'runtime.cjs'),
+      'agent',
+      workspace,
+      '--',
+      'sleep',
+      '300'
+    ],
+    { env: envs.get(node.home), stdio: ['pipe', 'ignore', 'ignore'] }
+  )
+  t.after(() => desk.kill('SIGKILL'))
+  await eventually(() => heard.includes('working'))
+})
+
 test('reinstalling with another address, another name or none takes effect and ends no terminal', async (t) => {
   const w = await alone(t)
   const [node] = w.nodes

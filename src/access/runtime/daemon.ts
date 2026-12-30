@@ -42,7 +42,7 @@ export async function runDaemon(workspace: string, program: string) {
     dir,
     replica,
     terminals,
-    () => links.live()[0],
+    () => links.live(),
     process.env.NODIA_TEST_INTERVAL_MS
       ? {
           input: Number(process.env.NODIA_TEST_INTERVAL_MS),

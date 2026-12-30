@@ -201,7 +201,9 @@ export async function directSnapshot(
     // Listed like any sibling, though nothing there will answer.
     absent?: Payloads['node']['siblings']
     revoked?: string[]
-    // For an owner that has more than one route to hand out.
+    // The key of a lifecycle authority that the runtimes report their work to.
+    authority?: string
+    // For an owner that has more than one route to hand out, or a relay.
     routes?: (peer: string, role: 'device' | 'node') => Promise<Route[]>
   }
 ): Promise<Snapshot> {
@@ -254,6 +256,7 @@ export async function directSnapshot(
         ...common,
         target: n.target,
         routes: await routes(n.me.key, 'node'),
+        authority: input.authority,
         siblings: placed.filter((s) => s.key !== n.me.key)
       }
     })
