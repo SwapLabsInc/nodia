@@ -79,7 +79,7 @@ async function workspace(t: TestContext) {
   }
   const stop = (at: At, signal: 'SIGSTOP' | 'SIGCONT' | 'SIGKILL') =>
     hosts.get(at.terminal)!.kill(signal)
-  const activity = async (): Promise<{ inputAt?: number }> =>
+  const activity = async (): Promise<{ active: boolean; inputAt?: number }> =>
     JSON.parse(await guest.run(`node "${dir}/runtime.cjs" activity ${target.workspace}`))
   const end = (at: At) => writeFileSync(over(at), '')
   return { ...w, home, target, dir, publish, terminal, speaker, beside, stop, end, activity }
@@ -127,6 +127,43 @@ async function talking(t: TestContext, env?: Record<string, string>) {
     })
   return { w, who, p, at, agent, chat, about, state, ended, send, answer, asks, open }
 }
+
+test('a workspace is at work as long as any session of its agent is', async (t) => {
+  const w = await workspace(t)
+  const at = await w.terminal({}, { NODIA_TEST_BEHIND_MS: '1500' })
+  const { peer } = w.speaker(at)
+  const hook = (state: 'active' | 'idle', session?: string, more = {}) =>
+    peer.ask({ do: 'activity', state, session, ...more })
+  const behind = { behind: true }
+  const active = async () => (await w.activity()).active
+  await hook('active', 'front')
+  // One that finishes in the background says nothing about the one on the screen, nor the other way.
+  await hook('active', 'fork', behind)
+  await hook('idle', 'fork', behind)
+  assert.equal(await active(), true)
+  await hook('active', 'fork', behind)
+  await hook('idle', 'front')
+  assert.equal(await active(), true)
+  await hook('idle', 'fork', behind)
+  assert.equal(await active(), false)
+  // The one on the screen was moved to the background in the middle of its work, and is done there.
+  await hook('active', 'front')
+  await hook('active', 'moved', { ...behind, from: 'front' })
+  await hook('idle', 'moved', { ...behind, from: 'front' })
+  assert.equal(await active(), false)
+  // Somebody types into the first one again.
+  await hook('active', 'front')
+  await hook('idle', 'moved', { ...behind, from: 'front' })
+  assert.equal(await active(), true)
+  await hook('idle', 'front')
+  // One that was ended from outside never says that it is done.
+  await hook('active', 'killed', behind)
+  assert.equal(await active(), true)
+  await eventually(async () => !(await active()))
+  // A hook from before sessions were told apart.
+  await hook('active')
+  assert.equal(await active(), true)
+})
 
 test('a message from a phone becomes a turn of the agent, and the phone reads all of it', async (t) => {
   const w = await workspace(t)

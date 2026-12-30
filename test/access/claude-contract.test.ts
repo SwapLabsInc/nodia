@@ -174,7 +174,7 @@ async function open(
   mkdirSync(work)
   const told: FromAdapter[] = []
   const asks: Ask[] = []
-  const acts: unknown[] = []
+  const acts: { state?: unknown; session?: unknown; behind?: unknown; from?: unknown }[] = []
   let adapter: LocalPeer | undefined
   let taken = 0
   let mark = 0
@@ -186,7 +186,7 @@ async function open(
         return void told.push(fromAdapter.parse(message))
       }
       // The hooks that say whether the agent works have always come here too.
-      if (message.do === 'activity') return void (acts.push(message.state), peer.send({ re: id }))
+      if (message.do === 'activity') return void (acts.push(message), peer.send({ re: id }))
       const ask: Ask = {
         request: request.parse(message),
         gone: false,
@@ -491,7 +491,7 @@ test('a session in the background has no part in the chat, and says whose conver
   // No phone is asked for that.
   await sleep(real ? 2500 : 100)
   await c.say('do-bash')
-  const worked = () => c.acts.slice(hooks).filter((state) => state === 'active').length >= 2
+  const worked = () => c.acts.slice(hooks).filter(({ state }) => state === 'active').length >= 2
   await c.until(worked, 30_000)
   // Back from the view the screen holds such a session too, and not the one that has the chat.
   c.type('\u001b')
@@ -506,6 +506,10 @@ test('a session in the background has no part in the chat, and says whose conver
   const joined = c.told.flatMap((m) => (m.do === 'chat.join' ? [m.session] : []))
   const moved = c.told.flatMap((m) => (m.do === 'chat.left' ? [m.session] : []))
   assert.deepEqual(moved, joined)
+  // Its hooks tell the sessions apart too: which one it is, and that it is not the one on the screen.
+  assert.equal(c.acts[0].session, joined[0])
+  for (const { session, behind } of c.acts)
+    assert.equal(behind, session === joined[0] ? undefined : true)
 })
 
 test('a fork runs in the background, and the conversation on the screen goes on', async (t) => {
@@ -524,7 +528,7 @@ test('in a terminal of its own inside this one Claude Code has no chat, and take
   // Under tmux or `script` it is not on the terminal that the host made, and has no job either.
   const c = await open(t, {}, {}, true)
   await c.say('do-bash')
-  const worked = () => c.acts.filter((state) => state === 'active').length >= 2
+  const worked = () => c.acts.filter(({ state }) => state === 'active').length >= 2
   await c.until(worked, 30_000)
   await sleep(real ? 3000 : 500)
   // Its own hooks have spoken, so the host says that the chat is off, and the app opens the
