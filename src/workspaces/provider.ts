@@ -7,7 +7,11 @@ import type { Manifest } from './config'
 import type { Entry, Target } from './registry'
 
 export type Handle<P extends Target['provider']> = Extract<Target, { provider: P }>
-export type Command = { program: 'docker' | 'ssh'; args: string[]; luxorProxy?: boolean }
+export type Command = {
+  program: 'docker' | 'ssh' | '/bin/sh'
+  args: string[]
+  luxorProxy?: boolean
+}
 export type Provider = {
   seed: 'git' | 'managed'
   create: (manifest: Manifest, seed?: number) => Promise<void>
@@ -50,10 +54,10 @@ export async function withSeed(
 export const checkout =
   'tar -xof - && git config core.ignorecase false && git -c core.hooksPath=/dev/null reset -q --hard HEAD'
 
-export function execute(
-  { program, args, luxorProxy }: Command,
-  options: { interactive?: boolean; input?: number; timeout?: number } = {}
-) {
+type Options = { interactive?: boolean; input?: number; timeout?: number }
+
+// The raw outcome, for the few callers that have to tell one failure from another.
+export function attempt({ program, args, luxorProxy }: Command, options: Options = {}) {
   const env: NodeJS.ProcessEnv = gitEnv()
   if (luxorProxy) {
     for (const [key, value] of Object.entries(process.env)) {
@@ -62,18 +66,29 @@ export function execute(
   }
   delete env.DOCKER_CONTEXT
   delete env.DOCKER_HOST
-  const r = spawnSync(program, args, {
+  return spawnSync(program, args, {
     encoding: 'utf8',
     env,
     stdio: options.interactive ? 'inherit' : [options.input ?? 'ignore', 'pipe', 'pipe'],
     timeout: options.interactive ? undefined : (options.timeout ?? 120000),
     maxBuffer: 1024 * 1024
   })
+}
+
+export function execute(command: Command, options: Options = {}) {
+  return settled(command, attempt(command, options), options.interactive)
+}
+
+export function settled(
+  { program }: Command,
+  r: ReturnType<typeof attempt>,
+  interactive?: boolean
+) {
   if (r.error)
     throw new Error(
       program + ' failed to start or timed out. Check the installation and connection.'
     )
-  if (options.interactive) return { code: r.status ?? 1, text: '' }
+  if (interactive) return { code: r.status ?? 1, text: '' }
   if (r.status !== 0)
     throw new Error(
       program +

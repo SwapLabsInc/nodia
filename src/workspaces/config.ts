@@ -44,7 +44,7 @@ export function init(project: string) {
   writeFileSync(
     path,
     `version: 1
-# Optional Docker settings
+# Optional container settings, for local Docker and SSH machines
 # workspace:
 #   image: node:24-bookworm
 #   cpu: 2
@@ -84,8 +84,10 @@ export function manifest(project: string, provider: string, trust: boolean): Man
     )
   }
   const value = parsed.data
-  if (provider !== 'docker' && (value.workspace || value.ports?.length))
-    throw new Error('workspace and ports require Docker. Use --ignore-config to skip nodia.yaml.')
+  if (provider === 'luxor' && (value.workspace || value.ports?.length))
+    throw new Error(
+      'workspace and ports only apply to containers. Use --ignore-config to skip nodia.yaml.'
+    )
   if (!trust && (value.setup?.length || value.workspace || value.ports?.length))
     throw new Fault('approval_required')
   return value

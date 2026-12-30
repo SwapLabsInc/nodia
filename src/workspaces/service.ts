@@ -5,7 +5,7 @@ import { scheduleSync } from '../access/owner/schedule'
 import { Fault } from '../errors'
 import { git } from '../seed-plan'
 import { manifest } from './config'
-import { container, dockerTarget } from './docker'
+import { contained, container, dockerTarget, here, there } from './docker'
 import { luxor, luxorTarget } from './luxor'
 import { execute, withSeed, word, type Provider } from './provider'
 import { inventory, locked, lookup, remove, save, type Entry, type Target } from './registry'
@@ -14,16 +14,18 @@ import { bareMetal, sshTarget } from './ssh'
 
 export const providers = [
   { provider: 'docker', pause: true, charges: false },
-  { provider: 'ssh', pause: false, charges: false },
+  { provider: 'ssh', pause: true, charges: false },
   { provider: 'luxor', pause: true, charges: true }
 ]
 
 function backend({ target, workspaceId }: Entry, size?: string): Provider {
   switch (target.provider) {
     case 'docker':
-      return container(target, workspaceId)
+      return container(here, target, workspaceId)
     case 'ssh':
-      return bareMetal(target, workspaceId)
+      return contained(target)
+        ? container(there(target.host), target, workspaceId)
+        : bareMetal(target, workspaceId)
     case 'luxor':
       return luxor(target, workspaceId, size)
   }
@@ -60,7 +62,7 @@ async function prepare(r: Up): Promise<Target> {
       charges(r.acceptCharges)
       return luxorTarget()
     default:
-      return dockerTarget()
+      return { provider: 'docker', ...dockerTarget() }
   }
 }
 
@@ -148,7 +150,9 @@ async function act(request: PortableRequest) {
     }
     if (entry.state === 'creating' || entry.state === 'setting-up') throw new Fault('incomplete')
     if (!provider.pause || !provider.resume)
-      throw new Error('This provider does not support pause or resume.')
+      throw new Error(
+        'This workspace runs without a container and cannot pause. Destroy it and run nodia up again for one that can.'
+      )
     if (request.method === 'portable.pause') {
       await provider.pause()
       entry.state = 'paused'
