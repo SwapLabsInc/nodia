@@ -73,13 +73,23 @@ allowed. Inline scripts, `eval` and style attributes are not.
 
 ## How it connects
 
-- A workspace is asked at its own address first and by a relay second. Losing one never affects another.
+- A workspace is asked at its own address first and by a relay second. Losing one never affects
+  another, and one way that fails or refuses never ends another that still works.
+- After a phone has been removed, the owner's list names a newer route first and keeps the older ones
+  for a while. A workspace that has not stored that list yet refuses the newest ticket, so the app
+  tries the phone's older ones at the same address, newest first.
 - Opening the app asks at most four places for a newer list, side by side, for at most six seconds, and
   shows the first good answer at once. A paused machine that refuses and a sleeping one that says
   nothing delay nobody.
 - "Online" is said per workspace and only of the rows on screen. Each is asked once, a few at a time,
   and the connection is closed again. While the list is in front of you it is asked again every 30
-  seconds. Nothing is asked while the app is in the background or showing another screen.
+  seconds. Hiding the app or leaving the list ends every check at once, also those still waiting.
+- Only a workspace that the signed list names, and that has proven its key, can say that this phone
+  was removed. Then the app says "This phone was removed" and stops asking. Whatever an address or a
+  relay says before that is a hint, because anybody who answers there could say it: the app shows
+  "This workspace refused this phone. It may have been removed on your computer." with Connect again,
+  keeps what it has stored and goes on asking. Once every address that answers refuses and none
+  accepts, it says so once at the top as well.
 - An address ending in `.ts.net` answers only while Tailscale is connected on the phone. When such a
   workspace does not answer, the app says "Check that Tailscale is on". It cannot know whether it is.
 - Starting a paused workspace from the phone needs a relay, because the service that does it has no
@@ -113,6 +123,9 @@ Automated checks run in headless Chromium at 390 × 844. These need a person and
       is on", and the other workspaces are no slower. Connect again and refresh: Online.
 - [ ] A workspace at a public address that is paused: its row says it cannot be reached within a few
       seconds, nothing starts, and the other rows are no slower.
+- [ ] Remove the phone on the computer while a terminal is open on it, with and without a relay: the
+      terminal and the list say that the phone may have been removed and offer Connect again.
+      Reopening the app shows the same list and the same sentence, not the first screen.
 - [ ] The published site inside a frame on another page: only the sentence about opening it by itself.
 - [ ] Right after publishing a release: the installed app still opens. Close it and open it again:
       Settings shows the new version.
