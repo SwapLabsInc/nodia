@@ -376,7 +376,7 @@ async function embedded(t: { after: (f: () => unknown) => void }) {
   const relay = await startRelay({
     origins: [app],
     now: () => Date.now() + ahead,
-    only: { host: host.me.key, owner: net.owner.me.key, route: () => net.route }
+    only: { host: host.me.key, owner: net.owner.me.key, routes: () => [net.route] }
   })
   t.after(() => relay.close())
   return { net, relay, later: (ms: number) => void (ahead += ms) }

@@ -13,6 +13,7 @@ import { connectRelay, type RelayOptions } from '../../src/access/protocol/relay
 import {
   AccessFault,
   type Payloads,
+  type Route,
   type Row,
   type Signed,
   type Snapshot,
@@ -199,9 +200,15 @@ export async function directSnapshot(
     nodes: Placed[]
     // Listed like any sibling, though nothing there will answer.
     absent?: Payloads['node']['siblings']
+    revoked?: string[]
+    // For an owner that has more than one route to hand out.
+    routes?: (peer: string, role: 'device' | 'node') => Promise<Route[]>
   }
 ): Promise<Snapshot> {
-  const { devices = [], nodes, absent = [] } = input
+  const { devices = [], nodes, absent = [], revoked = [] } = input
+  const routes =
+    input.routes ??
+    (async (peer: string, role: 'device' | 'node') => [{ ticket: await net.ticket(peer, role) }])
   const issuedAt = Date.now()
   const expiresAt = issuedAt + day
   const common = { network: net.id, epoch: 1, revision, issuedAt }
@@ -235,7 +242,7 @@ export async function directSnapshot(
         until: expiresAt,
         rows,
         tombstones: [],
-        routes: [{ ticket: await net.ticket(d.me.key, 'device') }]
+        routes: await routes(d.me.key, 'device')
       }
     })
   for (const n of nodes)
@@ -246,7 +253,7 @@ export async function directSnapshot(
         kind: 'node',
         ...common,
         target: n.target,
-        routes: [{ ticket: await net.ticket(n.me.key, 'node') }],
+        routes: await routes(n.me.key, 'node'),
         siblings: placed.filter((s) => s.key !== n.me.key)
       }
     })
@@ -257,7 +264,7 @@ export async function directSnapshot(
       expiresAt,
       devices: devices.map((d) => ({ key: d.me.key, scopes, until: expiresAt })),
       nodes: nodes.map((n) => n.me.key),
-      revoked: []
+      revoked
     },
     audience
   )

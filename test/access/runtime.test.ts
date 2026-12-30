@@ -27,7 +27,7 @@ import {
   type Target
 } from '../../src/access/protocol/schema'
 import { sign } from '../../src/access/protocol/signed'
-import { forReader } from '../../src/access/protocol/snapshot'
+import { forReader, openEnvelope, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { startRelay } from '../../src/access/relay/server'
 import {
   bundle,
@@ -44,7 +44,7 @@ import {
   sweep,
   type Placed
 } from './guest'
-import { actor, network, targetOf, type Actor } from './network'
+import { actor, day, network, targetOf, type Actor } from './network'
 import { defaultApp, pairPhone } from './owner-computer'
 
 const code = (expected: string) => (error: unknown) => {
@@ -674,6 +674,80 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
       const health = (await (await fetch(n.url + 'healthz')).json()) as { connections: number }
       return health.connections === 1
     })
+})
+
+test('after a revocation a phone that was away gets in on the older route, and the revoked one on none', async (t) => {
+  const w = await alone(t, 2)
+  const { net } = w
+  const [told, other] = w.nodes
+  const [revoked, away] = await Promise.all([actor(), actor()])
+  const one = await w.snapshot(1, { devices: [revoked, away] })
+  for (const n of w.nodes) await deliver(n.guest, n.target, one)
+  // What each phone holds from before, and all that the one that was away will ever have heard.
+  const old = {
+    revoked: await net.ticket(revoked.me.key, 'device'),
+    away: await net.ticket(away.me.key, 'device')
+  }
+  const live = await w.phone(revoked, other)
+
+  // The owner revokes one phone and moves to a new route. The older route stays for a while, for
+  // whoever has not heard, and both now say who is no longer welcome.
+  const fresh = await actor()
+  const route = await routeId(fresh.me.key)
+  const gone = [revoked.me.key]
+  const routes = async (peer: string, role: 'device' | 'node') => {
+    const issued = { route, peer, role, issuedAt: Date.now(), expiresAt: Date.now() + day }
+    const newer = { ticket: await sign('route-ticket', issued, fresh.me) }
+    const older = { ticket: await net.ticket(peer, role) }
+    if (role === 'device') return [newer, older]
+    return [
+      {
+        ...newer,
+        denials: await sign('route-denials', { route, revision: 1, peers: gone }, fresh.me)
+      },
+      { ...older, denials: await net.denials(1, gone) }
+    ]
+  }
+  const two = await w.snapshot(2, { devices: [away], revoked: gone, routes })
+  // Only one runtime is told. Its sibling does not know the new route yet, and hears all the same.
+  await deliver(told.guest, told.target, two)
+  await eventually(async () => (await status(other.guest, other.target)).version?.revision === 2)
+  // Whichever notices first ends it: the runtime, or its own server at the door.
+  assert.match(await live.channel.closed, /relay|peer|closed|revoked/)
+
+  const p = new Phone(away)
+  t.after(() => p.close())
+  await reached(() => p.connect({ url: other.url, ticket: old.away }, other.me.key, other.target))
+  const { snapshot } = await p.channel.call('directory.fetch', { have: { epoch: 1, revision: 1 } })
+  assert.equal(snapshot!.manifest.body, two.manifest.body)
+  const turnedAway = (url: string) =>
+    connectRelay({ url, identity: revoked.me, ticket: old.revoked }).then(
+      (link) => void link.close(),
+      (error) => error instanceof AccessFault && error.code === 'revoked'
+    )
+  for (const n of w.nodes) await eventually(() => turnedAway(n.url))
+
+  // Once the owner stops listing the older route, a ticket for it leads nowhere any more.
+  const waiting = await connectRelay({ url: other.url, identity: away.me, ticket: old.away })
+  const left = new Promise<string>((resolve) => (waiting.onclose = resolve))
+  const three = await w.snapshot(3, {
+    devices: [away],
+    revoked: gone,
+    routes: async (peer, role) => (await routes(peer, role)).slice(0, 1)
+  })
+  await deliver(other.guest, other.target, three)
+  assert.equal(await left, 'expired')
+  await assert.rejects(
+    connectRelay({ url: other.url, identity: away.me, ticket: old.away }),
+    code('unauthorized')
+  )
+  const verified = await verifySnapshot(snapshot, net.owner.me.key, away.me.key)
+  const view = await openEnvelope('device', verified, away.me.key, away.keys.seal)
+  const again = new Phone(away)
+  t.after(() => again.close())
+  await reached(() =>
+    again.connect({ url: other.url, ticket: view.routes[0].ticket }, other.me.key, other.target)
+  )
 })
 
 // The process that owns one terminal: the parent of the program it started.

@@ -4,10 +4,10 @@ import { join } from 'node:path'
 import { accept } from '../protocol/channel'
 import { limits } from '../protocol/limits'
 import type { Pipe } from '../protocol/pipe'
-import { AccessFault, directly, relayed, snapshot } from '../protocol/schema'
+import { AccessFault, relayed, snapshot } from '../protocol/schema'
 import { startRelay, type Relay } from '../relay/server'
 import { ActivityReporter, activityIntervals } from './activity'
-import { Links, routeOf } from '../local/links'
+import { Links, ticketOf } from '../local/links'
 import { LocalPeer } from '../local/peer'
 import { Replica } from './replica'
 import { Session } from './session'
@@ -107,7 +107,11 @@ export async function runDaemon(workspace: string, program: string) {
 
   function dial() {
     const given = replica.mine?.routes ?? []
-    const own = direct ? directly(given, `http://127.0.0.1:${direct.port}/`) : []
+    // On every route, so that its own server knows each one's denials and a phone that still holds
+    // a ticket for an older one finds this runtime there.
+    const own = direct
+      ? given.map((r) => ({ ...r, relay: `http://127.0.0.1:${direct!.port}/` }))
+      : []
     links.set([...relayed(given), ...own])
   }
 
@@ -182,7 +186,11 @@ export async function runDaemon(workspace: string, program: string) {
       only: {
         host: replica.me.key,
         owner: saved.owner,
-        route: () => replica.mine?.routes[0] && routeOf(replica.mine.routes[0])
+        routes: () =>
+          (replica.mine?.routes ?? [])
+            .map(ticketOf)
+            .filter((ticket) => ticket.expiresAt > Date.now())
+            .map((ticket) => ticket.route)
       }
     })
   }

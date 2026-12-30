@@ -1,7 +1,7 @@
 import { connect } from '../protocol/channel'
 import type { Pipe } from '../protocol/pipe'
 import { connectRelay, type RelayLink } from '../protocol/relay-client'
-import { AccessFault, directly } from '../protocol/schema'
+import { AccessFault } from '../protocol/schema'
 import type { Replica } from './replica'
 
 // One round may take this long however many siblings are paused, one sibling this long of it, and
@@ -53,26 +53,41 @@ async function within<T>(signal: AbortSignal, task: Promise<T>, discard?: (late:
   }
 }
 
-// Dials one address of a sibling with this runtime's own ticket, and asks for the sibling there.
+// Dials one address of a sibling with this runtime's own tickets, and asks for the sibling there.
+// A sibling that has not heard of the newest route yet still takes a ticket for an older one.
 async function dial(replica: Replica, url: string, peer: string, signal: AbortSignal) {
-  const [route] = directly(replica.mine?.routes ?? [], url)
-  if (!route) throw new AccessFault('unavailable')
-  const { relay, ticket, denials } = route
   // A sibling that is there answers quickly. One that is paused must not use up the whole attempt.
   const reaching = limit(dialMs, signal)
-  const link = await connectRelay({
-    url: relay,
-    identity: replica.me,
-    ticket,
-    denials,
-    signal: reaching.signal
-  }).finally(() => reaching.end())
-  const close = () => link.close()
+  let link: RelayLink | undefined
+  let refusal: unknown = new AccessFault('unavailable')
+  try {
+    for (const { ticket, denials } of replica.mine?.routes ?? []) {
+      try {
+        link = await connectRelay({
+          url,
+          identity: replica.me,
+          ticket,
+          denials,
+          signal: reaching.signal
+        })
+        break
+      } catch (error) {
+        refusal = error
+        const code = error instanceof AccessFault ? error.code : undefined
+        if (code !== 'unauthorized' && code !== 'expired') throw error
+      }
+    }
+  } finally {
+    reaching.end()
+  }
+  if (!link) throw refusal
+  const dialled = link
+  const close = () => dialled.close()
   // Closing the link is what ends a wait for the circuit.
   signal.addEventListener('abort', close, { once: true })
   try {
     signal.throwIfAborted()
-    return { pipe: await link.open(peer), close }
+    return { pipe: await dialled.open(peer), close }
   } catch (error) {
     close()
     throw error

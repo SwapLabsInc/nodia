@@ -68,9 +68,11 @@ export type CoreOptions = {
   now?: () => number
   // How long a congested peer may go without reading before it is dropped.
   wedgeMs?: number
-  // An embedded relay serves one route and one host, so it can never proxy for a sibling. `owner` is
-  // the network's owner key, whose pass lets a pairing mailbox in on a route of its own.
-  only?: { route: () => string | undefined; host: string; owner: string }
+  // An embedded relay serves one host, so it can never proxy for a sibling, on the routes that host
+  // is on now. After a revocation those are several: phones that were away still hold a ticket for
+  // an older one. `owner` is the network's owner key, whose pass lets a pairing mailbox in on a
+  // route of its own.
+  only?: { routes: () => string[]; host: string; owner: string }
 }
 
 export class Connection {
@@ -235,7 +237,8 @@ export class RelayCore {
     if (
       only &&
       !lodging &&
-      (ticket.route !== only.route() || (ticket.role === 'authority' && ticket.peer !== only.host))
+      (!only.routes().includes(ticket.route) ||
+        (ticket.role === 'authority' && ticket.peer !== only.host))
     )
       throw new AccessFault('unauthorized')
     return ticket
@@ -472,8 +475,12 @@ export class RelayCore {
   }
   private sweep() {
     const now = this.now()
+    const served = this.options.only?.routes()
     for (const connection of [...this.connections]) {
       if (now >= connection.expiresAt) connection.end('expired')
+      // Nobody is left to reach on a route that the host is no longer on.
+      else if (served && connection.route && !served.includes(connection.route))
+        connection.end('expired')
       else if (now - connection.heard > budget.silentMs) connection.end('silent')
       else if (now - connection.heard > budget.pingMs) connection.tell({ t: 'ping' })
     }
