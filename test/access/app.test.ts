@@ -2619,9 +2619,22 @@ describe('without a relay', { concurrency: 4 }, () => {
       const scrolled = await list.evaluate((choices) => choices.scrollTop)
       assert.ok(scrolled > 0)
       const box = (await row('quiet-one').boundingBox())!
+      await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('dialog label')]
+        Object.assign(window, { rows })
+      })
       // Answers have arrived, and rows above have changed what they say.
       await eventually(async () => /Paused/.test(await row('sleeper-00').innerText()))
       assert.equal(await list.evaluate((choices) => choices.scrollTop), scrolled)
+      // They are the rows that were there, each changed where it stands.
+      assert.deepEqual(
+        await page.evaluate(() => {
+          const before = (window as unknown as { rows: Element[] }).rows
+          const now = [...document.querySelectorAll('dialog label')]
+          return [before.length, before.every((row, index) => row === now[index])]
+        }),
+        [13, true]
+      )
       // A finger that was on its way to the last row lands on the last row.
       await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
       await sheet.getByText('Waiting for quiet-one to answer…').waitFor()
