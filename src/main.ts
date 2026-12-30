@@ -18,7 +18,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { id, isNodiaName, localHub } from './hub'
-import { arm, exclusive, readLease, resources, saveState } from './policy'
+import { arm, exclusive, readLabel, readLease, resources, saveLabel, saveState } from './policy'
 import { fleet, launched } from './fleet'
 import { ensureGitRelay } from './git-relay'
 import { prepare, proxy, withSession } from './ssh'
@@ -34,6 +34,7 @@ import { Fault } from './errors'
 import { rpc, type WorkspaceCommand } from './rpc'
 import { awayFor, awayMs, powerCli, powerUsage } from './power'
 import { checkpointCli, checkpointUsage } from './checkpoint-cli'
+import { recipe } from './orca-recipe'
 
 import { accessCli, accessUsage } from './access/owner'
 import { takeBack } from './access/owner/authority'
@@ -62,6 +63,8 @@ ${powerUsage}
 ${checkpointUsage}`
 
 async function main([mode, arg, ...options]: string[]) {
+  // Orca runs this file with no arguments as the recipe of a VM. Nobody else sets that variable.
+  if (!mode && process.env.ORCA_VM_MODE) return recipe()
   if (!mode || mode === '--help') return console.log(usage)
   if (standalone(mode, arg, options[0])) return cli(mode, process.argv.slice(3))
   if (['pair', 'devices', 'access', 'agent'].includes(mode))
@@ -144,8 +147,10 @@ async function workspace(input: WorkspaceCommand) {
           throw new Fault('stale_instance')
         }
         await verifyPoint(hub, p)
+        // The new machine is the same workspace, and is called what the old one was.
+        const label = readLabel(dir)
         const result = await instance(
-          { mode: 'create', name: candidate, size: input.size, expected },
+          { mode: 'create', name: candidate, size: input.size, expected, label },
           logical,
           p
         )
@@ -185,7 +190,9 @@ async function instance(
     borrowCredentials,
     login,
     agent,
-    trustedRepository
+    trustedRepository,
+    awayMs: approved,
+    label
   }: WorkspaceCommand,
   logical: string,
   restore?: Point
@@ -259,8 +266,10 @@ async function instance(
         rmSync(dir, { recursive: true, force: true })
       }
       credentials()
-      // Read before anything is started. A VM that cannot be bounded must not come to exist.
-      const away = awayMs()
+      // Known before anything is started. A VM that cannot be bounded must not come to exist. A
+      // running time that was approved with the plan is the one to use: the setting may have
+      // changed since, and nobody was shown what it says now.
+      const away = approved ?? awayMs()
       checkRemote(restore?.project ?? process.cwd())
       await hub.doctor()
       const abort = new AbortController()
@@ -291,6 +300,7 @@ async function instance(
       if (fast) writeFileSync(join(dir, 'seed-enabled'), JSON.stringify(fast), { mode: 0o600 })
       if (logical !== name)
         writeFileSync(join(dir, 'logical'), logical, { mode: 0o600, flag: 'wx' })
+      if (label) saveLabel(dir, label)
       const pendingAt = Date.now()
       if (operationId) writeFileSync(operation, operationId, { mode: 0o600, flag: 'wx' })
       saveState(dir, { pendingAt })
@@ -478,6 +488,8 @@ async function instance(
       return
     }
     if (mode === 'resume') {
+      // A workspace may have been renamed, or made before names were kept.
+      if (label && label !== readLabel(dir)) saveLabel(dir, label)
       const old = readLease(dir, boxId, sandboxId)
       const away = awayFor(boxId + '.' + sandboxId)
       const paused = await withSession(sandboxId, async (session) => session.state === 'PAUSED')
