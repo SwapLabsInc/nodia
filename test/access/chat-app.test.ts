@@ -766,7 +766,7 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await page.getByText('The cookie is renewed').waitFor()
     assert.equal(w.held('chat.read'), 1)
     const attach = Promise.withResolvers<void>()
-    const attached = { cursor: 0, gap: false, info, leaseUntil: Date.now() + 300_000 }
+    const attached = { cursor: 0, gap: false, shown: 0, info, leaseUntil: Date.now() + 300_000 }
     w.say.on['terminal.attach'] = async () => (await attach.promise, attached)
     await button(page, 'Terminal').click()
     await eventually(() => w.held('terminal.attach') === 1 && w.held('chat.read') === 0)
