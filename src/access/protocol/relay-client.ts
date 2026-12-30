@@ -28,6 +28,8 @@ export type RelayOptions = {
   ticket?: Signed
   denials?: Signed
   mailbox?: string
+  // Only at a workspace's own address: lets the owner's computer hold a pairing mailbox there.
+  pass?: Signed
   transport?: 'auto' | 'websocket' | 'http'
   signal?: AbortSignal
   // Hosts only. The relay's claim about a role is a hint. The channel proves who is calling.
@@ -272,7 +274,7 @@ export class RelayLink {
     return message
   }
   async start() {
-    const { url, identity, ticket, denials, mailbox } = this.options
+    const { url, identity, ticket, denials, mailbox, pass } = this.options
     const challenge = await this.step()
     if (challenge.t !== 'challenge') throw new AccessFault('invalid', 'Unsupported relay')
     const route = ticket && (JSON.parse(ticket.body) as Bodies['route-ticket']).route
@@ -284,7 +286,7 @@ export class RelayLink {
           identity
         )
       : undefined
-    this.send({ t: 'hello', ticket, denials, mailbox, proof })
+    this.send({ t: 'hello', ticket, denials, mailbox, pass, proof })
     const welcome = await this.step()
     if (welcome.t !== 'welcome') throw new AccessFault('invalid', 'Unsupported relay')
     this.expiresAt = welcome.expiresAt
