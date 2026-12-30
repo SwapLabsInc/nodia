@@ -2243,6 +2243,23 @@ describe('without a relay', { concurrency: 4 }, () => {
           [x, y]
         )
 
+      // The menu of the list puts one of its rows where the button that opens it is. A second tap
+      // of the same finger does not press that row, which would lead away from the list.
+      const more = (await page.getByRole('button', { name: 'More', exact: true }).boundingBox())!
+      const [mx, my] = [more.x + more.width / 2, more.y + more.height / 2]
+      await twice(mx, my)
+      await settle(700)
+      await sheet.getByRole('button', { name: /^Sort by/ }).waitFor()
+      assert.equal(
+        await page.evaluate(
+          ([x, y]) => document.elementFromPoint(x, y)?.closest('.item')?.textContent,
+          [mx, my]
+        ),
+        'Connect to another computer'
+      )
+      await page.keyboard.press('Escape')
+      await sheet.waitFor({ state: 'detached' })
+
       // A screen so short that the sheet's own Disconnect would lie where the button behind it is.
       await page.setViewportSize({ width: 390, height: 600 })
       await page.getByRole('button', { name: 'Settings' }).click()
