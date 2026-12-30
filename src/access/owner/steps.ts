@@ -89,7 +89,12 @@ async function machine(
       )
     else if (tailscale.state === 'stopped')
       carryOn = await elsewhere(`Tailscale on ${host} is not running`, 'sudo tailscale up')
-    else if (tailscale.state === 'login')
+    else if (tailscale.state === 'approval') {
+      stderr.write(
+        `Your Tailscale network has not approved ${host} yet: approve it on the machines page of the Tailscale admin console, then press Enter (n to skip).\n`
+      )
+      carryOn = !/^n/i.test((await prompt.question('')).trim())
+    } else if (tailscale.state === 'login')
       carryOn = tailscale.url
         ? await browser(`Tailscale on ${host} is not signed in`, tailscale.url, 'login')
         : await elsewhere(

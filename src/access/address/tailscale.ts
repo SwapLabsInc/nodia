@@ -21,6 +21,8 @@ const messages = {
     `Tailscale is not installed on ${at}. Install it and sign in, then try again.`,
   stopped: (at: Where) => `Tailscale is not running on ${at}. Start it, then try again.`,
   login: (at: Where) => `Tailscale on ${at} is not signed in. Sign in there, then try again.`,
+  approval: (at: Where) =>
+    `Your Tailscale network has not let ${at} in yet. Approve it on the machines page of the Tailscale admin console, then try again.`,
   consent: (at: Where) =>
     `Your Tailscale network has not allowed HTTPS addresses for ${at} yet. Allow it once, then try again.`,
   operator: (at: Where) =>
@@ -161,7 +163,8 @@ async function inspect(
   const name = (Self?.DNSName ?? '').replace(/\.$/, '').toLowerCase()
   const host = hostName.test(name) ? name : undefined
   if (BackendState === 'Stopped') return { tailscale: { state: 'stopped' }, host }
-  if (BackendState === 'NeedsLogin' || BackendState === 'NeedsMachineAuth')
+  if (BackendState === 'NeedsMachineAuth') return { tailscale: { state: 'approval' }, host }
+  if (BackendState === 'NeedsLogin')
     return { tailscale: { state: 'login', url: trusted(AuthURL) }, host }
   if (BackendState !== 'Running' || !host) throw fault('unknown', at)
   // Empty while the network has HTTPS certificates turned off.

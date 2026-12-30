@@ -30,6 +30,8 @@ export type Tailscale =
   | { state: 'ready'; host: string; account?: string }
   | { state: 'missing' }
   | { state: 'stopped' }
+  // Signed in, and the network wants somebody who runs it to approve the machine.
+  | { state: 'approval' }
   // A person has to open `url` once: to sign this machine in, or to allow HTTPS for the network.
   | { state: 'login' | 'consent'; url?: string }
 

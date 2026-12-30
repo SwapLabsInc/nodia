@@ -25,7 +25,11 @@ export class Line {
   // Set by `begin` once the connection is of use.
   channel?: Channel<'runtime'>
   closed = false
+  // The one that `begin` is busy with. It can end or be given up before there is an answer.
+  private beginning?: Channel<'runtime'>
   private wakeUp?: () => void
+  // Somebody is looking again: the next wait is none.
+  private hurry = false
   constructor(
     private open: () => Promise<Channel<'runtime'>>,
     private status: (status: Status) => void
@@ -34,17 +38,22 @@ export class Line {
   async run(begin: (channel: Channel<'runtime'>) => Promise<void>, lost?: () => void) {
     for (let attempt = 0; !this.closed; attempt++) {
       let refused = false
-      let channel: Channel<'runtime'> | undefined
       this.status({ kind: 'connecting' })
       try {
-        channel = await this.open()
-        await begin(channel)
+        const channel = (this.beginning = await this.open())
+        try {
+          await begin(channel)
+        } catch (error) {
+          // Nobody else knows of this connection, and a relay allows each phone only so many.
+          channel.close()
+          throw error
+        } finally {
+          this.beginning = undefined
+        }
         attempt = 0
         this.status({ kind: 'live' })
         await channel.closed
       } catch (error) {
-        // Nobody else knows of a connection that was of no use.
-        channel?.close()
         const code = error instanceof AccessFault ? error.code : 'unavailable'
         if (code !== 'unavailable') {
           if (!this.closed) this.status({ kind: 'ended', reason: (error as Error).message, code })
@@ -56,8 +65,10 @@ export class Line {
       lost?.()
       if (this.closed) return
       this.status({ kind: refused ? 'refused' : 'waiting' })
+      if (this.hurry) attempt = 0
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, retryDelay(attempt))
+        const timer = setTimeout(resolve, this.hurry ? 0 : retryDelay(attempt))
+        this.hurry = false
         this.wakeUp = () => {
           clearTimeout(timer)
           resolve()
@@ -66,12 +77,13 @@ export class Line {
     }
   }
   reconnect() {
-    this.channel?.close()
+    this.hurry = true
+    ;(this.channel ?? this.beginning)?.close()
     this.wakeUp?.()
   }
   close() {
     this.closed = true
-    this.channel?.close()
+    ;(this.channel ?? this.beginning)?.close()
     this.wakeUp?.()
   }
 }
@@ -134,6 +146,14 @@ export class TerminalSession {
     channel.onevent = (event) => {
       if (event.event === 'terminal.info' && event.info.life === this.info.life)
         this.learn(event.info)
+      // Its process is gone and the workspace is not. Asking again tells what became of it. One that
+      // had finished has nothing more to say, and what it said stays.
+      if (
+        event.event === 'terminal.detached' &&
+        event.life === this.info.life &&
+        this.info.state === 'running'
+      )
+        channel.close()
     }
     const { cursor, gap, info } = await channel.call('terminal.attach', {
       ...this.target,

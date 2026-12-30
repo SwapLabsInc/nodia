@@ -1021,6 +1021,118 @@ test('reinstalling with another address, another name or none takes effect and e
   process.kill(Number(pid), 0)
 })
 
+test('a program at the computer is shown to its last line, however slowly that is read', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const program = join(node.home, '.nodia-runtime', workspace, 'runtime.cjs')
+  const script =
+    'i=0; while [ $i -lt 9 ]; do i=$((i+1)); printf %100000s | tr " " $i; done; echo END'
+  const agent = spawn(process.execPath, [program, 'agent', workspace, '--', 'sh', '-c', script], {
+    env: envs.get(node.home),
+    stdio: ['pipe', 'pipe', 'ignore']
+  })
+  t.after(() => agent.kill('SIGKILL'))
+  const closed = once(agent, 'close')
+  let said = ''
+  // Nobody reads for a while, and then a little at a time.
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  agent.stdout.on('data', (chunk) => {
+    said += chunk
+    agent.stdout.pause()
+    setTimeout(() => agent.stdout.resume(), 5)
+  })
+  const [code] = await closed
+  assert.equal(code, 0)
+  assert.equal(said.length, 900_000 + 'END\r\n'.length)
+  assert.ok(said.endsWith('9END\r\n'))
+
+  // More than is kept while nobody reads cannot be shown whole, and that is said.
+  const flood = spawn(
+    process.execPath,
+    [program, 'agent', workspace, '--', 'sh', '-c', 'printf %3000000s; echo END'],
+    { env: envs.get(node.home), stdio: ['pipe', 'pipe', 'pipe'] }
+  )
+  t.after(() => flood.kill('SIGKILL'))
+  const over = once(flood, 'close')
+  let warned = ''
+  let shown = ''
+  flood.stderr.on('data', (chunk) => (warned += chunk))
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  flood.stdout.on('data', (chunk) => (shown += chunk))
+  await over
+  assert.ok(shown.length < 3_000_000 && shown.endsWith('END\r\n'))
+  assert.match(warned, /missing here/)
+})
+
+test('typing at the computer takes a terminal back with its first word, and removing leaves nothing', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const who = await actor()
+  await deliver(node.guest, node.target, await w.snapshot(1, { devices: [who] }))
+  const desk = spawn(
+    process.execPath,
+    [join(node.home, '.nodia-runtime', workspace, 'runtime.cjs'), 'agent', workspace, '--', 'cat'],
+    { env: envs.get(node.home), stdio: ['pipe', 'pipe', 'ignore'] }
+  )
+  t.after(() => desk.kill('SIGKILL'))
+  let said = ''
+  desk.stdout.on('data', (chunk) => (said += chunk))
+  const p = await w.phone(who)
+  const task = await eventually(async () => (await p.channel.call('terminal.list', {})).at(0))
+  await p.attach(task)
+  // Somebody takes over on the phone, and then a few lines are pasted at the computer.
+  const { terminal, life } = task
+  await eventually(async () => {
+    desk.stdin.write('ready\n')
+    return said.includes('ready')
+  })
+  assert.equal((await p.channel.call('terminal.claim', { terminal, life })).writer, 'you')
+  for (const line of ['first', 'second', 'third']) {
+    desk.stdin.write(line + '\n')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  await eventually(() => said.includes('third'))
+  // Once as it was typed and once from the program, each in its place.
+  assert.deepEqual(
+    said.match(/first|second|third/g)?.filter((word, i, all) => all.indexOf(word) === i),
+    ['first', 'second', 'third']
+  )
+
+  // What is no message ends that connection, and not the terminal behind it.
+  // Said from inside that directory, because a socket's path has to be short.
+  const say = `const body = Buffer.from(process.argv[2])
+    const host = require('node:net').connect(process.argv[1])
+    host.write(Buffer.concat([Buffer.from([0, 0, 0, body.length, 0]), body]))
+    host.on('close', () => process.exit(0))`
+  const cwd = join(node.home, '.nodia-runtime', workspace, 't')
+  for (const nonsense of ['null', '{', '7'])
+    execFileSync(process.execPath, ['-e', say, terminal.slice(3) + '.sock', nonsense], {
+      cwd,
+      timeout: 5000
+    })
+  desk.stdin.write('fourth\n')
+  await eventually(() => said.includes('fourth'))
+
+  // One program is running, one has ended, and a daemon hangs. None of them outlives the workspace.
+  await p.channel.call('terminal.create', { kind: 'shell', ...size }).then(async (shell) => {
+    await p.attach(shell)
+    await p.write(shell, 'exit\n')
+  })
+  process.kill(daemonPid(node.home, node.target), 'SIGSTOP')
+  await w.run(node, 'remove')
+  await eventually(() => {
+    const mine = execFileSync('/bin/sh', [
+      '-c',
+      'ps -eo args | grep -F "$1" || true',
+      '-',
+      node.home
+    ])
+    return !/daemon|host/.test(mine.toString().replace(/grep.*/g, ''))
+  })
+})
+
 test('a phone that leaves or loses its access while a terminal is being opened gets none', async () => {
   const { Session } = await import('../../src/access/runtime/session')
   const [owner, phone] = [await actor(), await actor()]
@@ -1068,6 +1180,27 @@ test('a phone that leaves or loses its access while a terminal is being opened g
     await assert.rejects(attached)
     assert.deepEqual([peer.closed, peer.asked], [1, []])
   }
+  // One that is already open ends with its access, and a phone that stays connected hears of it.
+  const events: object[] = []
+  const live = new Session(
+    replica as never,
+    {
+      open: async () => ({
+        close() {},
+        ask: async () => ({ cursor: 0, gap: false, info: {} })
+      })
+    } as never,
+    phone.me.key,
+    () => {},
+    () => {}
+  )
+  live.channel = { open: true, emit: (event: object) => void events.push(event) } as never
+  const { handlers } = live.accept({ protocol: 1, surface: 'runtime', audience: owner.me.key })
+  await handlers['terminal.attach']!({ ...terminal, stream: 1 })
+  assert.deepEqual(events, [])
+  live.detachAll()
+  assert.deepEqual(events, [{ event: 'terminal.detached', ...terminal, reason: 'access' }])
+
   // Its connection ends.
   await begin((session) => {
     session.channel!.close('closed')

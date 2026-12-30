@@ -101,9 +101,7 @@ const top = (title: string, sub: Part, left: Part, ...right: Part[]) =>
   )
 const waiting = (text: string) => h('p', { class: 'quiet', attrs: { role: 'status' } }, text)
 const sentences: Partial<Record<FaultCode, string>> = {
-  revoked: 'This phone was removed. Its access has ended.',
-  unauthorized: 'This phone is not allowed to open this.',
-  not_found: 'This program is no longer there.'
+  revoked: 'This phone was removed. Its access has ended.'
 }
 // A fault that carries nothing but its code has no words a person could read.
 function words(error: unknown) {
@@ -1468,16 +1466,18 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
   })
 }
 
+// What ended a session, where that is said the same way whatever a workspace says about it.
+const endings: Record<string, string | undefined> = {
+  revoked: sentences.revoked,
+  unauthorized: 'This phone may only see the list now.',
+  not_found: 'This program is no longer there.'
+}
 // How the connection to a session stands, in the words that both of its views use.
 function linked(state: Status) {
   if (state.kind === 'connecting') return 'Connecting…'
   if (state.kind === 'refused') return refusedLine
   if (state.kind === 'waiting') return 'Connection lost. Trying again…'
-  if (state.kind !== 'ended') return ''
-  const code = (state.code ?? 'unavailable') as FaultCode
-  // These two are said the same way whatever else a workspace says about them.
-  const fixed = code === 'revoked' || code === 'not_found' ? sentences[code] : undefined
-  return fixed ?? words(new AccessFault(code, state.reason))
+  return state.kind === 'ended' ? (endings[state.code ?? ''] ?? state.reason) : ''
 }
 
 type View = 'chat' | 'terminal'
@@ -1628,8 +1628,9 @@ function session(row: Row, info: TerminalInfo, running: number) {
       copy.hidden = true
       const describeState = () => {
         const { writer, state: running, exitCode } = session.info
-        if (state.kind !== 'ended' && running === 'exited')
-          return `Finished with code ${exitCode ?? 'unknown'}.`
+        // What ended the access of this phone is said before what became of the program.
+        const shut = state.kind === 'ended' && ['revoked', 'unauthorized'].includes(state.code!)
+        if (!shut && running === 'exited') return `Finished with code ${exitCode ?? 'unknown'}.`
         if (state.kind !== 'ended' && running === 'lost') return 'Cut off when its machine stopped.'
         return (
           linked(state) || (writer === 'you' ? '' : 'Someone else is typing on another device.')
@@ -1832,11 +1833,12 @@ async function waking(row: Row) {
       }
     }
     async function begin(status: Reply<'authority', 'status'>) {
+      // First of all, so that a second tap finds no button.
+      fill(body, waiting('Starting…'))
       const operation = 'op-' + hex(random(16))
       // Kept before anything is sent. After a reload the phone asks about this one, and starts no other.
       const open = { ...((await load('wake')) ?? {}), [key]: operation }
       await keep((store) => store.put(open, 'wake'))
-      fill(body, waiting('Starting…'))
       const channel = await network.authority()
       try {
         await channel.call('wake', {
