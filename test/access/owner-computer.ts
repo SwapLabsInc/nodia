@@ -2,12 +2,14 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -49,7 +51,8 @@ function tools() {
   for (const from of (process.env.PATH ?? '').split(':').reverse())
     for (const tool of existsSync(from) ? readdirSync(from) : [])
       if (!/^tailscaled?$/.test(tool)) {
-        rmSync(join(dir, tool), { force: true })
+        // Not `rmSync`: older Node.js follows a link to a directory and refuses.
+        if (lstatSync(join(dir, tool), { throwIfNoEntry: false })) unlinkSync(join(dir, tool))
         symlinkSync(join(from, tool), join(dir, tool))
       }
   return (withoutTailscale = dir)

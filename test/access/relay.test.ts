@@ -81,6 +81,32 @@ for (const websocket of [true, false])
     channel.close()
   })
 
+test('a connection that fails while it is being made fails once, however this Node.js reports it', async (t) => {
+  // Some versions report the closing of a connection that is not open yet from inside `close`.
+  const { WebSocket: real } = globalThis
+  t.after(() => void (globalThis.WebSocket = real))
+  let closed = 0
+  class Reporting {
+    onerror?: () => void
+    onclose?: () => void
+    constructor() {
+      setTimeout(() => this.onerror?.(), 5)
+    }
+    close() {
+      closed++
+      this.onerror?.()
+      this.onclose?.()
+    }
+  }
+  globalThis.WebSocket = Reporting as never
+  const phone = await actor()
+  await assert.rejects(
+    connectRelay({ url: 'http://127.0.0.1:9/', identity: phone.me, transport: 'websocket' }),
+    code('unavailable')
+  )
+  assert.equal(closed, 1)
+})
+
 for (const websocket of [true, false])
   test(`a key gets past a burst of output, and what was typed before leaving arrives, over ${websocket ? 'WebSocket' : 'HTTP'}`, async (t) => {
     const { join } = await setup(t, { websocket })

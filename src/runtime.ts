@@ -78,7 +78,7 @@ export async function hubState(limitMs = 3000) {
   }
 }
 
-function supportsAgentBox(version: string) {
+export function supportsAgentBox(version: string) {
   const [major, minor] = version.replace(/^v/, '').split('.').map(Number)
   return major > 22 || (major === 22 && minor >= 15)
 }
