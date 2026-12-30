@@ -297,10 +297,33 @@ async function relayed4(t: TestContext) {
   const [way] = relayed(after.view.routes).slice(-1)
   const node = after.view.rows[0].node!
   const last = await new Phone(kept).connect({ url, ticket: way.ticket }, node)
+  // Not while an authority holds a lease: with everything forgotten, nothing here could end it.
+  // This one has not answered, so no pass touches the record of what it holds.
+  const service = await actor()
+  const set = ['access', 'authority', 'set', `--key=${service.me.key}`, `--seal=${service.seal}`]
+  assert.equal((await pc.nodia([...set, one.workspaceId])).code, 0)
+  const { workspace, incarnation, generation } = after.view.rows[0]
+  const lease = { workspace, incarnation, generation, instance: 'box.vm', epoch: 0 }
+  const held = join(pc.home, '.nodia', 'access', 'delegations.json')
+  const leases = JSON.stringify({
+    version: 1,
+    delegations: [{ ...lease, authority: service.me.key }]
+  })
+  writeFileSync(held, leases, { mode: 0o600 })
+  const refused = await pc.nodia(['access', 'reset', '--confirm'])
+  assert.notEqual(refused.code, 0)
+  assert.match(refused.stderr, /authority remove/)
+  assert.deepEqual(await last.channel.call('terminal.list', {}), [])
+  assert.equal((await pc.nodia(['access', 'authority', 'remove', '--force'])).code, 0)
   const reset = await pc.nodia(['access', 'reset', '--confirm'])
   assert.equal(reset.code, 0, reset.stderr)
   await last.channel.closed
   await assert.rejects(new Phone(kept).connect({ url, ticket: way.ticket }, node), code('revoked'))
+  // Without records there is no authority to remove, and a reset is the only way out.
+  writeFileSync(held, leases, { mode: 0o600 })
+  const again = await pc.nodia(['access', 'reset', '--confirm'])
+  assert.equal(again.code, 0, again.stderr)
+  assert.deepEqual(JSON.parse(readFileSync(held, 'utf8')).delegations, [])
 }
 
 async function relayed5(t: TestContext) {

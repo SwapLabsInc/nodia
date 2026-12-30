@@ -5,11 +5,13 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import { connect, createServer, type AddressInfo } from 'node:net'
@@ -610,7 +612,8 @@ function withoutDocker(pc: Computer) {
   for (const dir of (process.env.PATH ?? '').split(':').reverse())
     for (const tool of existsSync(dir) ? readdirSync(dir) : [])
       if (tool !== 'docker') {
-        rmSync(join(tools, tool), { force: true })
+        // Not `rmSync`: older Node.js follows a link to a directory and refuses.
+        if (lstatSync(join(tools, tool), { throwIfNoEntry: false })) unlinkSync(join(tools, tool))
         symlinkSync(join(dir, tool), join(tools, tool))
       }
   return tools

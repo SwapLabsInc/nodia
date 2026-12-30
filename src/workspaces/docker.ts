@@ -316,6 +316,11 @@ ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')
         const start = cmd('start', key)
         const started = attempt(start)
         if (!taken(started, access)) {
+          const used = ports.find((port) => taken(started, port))
+          if (used !== undefined)
+            throw new Error(
+              `Port ${used}${where} from nodia.yaml is in use by another program. Stop that program, run nodia destroy --confirm, then nodia up again.`
+            )
           settled(blamed(start, started), started)
           break
         }
@@ -392,8 +397,10 @@ ${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')
         const started = attempt(start)
         if (started.error || started.status !== 0) {
           const lost = restored(found)
-          const port = found.labels?.[reserved] ?? ''
-          if (/^\d+$/.test(port) && taken(started, port)) throw new Error(occupied(port) + lost)
+          const port = Object.values(found.ports ?? {})
+            .flatMap((to) => (to ?? []).map((b) => b.HostPort))
+            .find((port) => /^\d+$/.test(port) && taken(started, port))
+          if (port) throw new Error(occupied(port) + lost)
           try {
             settled(blamed(start, started), started)
           } catch (error) {

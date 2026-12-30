@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { target } from '../../../src/access/protocol/schema'
-import { load, save } from './storage'
+import { amend, load } from './storage'
 
 // Every key the terminal can show. The first grid holds eleven of them beside the keyboard key, and
 // the second grid holds the rest, so no choice here can take a key away.
@@ -117,7 +117,13 @@ export async function loadOptions() {
 export function setOption<K extends keyof Options>(key: K, value: Options[K]) {
   if (JSON.stringify(options[key]) === JSON.stringify(value)) return
   options = read({ v: 1, ...options, [key]: value })
-  void save('options', { v: 1, ...options }).catch(() => {})
+  // Only this value: the others are whatever is stored now, also by another tab or a later version.
+  const mine = options[key]
+  void amend('options', (stored) => ({
+    ...(stored instanceof Object ? stored : {}),
+    v: 1,
+    [key]: mine
+  })).catch(() => {})
   paint()
   for (const listener of listeners) listener()
 }

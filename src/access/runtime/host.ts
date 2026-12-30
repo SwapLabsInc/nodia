@@ -523,6 +523,8 @@ export async function hostTerminal(dir: string, spec: Launch) {
   let exitCode: number | undefined
   let exited = false
   let writer: string | undefined
+  // Who typed and went away. It types again when it returns, unless somebody typed meanwhile.
+  let left: string | undefined
   let inputAt: number | undefined
   let workedAt: number | undefined
   let { cols, rows } = spec
@@ -662,8 +664,9 @@ export async function hostTerminal(dir: string, spec: Launch) {
         viewer.attached = true
         viewer.sent = viewer.acked = cursor
         // Take over quietly only when whoever was typing is no longer here.
-        if (!present(writer) || writer === viewer.name) {
+        if (!present(writer) || writer === viewer.name || left === viewer.name) {
           writer = viewer.name
+          left = undefined
           resize(size)
         }
         queueMicrotask(() => pump(viewer))
@@ -677,6 +680,7 @@ export async function hostTerminal(dir: string, spec: Launch) {
         return
       case 'claim':
         writer = viewer.name
+        left = undefined
         queueMicrotask(announce)
         return { info: info() }
       case 'write': {
@@ -685,6 +689,7 @@ export async function hostTerminal(dir: string, spec: Launch) {
         const seen = writes.get(viewer.name) ?? []
         const id = String(message.write)
         if (seen.includes(id)) return { duplicate: true }
+        left = undefined
         writes.set(viewer.name, [...seen.slice(-255), id])
         child.stdin.write(fromBase64(String(message.data)))
         typed()
@@ -725,6 +730,12 @@ export async function hostTerminal(dir: string, spec: Launch) {
     viewer.peer.onclose = () => {
       viewers.delete(viewer)
       chat.gone(viewer)
+      // Whoever typed has gone. A device that is left alone with the terminal need not ask for it.
+      const here = new Set([...viewers].flatMap((v) => (v.attached && v.name ? [v.name] : [])))
+      if (present(writer) || here.size !== 1) return
+      left ??= writer
+      ;[writer] = here
+      announce()
     }
     viewer.peer.onmessage = (message) => {
       const { id } = message
