@@ -1,4 +1,5 @@
 import { build } from 'esbuild'
+import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, resolve } from 'node:path'
@@ -22,7 +23,41 @@ export const policy = [
   "form-action 'none'"
 ]
 
+// The app's keys belong to its origin, and whatever else is served from that origin can use them. So
+// a published app needs an origin to itself: its own host name, never a folder, and never a
+// github.io name, where every project of an account shares one origin.
+export function publishedHost(site) {
+  const refuse = (why) => {
+    throw new Error(`apps/mobile/site.json: ${why}`)
+  }
+  const parsed = z.strictObject({ origin: z.string().max(255).nullable() }).safeParse(site)
+  if (!parsed.success) refuse('expected only "origin", an https:// address or null')
+  const { origin } = parsed.data
+  if (origin === null)
+    refuse('set "origin" to the address the app will have, such as https://nodia.example.com')
+  const url = URL.parse(origin)
+  if (!url || url.protocol !== 'https:' || url.port || url.username || url.password)
+    refuse('"origin" has to be a plain https:// address')
+  if (
+    url.pathname !== '/' ||
+    url.search ||
+    url.hash ||
+    origin.endsWith('?') ||
+    origin.endsWith('#')
+  )
+    refuse('"origin" must not have a path. The app needs a whole origin to itself')
+  if (/(^|\.)github\.io$/.test(url.hostname))
+    refuse('a github.io address is shared with other pages. Use a subdomain of your own')
+  if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(url.hostname))
+    refuse('"origin" has to be a host name')
+  return url.hostname
+}
+
+// `pages` is the content of site.json. With it the result is ready for GitHub Pages, or it fails.
 export async function buildApp(outdir, options = {}) {
+  const host = options.pages === undefined ? undefined : publishedHost(options.pages)
+  if (host && (options.config || options.loopback))
+    throw new Error('A published build names no relay and allows no loopback address')
   await rm(outdir, { recursive: true, force: true })
   await mkdir(outdir, { recursive: true })
   // Local trials and tests talk to a relay on loopback, which https: does not cover.
@@ -106,5 +141,13 @@ export async function buildApp(outdir, options = {}) {
   Cache-Control: no-cache
 `
   )
+  if (host) {
+    // Pages takes the host name from the repository's settings when a workflow deploys. The file
+    // keeps the two from drifting apart unnoticed, and a branch deployment reads it.
+    await writeFile(resolve(outdir, 'CNAME'), host + '\n')
+    await writeFile(resolve(outdir, '.nojekyll'), '')
+    // Pages answers an unknown path with this file. Every address in it is absolute.
+    await writeFile(resolve(outdir, '404.html'), html)
+  }
   return { bytes: [...files.values()].reduce((n, b) => n + b.length, 0), script }
 }

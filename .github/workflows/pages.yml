@@ -1,0 +1,56 @@
+name: Publish the phone app
+
+# Only by hand, and only from main. The github-pages environment should allow main alone as well, so
+# that a copy of this file on another branch cannot publish either.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2
+        with:
+          install: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      # Without a browser the app's own tests are skipped, and they are the reason to check here.
+      - run: pnpm exec playwright-core install --with-deps chromium-headless-shell
+      - run: pnpm check:changed
+      # Fails unless apps/mobile/site.json names an origin that belongs to the app alone.
+      - run: node apps/mobile/pages.mjs dist/mobile
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist/mobile
+          include-hidden-files: true
+
+  # Runs no code from the repository, and is the only job that may publish.
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
