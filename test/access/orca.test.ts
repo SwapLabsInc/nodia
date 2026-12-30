@@ -92,10 +92,19 @@ if (process.env.NODIA_ORCA_STANDIN) {
   const ask = async (client: object, what: string) => {
     note(what)
     const cloud = read()
-    if (cloud.account.silent)
+    if (cloud.account.silent) {
+      // A connection that stays open keeps its process alive.
+      const connection = setInterval(() => {}, 1000)
       await new Promise((_, reject) =>
-        open.set(client, [...(open.get(client) ?? []), () => reject(new Error(noise))])
+        open.set(client, [
+          ...(open.get(client) ?? []),
+          () => {
+            clearInterval(connection)
+            reject(new Error(noise))
+          }
+        ])
       )
+    }
     if (cloud.account.down) {
       console.error(noise)
       throw new Error(noise)
@@ -368,6 +377,9 @@ if (process.env.NODIA_ORCA_STANDIN) {
   }
   // Phone access publishes a change by starting this program again. There is none here.
   if (process.argv[2] !== 'access') {
+    // A test does not wait as long as a person would for a create that was told to stop.
+    if (process.env.NODIA_ORCA_STOP_MS)
+      (await import('../../src/policy')).stopping.limitMs = Number(process.env.NODIA_ORCA_STOP_MS)
     const { nodia } = await import('../../src/main')
     await nodia(process.argv.slice(2))
   }
@@ -455,7 +467,11 @@ if (process.env.NODIA_ORCA_STANDIN) {
         if (!id) return reply({ jobs: [] })
         if (action === 'cancel') {
           await new Promise((resolve) => setTimeout(resolve, control.cancelMs))
-          return reply({ id, status: 'cancelled' })
+          // A job that has made its VM is done, and cancelling it says which VM that is.
+          const boxId = id.replace('job', 'box')
+          return control.jobs === 'done' && boxes.some((b) => b.id === boxId)
+            ? reply({ id, status: 'done', boxId })
+            : reply({ id, status: 'cancelled' })
         }
         return reply({
           id,
@@ -769,6 +785,59 @@ if (process.env.NODIA_ORCA_STANDIN) {
     await eventually(() => !w.records().length, 5000)
   })
 
+  test('a create that cannot finish stopping ends by itself, and a destroy then finds its VM', async (t) => {
+    const w = await setup(t)
+    const { approval } = (await w.rpc({ method: 'setup.status' })).result.launch
+    // Luxor goes silent as soon as the VM is asked for, and keeps its connections open.
+    w.control.heard = (request) => {
+      if (request === 'POST /api/v1/boxes') w.cloud.account.silent = true
+    }
+    const create = {
+      version: 1,
+      method: 'workspace.create',
+      target: { name: 'stuck' },
+      operationId: 'stuck-1',
+      setup: { approval, acceptPlugin: true, acceptCharges: true }
+    }
+    const cancel = { method: 'workspace.cancel', target: create.target, operationId: 'stuck-1' }
+    const going = w.start(['rpc'], {
+      input: JSON.stringify(create),
+      cwd: w.pc.project('demo'),
+      env: { NODIA_ORCA_STOP_MS: '700' },
+      group: true
+    })
+    // The VM exists, and the create waits for an answer about it that does not come. As long
+    // as it does, the machine is its own, and nobody else can remove the VM.
+    await eventually(() => w.sdk().includes('get sb1'))
+    assert.equal((await w.rpc(cancel)).error.code, 'busy')
+
+    // Told to stop, it cannot: nothing it waits for ends. So it ends itself, says so, and
+    // leaves no lock behind.
+    process.kill(-going.child.pid!, 'SIGTERM')
+    const waited = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('The create is still running')), 10_000).unref()
+    )
+    const ended = await Promise.race([going.done, waited])
+    assert.deepEqual([ended.code, ended.stdout], [1, ''])
+    assert.match(ended.stderr.trim().split('\n').at(-1)!, /^Nodia: [A-Za-z ,.]+$/)
+    assert(!ended.stderr.includes('PROVIDER'))
+    const left = [join(w.pc.home, '.nodia'), join(w.pc.home, '.nodia', 'continuity')]
+    assert.deepEqual(
+      left.flatMap((dir) => readdirSync(dir)).filter((n) => n.includes('.lock')),
+      []
+    )
+    assert.equal(w.records().length, 1)
+
+    // Luxor answers again. The record that was left names the job, the job names the VM, and
+    // destroying the workspace removes both.
+    w.control.heard = () => {}
+    w.cloud.account.silent = false
+    w.publish()
+    assert.equal((await w.rpc(cancel)).ok, true)
+    assert.equal(w.requests.at(-1), 'POST /api/v1/boxes/box1/destroy')
+    assert.deepEqual([w.records(), w.boxes], [[], []])
+  })
+
   test('the shipped file speaks the recipe protocol and refuses what is not its own', async (t) => {
     const w = await setup(t)
     // Without the variable, or with arguments, it is the command line it always was.
@@ -924,6 +993,28 @@ if (process.env.NODIA_ORCA_STANDIN) {
     assert.equal(asked(), 2)
     assert.equal((await set('acceleration', 'off', faster.revision)).error.code, 'plan_changed')
     assert.equal(pick(await list(), 'acceleration').value, 'on')
+
+    // What is remembered can turn out wrong: Luxor now names another workspace for this key.
+    // A look does not ask and so does not know. Saving does, is refused, and puts it right, so
+    // that the next look shows the choice of that workspace, which is none, and can save one.
+    w.cloud.account.workspace = 'moved'
+    w.publish()
+    const stale = pick(await list(), 'acceleration')
+    assert.deepEqual([stale.value, asked()], ['on', 3])
+    assert.equal((await set('acceleration', 'off', stale.revision)).error.code, 'plan_changed')
+    const right = pick(await list(), 'acceleration')
+    assert.deepEqual([right.value, asked()], ['off', 4])
+    assert.equal(
+      pick((await set('acceleration', 'on', right.revision)).result, 'acceleration').value,
+      'on'
+    )
+
+    // It was remembered for that key. Somebody who signs in with another one is somebody else,
+    // whose workspace Luxor has to name.
+    w.cloud.account.workspace = 'elsewhere'
+    w.publish()
+    const other = await list({ LUXOR_AUTH_TOKEN: 'lx_another' })
+    assert.deepEqual([pick(other, 'acceleration').value, asked()], ['off', 6])
   })
 
   test('settings stay usable while Luxor is silent or a saved file is damaged', async (t) => {
