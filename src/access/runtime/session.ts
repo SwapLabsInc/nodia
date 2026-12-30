@@ -9,7 +9,7 @@ import type { Replica } from './replica'
 import { software } from './store'
 import { askHost, viewed, type Terminals } from './terminals'
 
-type Attachment = { peer: LocalPeer; stream: number }
+type Attachment = { peer: LocalPeer; stream: number; life: string }
 const newer = (a: Version, b: Version) =>
   a.epoch > b.epoch || (a.epoch === b.epoch && a.revision > b.revision)
 
@@ -59,8 +59,13 @@ export class Session {
     return callers.includes('attach') || callers.includes('owner')
   }
   detachAll() {
-    for (const { peer } of this.attachments.values()) peer.close()
+    const ended = [...this.attachments]
     this.attachments.clear()
+    for (const [terminal, { peer, life }] of ended) {
+      peer.close()
+      // A phone that stays connected must not go on showing it as live.
+      this.channel?.emit({ event: 'terminal.detached', terminal, life, reason: 'access' })
+    }
   }
 
   accept(hello: Hello): Accepted<'runtime'> {
@@ -87,13 +92,16 @@ export class Session {
   private async reach({ terminal, life }: { terminal: string; life: string }) {
     const peer = await this.terminals.open(terminal, life)
     try {
-      if (!this.channel?.open) throw new AccessFault('unavailable')
-      if (!this.mayAttach()) throw new AccessFault('unauthorized')
+      this.still()
       return peer
     } catch (error) {
       peer.close()
       throw error
     }
+  }
+  private still() {
+    if (!this.channel?.open) throw new AccessFault('unavailable')
+    if (!this.mayAttach()) throw new AccessFault('unauthorized')
   }
   private async withHost<T>(
     target: { terminal: string; life: string },
@@ -123,13 +131,14 @@ export class Session {
         return replica.version
       },
       'terminal.list': async () => (await terminals.list()).map((info) => viewed(info, key)),
-      'terminal.create': async (input) => viewed(await terminals.create(input), key),
+      'terminal.create': async (input) =>
+        viewed(await terminals.create(input, () => this.still()), key),
       'terminal.attach': async ({ terminal, life, stream, cursor }) => {
         this.attachments.get(terminal)?.peer.close()
         const peer = await this.reach({ terminal, life })
         // It may have asked for the same one again meanwhile.
         this.attachments.get(terminal)?.peer.close()
-        const attachment = { peer, stream }
+        const attachment = { peer, stream, life }
         this.attachments.set(terminal, attachment)
         const live = () => this.attachments.get(terminal) === attachment
         peer.ondata = (at, bytes) => {

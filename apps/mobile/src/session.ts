@@ -24,6 +24,8 @@ export class TerminalSession {
   cursor?: number
   info: TerminalInfo
   private channel?: Channel<'runtime'>
+  // The one that is being attached. It can end or be given up before there is an answer.
+  private attaching?: Channel<'runtime'>
   private stream = 0
   private outbox: Bytes[] = []
   private unconfirmed = new Set<string>()
@@ -48,12 +50,16 @@ export class TerminalSession {
       let refused = false
       this.listener.status({ kind: 'connecting' })
       try {
-        const channel = await this.open()
-        await this.attach(channel).catch((error: unknown) => {
+        const channel = (this.attaching = await this.open())
+        try {
+          await this.attach(channel)
+        } catch (error) {
           // Nobody else knows of this connection, and a relay allows each phone only so many.
           channel.close()
           throw error
-        })
+        } finally {
+          this.attaching = undefined
+        }
         attempt = 0
         this.listener.status({ kind: 'live' })
         await channel.closed
@@ -190,14 +196,14 @@ export class TerminalSession {
     if (info) this.learn(info)
   }
   reconnect() {
-    this.channel?.close()
+    ;(this.channel ?? this.attaching)?.close()
     this.wakeUp?.()
   }
   close() {
     this.closed = true
     // What was typed before leaving still goes out.
     if (this.channel) this.flush(this.channel, 31)
-    this.channel?.close()
+    ;(this.channel ?? this.attaching)?.close()
     this.wakeUp?.()
   }
 }

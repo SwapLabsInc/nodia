@@ -1068,6 +1068,27 @@ test('a phone that leaves or loses its access while a terminal is being opened g
     await assert.rejects(attached)
     assert.deepEqual([peer.closed, peer.asked], [1, []])
   }
+  // One that is already open ends with its access, and a phone that stays connected hears of it.
+  const events: object[] = []
+  const live = new Session(
+    replica as never,
+    {
+      open: async () => ({
+        close() {},
+        ask: async () => ({ cursor: 0, gap: false, info: {} })
+      })
+    } as never,
+    phone.me.key,
+    () => {},
+    () => {}
+  )
+  live.channel = { open: true, emit: (event: object) => void events.push(event) } as never
+  const { handlers } = live.accept({ protocol: 1, surface: 'runtime', audience: owner.me.key })
+  await handlers['terminal.attach']!({ ...terminal, stream: 1 })
+  assert.deepEqual(events, [])
+  live.detachAll()
+  assert.deepEqual(events, [{ event: 'terminal.detached', ...terminal, reason: 'access' }])
+
   // Its connection ends.
   await begin((session) => {
     session.channel!.close('closed')

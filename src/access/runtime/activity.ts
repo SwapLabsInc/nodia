@@ -72,7 +72,10 @@ export class ActivityReporter {
       if (this.watched.has(terminal)) continue
       const peer = await this.terminals.open(terminal).catch(() => undefined)
       if (!peer) continue
-      const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
+      const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' }).catch((error) => {
+        peer.close()
+        throw error
+      })
       const watched: Watched = {
         peer,
         info: { ...info, activity: 'unknown' },
@@ -95,6 +98,7 @@ export class ActivityReporter {
     if (!this.pending.size) return
     const key = this.replica.mine?.authority
     if (!key) return
+    if (this.channel?.open && this.channel.remote !== key) this.channel.close()
     if (!this.channel?.open) {
       // The authority is not at every address this runtime is registered at, and never at its own.
       let pipe: Pipe | undefined

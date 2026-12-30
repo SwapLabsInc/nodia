@@ -2896,6 +2896,19 @@ test('a terminal that this phone already types in gets its size with every conne
   slow.resolve()
   await opening
   assert.deepEqual([left, sent.length], [1, 2])
+
+  // Back in the app while the answer is still out: that connection may be dead, so it is given up.
+  const never = Promise.withResolvers<void>()
+  hold = never.promise
+  left = asked = 0
+  const back = new TerminalSession({} as never, info, open, listener)
+  const again = back.run()
+  await eventually(() => asked === 1)
+  back.reconnect()
+  assert.equal(left, 1)
+  back.close()
+  never.resolve()
+  await again
 })
 
 test('a long paste arrives whole, or stops where it was refused and says so', async () => {

@@ -138,11 +138,11 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
 
   let queue: { frame: Encoded; bytes: number }[] = []
   let queued = 0
+  let closing = false
   let sequence = 0
-  let sending = false
-  async function flush() {
-    if (sending) return
-    sending = true
+  let sending: Promise<void> | undefined
+  const flush = () => (sending ??= drain().finally(() => (sending = undefined)))
+  async function drain() {
     try {
       while (queue.length && !ended.signal.aborted) {
         const batch: Encoded[] = []
@@ -159,8 +159,6 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
       }
     } catch {
       stop('disconnected')
-    } finally {
-      sending = false
     }
   }
   async function poll() {
@@ -181,6 +179,7 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
   return {
     kind: 'http',
     send: (frame) => {
+      if (closing) return
       const bytes = frame.length
       queue.push({
         frame: typeof frame === 'string' ? { t: frame } : { b: toBase64(frame) },
@@ -190,10 +189,17 @@ async function longPoll(url: string, sink: Sink, signal: AbortSignal): Promise<T
       void flush()
     },
     close: () => {
-      if (ended.signal.aborted) return
-      queue = []
-      void post('end', {}, session).catch(() => {})
-      setTimeout(() => ended.abort(), 200)
+      if (ended.signal.aborted || closing) return
+      closing = true
+      // What was sent before this still goes out, as it does from a socket. Not for ever.
+      const enough = setTimeout(() => ended.abort(), 2000)
+      void flush()
+        .then(() => post('end', {}, session))
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(enough)
+          ended.abort()
+        })
     },
     buffered: () => queued
   }

@@ -81,6 +81,54 @@ for (const websocket of [true, false])
     channel.close()
   })
 
+for (const websocket of [true, false])
+  test(`a key gets past a burst of output, and what was typed before leaving arrives, over ${websocket ? 'WebSocket' : 'HTTP'}`, async (t) => {
+    const { join } = await setup(t, { websocket })
+    const [phone, host] = await Promise.all([actor(), actor()])
+    const typed: string[] = []
+    await join(host, 'node', {
+      incoming: (pipe: Pipe) =>
+        void accept<'runtime'>(pipe, host.me, () => ({
+          welcome: { software: 'test' },
+          callers: () => ['attach'],
+          handlers: {
+            'terminal.ack': () => ({}),
+            'terminal.write': async ({ data }) => {
+              typed.push(data)
+              await new Promise((resolve) => setTimeout(resolve, 20))
+              return { duplicate: false }
+            }
+          }
+        })).catch(() => {})
+    })
+    const link = await join(phone, 'device')
+    const channel = await connect(await link.open(host.me.key), phone.me, {
+      surface: 'runtime',
+      audience: host.me.key
+    })
+    const terminal = { terminal: 'tm-0123456789abcdef', life: 'lf-0123456789abcdef' }
+    const type = (data: string) =>
+      channel.call('terminal.write', { ...terminal, write: '0123456789abcdef', data })
+    // Every piece of output that was drawn is confirmed. The key that is to stop it comes last.
+    const drawn = Array.from({ length: 200 }, (_, cursor) =>
+      channel.call('terminal.ack', { ...terminal, cursor })
+    )
+    await Promise.all([...drawn, type('Aw')])
+    // What does take time stays bounded.
+    const many = await Promise.allSettled(Array.from({ length: 60 }, () => type('eA')))
+    assert.ok(
+      many.some((r) => r.status === 'rejected') && many.some((r) => r.status === 'fulfilled')
+    )
+
+    typed.length = 0
+    const last = ['YQ', 'Yg', 'Yw', 'ZA', 'DQ']
+    for (const key of last) type(key).catch(() => {})
+    channel.close()
+    link.close()
+    await eventually(() => typed.length === last.length)
+    assert.deepEqual(typed, last)
+  })
+
 test('routes come back from host registrations alone after a relay restart', async (t) => {
   const first = await startRelay({ origins: [app] })
   const net = await network([url(first)])
