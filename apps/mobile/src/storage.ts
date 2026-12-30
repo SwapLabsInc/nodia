@@ -52,7 +52,27 @@ export const load = <K extends keyof Records>(key: K) =>
   run('readonly', (s) => s.get(key)) as Promise<Records[K] | undefined>
 export const save = <K extends keyof Records>(key: K, value: Records[K]) =>
   run('readwrite', (s) => s.put(value, key)).then(() => {})
-export const erase = (key: keyof Records) => run('readwrite', (s) => s.delete(key)).then(() => {})
+// Another tab may have paired again since this one loaded what is stored. Whatever belongs to a
+// pairing is therefore written only while the stored pairing is still `mine`, and that is decided
+// inside the transaction that writes. False means that another pairing is stored now, and that
+// nothing was written.
+export async function whileMine(mine: Paired, write: (store: IDBObjectStore) => void) {
+  let still = false
+  await run('readwrite', (store) => {
+    const stored = store.get('paired')
+    stored.onsuccess = () => {
+      const now = paired.safeParse(stored.result)
+      still =
+        now.success &&
+        now.data.owner === mine.owner &&
+        now.data.network === mine.network &&
+        now.data.pairedAt === mine.pairedAt
+      if (still) write(store)
+    }
+    return stored
+  })
+  return still
+}
 
 // Throws for a record this version cannot read. That is never the same as not being paired.
 export async function loadPaired(): Promise<Paired | undefined> {

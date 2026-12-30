@@ -124,7 +124,15 @@ function firstOf<T extends { close: () => void }>(
 
 // `refused` means that an address answered and turned this phone away without proving who it is.
 export type Reach = 'online' | 'refused' | 'silent'
-type Round = { answered: boolean; refused: boolean; revoked: boolean; trust?: AccessFault }
+// `accepted`: a workspace that the signed list names let this phone in. A copy that only lies
+// somewhere answers what the list is, and says nothing about whether the phone is still welcome.
+type Round = {
+  answered: boolean
+  accepted: boolean
+  refused: boolean
+  revoked: boolean
+  trust?: AccessFault
+}
 export const usesTailscale = (row: Row) =>
   (row.direct ?? []).some((url) => new URL(url).hostname.endsWith('.ts.net'))
 
@@ -336,7 +344,7 @@ export class Network {
     const { signal: stop } = this.stop
     const signal = AbortSignal.any([stop, AbortSignal.timeout(limits.roundMs)])
     const { view } = this.directory()
-    const result: Round = { answered: false, refused: false, revoked: false }
+    const result: Round = { answered: false, accepted: false, refused: false, revoked: false }
     // `vouched`: brought by a key that the signed list names, or kept where the owner said. Anybody
     // else can hold a copy of an old list, so from them only a newer one is an answer.
     const consider = async (value: unknown, vouched: boolean) => {
@@ -365,6 +373,8 @@ export class Network {
             result.answered = true
             progress()
           }
+          // A list that it brought may be the first to name it.
+          result.accepted ||= this.named(peer)
           return false
         },
         (error: unknown) => {
@@ -413,7 +423,9 @@ export class Network {
             // Whoever is there may be newer than this list, so it is asked. What it says counts
             // only as far as the list names it.
             const peer = hosts.find((host) => host.role === 'node')?.peer
-            result.refused ||= peer !== undefined && (await from(link, peer))
+            // Awaited first: another place may record a refusal while this one is still answering.
+            const turnedAway = peer !== undefined && (await from(link, peer))
+            result.refused ||= turnedAway
             return
           }
           const { node } = source

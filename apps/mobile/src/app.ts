@@ -17,13 +17,12 @@ import { defaultRelay, installed, pairOnce, platform, type Way } from './pairing
 import { TerminalSession, type Status } from './session'
 import {
   adopt,
-  erase,
   forget,
   load,
   loadPaired,
   newDevice,
   openDevice,
-  save,
+  whileMine,
   type Device,
   type Paired
 } from './storage'
@@ -332,6 +331,13 @@ async function pairing(way: Way) {
 
 // Workspaces -------------------------------------------------------------------------------------
 
+// Writes something that belongs to the pairing this tab works with. If another tab has paired
+// again meanwhile, nothing is written and this tab loads what is stored now.
+async function keep(write: (store: IDBObjectStore) => void) {
+  if (await whileMine(paired!, write)) return
+  location.reload()
+  await new Promise(() => {})
+}
 function enter(next: Paired, found: Directory) {
   // Nothing that was true of an earlier pairing is true of this one.
   if (paired) network.reset()
@@ -402,18 +408,19 @@ function refresh(): Promise<void> {
         directory = found ?? { ...directory, checkedAt: Date.now() }
         freshness = 'fresh'
         const { verified, checkedAt } = directory
-        saving = saving.then(() => save('snapshot', { value: verified.snapshot, checkedAt }))
+        const list = { value: verified.snapshot, checkedAt }
+        saving = saving.then(() => keep((store) => store.put(list, 'snapshot')))
         current?.()
       })
       watch()
-      const { answered, refused, trust, revoked } = await round
+      const { answered, accepted, refused, trust, revoked } = await round
       await saving
       if (mine !== turn) return
       freshness = answered ? 'fresh' : refused ? 'refused' : 'offline'
       if (revoked) removal()
-      else if (answered && gone) {
+      else if (accepted && gone) {
         gone = false
-        void erase('removed').catch(() => {})
+        void keep((store) => store.delete('removed')).catch(() => {})
       }
       blocked = gone
         ? removed
@@ -440,7 +447,7 @@ function refresh(): Promise<void> {
 function removal() {
   gone = true
   blocked = removed
-  void save('removed', true).catch(() => {})
+  void keep((store) => store.put(true, 'removed')).catch(() => {})
 }
 // After the background, or when somebody asks: drop every socket and what was known about who
 // answers, and ask afresh.
@@ -950,7 +957,7 @@ async function waking(row: Row) {
     const finish = async () => {
       const wake = (await load('wake')) ?? {}
       delete wake[key]
-      await save('wake', wake)
+      await keep((store) => store.put(wake, 'wake'))
     }
     async function follow(operation: string) {
       while (!signal.aborted) {
@@ -993,7 +1000,8 @@ async function waking(row: Row) {
     async function begin(status: Reply<'authority', 'status'>) {
       const operation = 'op-' + hex(random(16))
       // Kept before anything is sent. After a reload the phone asks about this one, and starts no other.
-      await save('wake', { ...((await load('wake')) ?? {}), [key]: operation })
+      const open = { ...((await load('wake')) ?? {}), [key]: operation }
+      await keep((store) => store.put(open, 'wake'))
       body.replaceChildren(h('p', { attrs: { 'aria-live': 'polite' } }, 'Starting…'))
       const channel = await network.authority()
       try {
