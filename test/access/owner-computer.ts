@@ -402,8 +402,8 @@ export async function luxorCloud() {
     refuse: undefined as string | undefined,
     // While this holds, nothing is answered at all.
     stall: false,
-    // Such calls do their work and are not answered until this is cleared.
-    lose: undefined as string | undefined
+    // From its nth time on, such a call does its work and is not answered until this is cleared.
+    lose: undefined as { call: string; from: number } | undefined
   }
   let made = 0
   const refuse = (error: string, message: string) => {
@@ -502,7 +502,8 @@ export async function luxorCloud() {
       await held(() => settings.stall)
       if (settings.refuse === call) refuse('UnavailableError', 'try later')
       const value = (await api[call](...args)) ?? null
-      await held(() => settings.lose === call)
+      const nth = calls.filter((c) => c === call).length
+      await held(() => settings.lose?.call === call && nth >= settings.lose.from)
       response.end(JSON.stringify({ value }))
     } catch (error) {
       const { luxor = 'UnavailableError', message } = error as Error & { luxor?: string }

@@ -15,6 +15,7 @@ import { connect as dial, createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
 import { exportKeys, generateKeys, identity, networkId } from '../../src/access/protocol/keys'
+import { connectRelay } from '../../src/access/protocol/relay-client'
 import { AccessFault } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
 import { daemonPid, eventually, freePort, Phone } from './guest'
@@ -28,6 +29,7 @@ import {
   openAt,
   pairPhone,
   pairWith,
+  plain,
   settled,
   stateOf,
   switchOff,
@@ -967,7 +969,22 @@ describe('without a relay', { concurrency: true }, () => {
       )
       assert.deepEqual(stateOf(pc).home, undefined)
     }
-    await Promise.all([configured(), ownAddress(), machineWithTailscale(), givenBack()])
+    const unreachable = async () => {
+      // A relay that is configured and does not answer: the advice is about its address.
+      const pc = computer(`http://127.0.0.1:${await freePort()}/`)
+      t.after(() => pc.close())
+      await assert.rejects(
+        pc.rpc({ method: 'access.pair.start', include: 'all' }),
+        /Could not reach the relay\. Check its address and try again\./
+      )
+    }
+    await Promise.all([
+      configured(),
+      ownAddress(),
+      machineWithTailscale(),
+      givenBack(),
+      unreachable()
+    ])
   })
 
   test('with nothing else, they meet at this computer, or the person is told to start a workspace', async (t) => {
@@ -1147,8 +1164,10 @@ describe('without a relay', { concurrency: true }, () => {
       if (!reachable) writeFileSync(join(pc.root, 'offline-one'), '')
       const { stdout, code: exit } = await pc.nodia(['access', 'reset', '--confirm'])
       assert.equal(exit, 0)
-      // What it could not take away it says, because after this nothing remembers it.
+      // What it could not take away it says, because after this nothing remembers it, and so
+      // that a phone may still get in there for as long as its last directory lasts.
       assert.equal(/1 address\(es\) could not be taken away/.test(stdout), !reachable, stdout)
+      assert.equal(/may keep its access there for up to 7 days/.test(stdout), !reachable, stdout)
       assert.deepEqual(ts.served(), reachable ? [] : [port])
       assert.equal(existsSync(join(pc.home, '.nodia', 'access', 'state.json')), false)
     }
@@ -1216,6 +1235,314 @@ describe('without a relay', { concurrency: true }, () => {
     await eventually(() => !ts.served().length && !runtimes(pc, 'one').length, 30_000)
   })
 
+  // Lets a phone get as far as showing its number, and returns what both sides hold then.
+  async function atTheNumber(pc: Computer, who: Actor, request: object = {}) {
+    const invited = await pc.rpc({ method: 'access.pair.start', include: 'all', ...request })
+    const digits = Promise.withResolvers<string>()
+    const pairing = pairPhone(who, invited, digits.resolve)
+    pairing.catch(digits.reject)
+    const shown = await digits.promise
+    await eventually(
+      async () =>
+        (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).state ===
+        'verify'
+    )
+    return { invited, pairing, shown }
+  }
+
+  test('an invitation shows a paired phone nothing new and lets it in nowhere new', async (t) => {
+    const { pc, machines, undo } = await withCloud(t)
+    pc.tailscale('one')
+    const first = await pc.up('first', 'one')
+    const other = machines.add('cloud', 'a')
+    const [one, two] = await Promise.all([actor(), actor()])
+    // Phone one may see and open the first workspace, and nothing else.
+    const { paired } = await pairWith(pc, one, {
+      include: 'selected',
+      workspaces: [first.workspaceId]
+    })
+    await settled(pc, 1)
+    // A second phone is invited to everything. They would meet in the other workspace, and
+    // nobody has compared a number yet.
+    const { invited, pairing, shown } = await atTheNumber(pc, two)
+    const open = stateOf(pc).pairings.find((p: { paired?: true }) => !p.paired)
+    assert.equal(open.workspace, other.workspaceId)
+    await pc.rpc({ method: 'access.sync' })
+    const seen = await ask(one, paired)
+    const labels = (rows: { label: string }[]) => rows.map((r) => r.label).sort()
+    assert.deepEqual(labels(seen.view.rows), ['first'])
+    assert.deepEqual(labels((await pc.rpc({ method: 'access.list' })).rows), ['first'])
+    // Even knowing where that workspace answers, phone one is turned away at the door.
+    const { url } = stateOf(pc).addresses[other.workspaceId]
+    for (const { ticket } of seen.view.routes)
+      await assert.rejects(
+        connectRelay({ url: plain(url), identity: one.me, ticket }),
+        code('unauthorized')
+      )
+    // The second phone comes in through it. Whoever approves "everything" shows it to both.
+    await approve(pc, invited.invitation, shown)
+    const second = await pairing
+    await settled(pc, 2)
+    const row = second.view.rows.find((r) => r.workspace === other.workspaceId)!
+    await typed(await openAt(undo, two, second, row), 'echo "in $(pwd)"\n', /in \S*sba/)
+    await eventually(async () => labels((await ask(one, seen)).view.rows).length === 2)
+  })
+
+  test('a revocation and a new pairing wait for no provider and no machine that is away', async (t) => {
+    const { pc, cloud, machines, undo } = await withCloud(t)
+    for (const host of ['one', 'two']) pc.tailscale(host)
+    await pc.up('first', 'one')
+    for (const name of ['w1', 'w2', 'w3']) await pc.up(name, 'two')
+    machines.add('cloud', 'a')
+    const [lost, kept, next] = await Promise.all([actor(), actor(), actor()])
+    const { paired } = await pairWith(pc, lost)
+    await pairWith(pc, kept)
+    await settled(pc, 5)
+    const view = await eventually(async () => {
+      const now = await ask(lost, paired)
+      return now.view.rows.filter((r) => r.node && r.direct).length === 5 && now
+    }, 30_000)
+    const row = view.view.rows.find((r) => r.label === 'first')!
+    const live = await openAt(undo, lost, view, row)
+    // The provider stops answering altogether, and one machine takes the connection and says
+    // nothing for six seconds, every time it is asked.
+    cloud.settings.stall = true
+    undo(() => void (cloud.settings.stall = false))
+    pc.silent('two', 6)
+    const began = Date.now()
+    const revoking = pc.rpc({ method: 'access.devices.revoke', device: lost.me.key })
+    revoking.catch(() => {})
+    await live.channel.closed
+    await assert.rejects(openAt(undo, lost, view, row), code('revoked'))
+    const refused = Date.now() - began
+    assert.ok(refused < 5000, `the healthy workspace refused after ${refused} ms`)
+    // With that pass still waiting for the provider, another phone is paired, and is let in.
+    const starting = Date.now()
+    const { invited, pairing, shown } = await atTheNumber(pc, next)
+    const started = Date.now() - starting
+    assert.ok(started < 6000, `pairing started after ${started} ms`)
+    await approve(pc, invited.invitation, shown)
+    assert.equal((await pairing).view.kind, 'device')
+    cloud.settings.stall = false
+    await revoking
+    // A machine that does not answer is asked once in a pass, not once for each workspace on it.
+    await eventually(() => !existsSync(join(pc.home, '.nodia', 'access', 'sync.lock')), 60_000)
+    const before = Date.now()
+    const { enrollment } = await pc.rpc({ method: 'access.sync' })
+    const took = Date.now() - before
+    assert.ok(took < 14_000, `a pass with one machine away took ${took} ms`)
+    const away = enrollment.filter((e) => /Could not ask this workspace/.test(e.reason ?? ''))
+    assert.deepEqual(away.map((e) => e.label).sort(), ['w1', 'w2', 'w3'])
+    pc.silent('two')
+  })
+
+  test('a phone whose approval was cut off never was a member', async (t) => {
+    const { pc, ts, workspaceId } = await ready(t)
+    const phone = await actor()
+    const { invited, pairing, shown } = await atTheNumber(pc, phone)
+    pairing.catch(() => {})
+    const [port] = ts.served()
+    // The workspace they meet in stops answering, so letting the phone in takes a while, and the
+    // process that holds the invitation is killed in the middle of it.
+    const daemon = daemonPid(join(pc.hosts, 'one'), { workspace: workspaceId } as never)
+    process.kill(daemon, 'SIGSTOP')
+    const approving = approve(pc, invited.invitation, shown)
+    approving.catch(() => {})
+    const [holding] = await eventually(() => {
+      const { devices, pairings } = stateOf(pc)
+      return devices.length === 1 && pairings
+    })
+    // The phone is written, and with it everything there is to change back.
+    assert.equal(holding.approving.device, phone.me.key)
+    process.kill(holding.pid, 'SIGKILL')
+    process.kill(daemon, 'SIGCONT')
+    // Computer and phone are both told that it did not work. And it did not: whatever syncs next
+    // takes the phone back, and what was set up for it.
+    await assert.rejects(approving)
+    await assert.rejects(pairing)
+    await pc.rpc({ method: 'access.sync' })
+    await pc.rpc({ method: 'access.sync' })
+    assert.deepEqual(await pc.rpc({ method: 'access.devices.list' }), [])
+    assert.equal(stateOf(pc).include, 'selected')
+    await nothingLeft(pc, ts, port)
+  })
+
+  test('an approval that fails changes back everything it changed', async (t) => {
+    const { pc } = alone(t)
+    for (const host of ['one', 'two']) pc.tailscale(host)
+    await pc.up('first', 'one')
+    await pc.up('second', 'two')
+    const phone = await actor()
+    const { invited, pairing, shown } = await atTheNumber(pc, phone)
+    pairing.catch(() => {})
+    // The directory cannot be written, so the approval fails after the phone was written down.
+    const directory = join(pc.home, '.nodia', 'access', 'directory.json')
+    mkdirSync(directory)
+    await assert.rejects(approve(pc, invited.invitation, shown))
+    const { devices, enabled, include, nodes } = stateOf(pc)
+    assert.deepEqual([devices, enabled, include, nodes], [[], false, 'selected', []])
+    // Nothing is set up for a phone that is not there, in either workspace, whatever syncs. The
+    // runtime they met in had heard of the phone, so the invitation ends and it goes too.
+    await pc.rpc({ method: 'access.sync' })
+    await eventually(() => !runtimes(pc, 'one').length && !runtimes(pc, 'two').length, 30_000)
+    assert.deepEqual(await pc.rpc({ method: 'access.devices.list' }), [])
+    assert.equal(
+      (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).state,
+      'failed'
+    )
+    rmSync(directory, { recursive: true })
+  })
+
+  test('a reset holds off every pass until it has forgotten', async (t) => {
+    const { pc, ts } = await ready(t)
+    await pairWith(pc, await actor())
+    await settled(pc, 1)
+    assert.equal(ts.served().length, 1)
+    // Taking the address away takes a while, and a pass comes along in the middle of it.
+    ts.set({ hang: 'after' })
+    const resetting = pc.nodia(['access', 'reset', '--confirm'])
+    await eventually(() => !ts.served().length)
+    ts.set({ hang: '' })
+    const passing = await pc.nodia(['access', 'sync'])
+    assert.equal((await resetting).code, 0)
+    // The pass waited its turn and then found nothing to do. Nothing is served that nothing
+    // remembers.
+    assert.notEqual(passing.code, 0)
+    assert.deepEqual(ts.served(), [])
+    assert.equal(existsSync(join(pc.home, '.nodia', 'access', 'state.json')), false)
+  })
+
+  test('a workspace made while a person is walked through pairing is not taken for deleted', async (t) => {
+    const { pc } = alone(t)
+    pc.tailscale('two')
+    await pc.up('first', 'two')
+    const one = await actor()
+    await pairWith(pc, one)
+    await settled(pc, 1)
+    // A second machine has no Tailscale, so pairing the next phone stops to ask about it.
+    await pc.up('attic', 'three')
+    const child = spawn(
+      'script',
+      ['-qec', `${process.execPath} ${process.env.NODIA_TEST_CLI} pair`, '/dev/null'],
+      { cwd: pc.home, env: pc.env, stdio: ['pipe', 'pipe', 'ignore'] }
+    )
+    t.after(() => child.kill('SIGKILL'))
+    let screen = ''
+    child.stdout.on('data', (chunk) => (screen += chunk))
+    await eventually(() => /three has no Tailscale/.test(screen), 30_000)
+    // While it waits for an answer, a workspace is created and phones are told of it.
+    const late = await pc.up('late', 'two')
+    const listed = () => pc.rpc({ method: 'access.list' })
+    await eventually(
+      async () => (await listed()).rows.find((r) => r.workspace === late.workspaceId)?.direct,
+      30_000
+    )
+    child.stdin.write('n\n')
+    await eventually(() => /scan this code inside the app/.test(screen), 30_000)
+    // What pairing knew from before the question is not what it goes by afterwards.
+    const { rows, tombstones } = await listed()
+    assert.ok(rows.find((r) => r.workspace === late.workspaceId)?.node)
+    assert.deepEqual(
+      tombstones.filter((d) => d.workspace === late.workspaceId),
+      []
+    )
+    child.stdin.write('\x03')
+    await new Promise((resolve) => child.once('close', resolve))
+  })
+
+  test('what this computer serves for an invitation is on record first and goes with it', async (t) => {
+    const killed = async () => {
+      const { pc } = alone(t)
+      // The address is made, and the process that asked for it is gone before it hears so.
+      const ts = pc.tailscale(undefined, { hang: 'after' })
+      pc.rpc({ method: 'access.pair.start', include: 'all' }).catch(() => {})
+      const [port] = await eventually(() => (ts.served().length ? ts.served() : undefined))
+      pc.cut()
+      assert.equal(stateOf(pc).pairings[0].here, port)
+      ts.set({ hang: '' })
+      await pc.rpc({ method: 'access.sync' })
+      assert.deepEqual(ts.served(), [])
+    }
+    const cancelled = async () => {
+      const { pc } = alone(t)
+      const ts = pc.tailscale()
+      const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+      assert.equal(ts.served().length, 1)
+      await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
+      await eventually(() => !ts.served().length, 30_000)
+    }
+    const used = async () => {
+      const { pc } = alone(t)
+      const ts = pc.tailscale()
+      await pairWith(pc, await actor())
+      // It stays a while for a reply that got lost. Then its process is gone, and so is this.
+      assert.equal(ts.served().length, 1)
+      pc.cut()
+      await pc.rpc({ method: 'access.sync' })
+      assert.deepEqual(ts.served(), [])
+    }
+    await Promise.all([killed(), cancelled(), used()])
+  })
+
+  test('the shared address is on record before it is made, and a moved workspace gives back the old ones', async (t) => {
+    const begun = async () => {
+      const { pc, cloud, machines } = await withCloud(t)
+      machines.add('cloud', 'a')
+      // The provider makes the second address, the shared one, and never says so.
+      cloud.settings.lose = { call: 'expose', from: 2 }
+      pc.rpc({ method: 'access.pair.start', include: 'all' }).catch(() => {})
+      await eventually(() => cloud.addresses().length === 2, 30_000)
+      pc.cut()
+      cloud.settings.lose = undefined
+      assert.match(stateOf(pc).home.slug, /^[a-z0-9]{20,}$/)
+      await pc.rpc({ method: 'access.sync' })
+      assert.deepEqual(cloud.addresses(), [])
+    }
+    const moved = async () => {
+      const { pc, cloud, machines } = await withCloud(t)
+      machines.add('cloud', 'a')
+      await pairWith(pc, await actor())
+      await settled(pc, 1)
+      assert.deepEqual(
+        cloud.addresses().map((a) => a.session),
+        ['sba', 'sba']
+      )
+      // The workspace is on another machine now, which does not run. Nothing will ask for an
+      // address there, and the ones of the machine it left are not kept for it.
+      machines.replace('cloud', 'a', 'z', 'paused')
+      await pc.rpc({ method: 'access.sync' })
+      assert.deepEqual(cloud.addresses(), [])
+      assert.deepEqual(stateOf(pc).leaving ?? [], [])
+    }
+    await Promise.all([begun(), moved()])
+  })
+
+  test('an invitation outlasts a restart of the runtime it waits in, and a workspace holds two at a time', async (t) => {
+    const { pc, workspaceId } = await ready(t)
+    const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+    await runtime(pc, 'first', workspaceId, 'stop')
+    await runtime(pc, 'first', workspaceId, 'start')
+    // The mailbox is taken up again there, and a phone that comes afterwards finds it.
+    const [first, second] = await Promise.all([actor(), actor()])
+    const paired = await eventually(async () => {
+      const digits = Promise.withResolvers<string>()
+      const pairing = pairPhone(first, invited, digits.resolve)
+      pairing.catch(digits.reject)
+      const shown = await digits.promise.catch(() => undefined)
+      if (!shown) return
+      await approve(pc, invited.invitation, shown)
+      return pairing
+    }, 30_000)
+    assert.equal(paired.view.rows.length, 1)
+    // Each invitation stays for two minutes after its phone came in. A third one within that
+    // time is told why it cannot be held there, and not to check a network that is fine.
+    await pairWith(pc, second)
+    await assert.rejects(
+      pc.rpc({ method: 'access.pair.start', include: 'all' }),
+      /Two invitations are still open at that workspace/
+    )
+  })
+
   test('a pairing that loses its process half way is undone by the next command that syncs', async (t) => {
     const { pc, ts, workspaceId } = await ready(t)
     // The address is made, and the command that made it never comes back.
@@ -1249,8 +1576,16 @@ describe('without a relay', { concurrency: true }, () => {
     other.pc.cut()
     rmSync(node)
     assert.deepEqual(stateOf(other.pc).nodes, [])
+    // The machine is away when that is first noticed. What is left there stays on record, and
+    // is taken away by the pass that finds the machine back.
+    writeFileSync(join(other.pc.root, 'offline-one'), '')
+    await other.pc.rpc({ method: 'access.sync' })
+    assert.deepEqual(runtimes(other.pc, 'one'), [other.workspaceId])
+    assert.deepEqual(stateOf(other.pc).strays, [other.workspaceId])
+    rmSync(join(other.pc.root, 'offline-one'))
     await other.pc.rpc({ method: 'access.sync' })
     assert.deepEqual(runtimes(other.pc, 'one'), [])
-    assert.deepEqual(stateOf(other.pc).pairings ?? [], [])
+    const { pairings, strays } = stateOf(other.pc)
+    assert.deepEqual([pairings ?? [], strays ?? []], [[], []])
   })
 })
