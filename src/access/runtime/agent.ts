@@ -53,7 +53,7 @@ export async function runAgent(workspace: string, program: string, args: string[
     next = cursor + bytes.length
     const drawn = Promise.withResolvers<void>()
     stdout.write(bytes, () => {
-      peer.send({ do: 'ack', cursor: next! })
+      peer.send({ do: 'ack', cursor: cursor + bytes.length })
       drawn.resolve()
     })
     shown = shown.then(() => drawn.promise)

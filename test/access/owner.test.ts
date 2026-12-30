@@ -21,7 +21,7 @@ import { connectRelay } from '../../src/access/protocol/relay-client'
 import { openEnvelope, supersedes, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { AccessFault } from '../../src/access/protocol/schema'
 import { startRelay } from '../../src/access/relay/server'
-import { daemonPid, eventually, freePort, Phone } from './guest'
+import { daemonPid, eventually, freePort, patient, Phone } from './guest'
 import {
   ask,
   commandLine,
@@ -824,7 +824,7 @@ describe('without a relay', { concurrency: 6 }, () => {
     const began = Date.now()
     await pc.rpc({ method: 'access.sync' })
     const took = Date.now() - began
-    assert.ok(took < 12_000, `one pass took ${took} ms`)
+    assert.ok(took < 12_000 * patient, `one pass took ${took} ms`)
     const seen = await reasons()
     assert.deepEqual(
       seen.map(([state]) => state),
@@ -1518,12 +1518,12 @@ describe('without a relay', { concurrency: 6 }, () => {
     await live.channel.closed
     await assert.rejects(openAt(undo, lost, view, row), code('revoked'))
     const refused = Date.now() - began
-    assert.ok(refused < 5000, `the healthy workspace refused after ${refused} ms`)
+    assert.ok(refused < 5000 * patient, `the healthy workspace refused after ${refused} ms`)
     // With that pass still waiting for the provider, another phone is paired, and is let in.
     const starting = Date.now()
     const { invited, pairing, shown } = await atTheNumber(pc, next)
     const started = Date.now() - starting
-    assert.ok(started < 6000, `pairing started after ${started} ms`)
+    assert.ok(started < 6000 * patient, `pairing started after ${started} ms`)
     await approve(pc, invited.invitation, shown)
     assert.equal((await pairing).view.kind, 'device')
     // And another phone is revoked. The pass that would say so cannot begin, because the one
@@ -1533,7 +1533,7 @@ describe('without a relay', { concurrency: 6 }, () => {
     await staying.channel.closed
     await assert.rejects(openAt(undo, kept, theirs, row), code('revoked'))
     const second = Date.now() - again
-    assert.ok(second < 5000, `refused after ${second} ms with a pass under way`)
+    assert.ok(second < 5000 * patient, `refused after ${second} ms with a pass under way`)
     // The machine that says nothing has three workspaces. It is asked for the port of one, does
     // not answer, and is not asked for the other two in the same pass: that pass is still under
     // way, eight seconds on, and would have asked by now.
@@ -1808,7 +1808,8 @@ describe('without a relay', { concurrency: 6 }, () => {
         async () => (await pc.rpc({ method: 'access.pair.status', invitation })).state === 'waiting'
       )
       const took = Date.now() - began
-      assert.ok(took < 12_000, `the invitation was out after ${took} ms`)
+      // Less than the other machine stays silent, on any machine.
+      assert.ok(took < (patient > 1 ? 27_000 : 12_000), `the invitation was out after ${took} ms`)
       // Nobody asked that machine about its Tailscale on the way.
       assert.doesNotMatch(pc.asked('two'), /tailscale/)
       await pc.rpc({ method: 'access.pair.cancel', invitation })

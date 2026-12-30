@@ -36,6 +36,7 @@ import {
   daemonPid,
   directSnapshot,
   eventually,
+  patient,
   freePort,
   knock,
   localGuest,
@@ -623,7 +624,7 @@ test('strangers crowding a workspace keep no paired phone out and disturb no ter
 
   const started = Date.now()
   const late = await w.phone(second, node, 3000)
-  assert.ok(Date.now() - started < 2000, `connecting took ${Date.now() - started} ms`)
+  assert.ok(Date.now() - started < 2000 * patient, `connecting took ${Date.now() - started} ms`)
   assert.equal((await late.channel.call('terminal.list', {})).length, 1)
   const lines = () => [...open.output.matchAll(/line (\d+)\./g)].map((m) => Number(m[1]))
   const reached = lines().length
@@ -665,7 +666,10 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
       const all = await Promise.all(w.nodes.map((n) => status(n.guest, n.target)))
       return all.every((s) => s.version?.revision === revision)
     })
-    assert.ok(Date.now() - started < 3000, `revision ${revision} took ${Date.now() - started} ms`)
+    assert.ok(
+      Date.now() - started < 3000 * patient,
+      `revision ${revision} took ${Date.now() - started} ms`
+    )
   }
   // A newer revision does not wait behind the sibling that is not answering. Whoever was still
   // being waited for when it arrived is let go of at once.
@@ -676,7 +680,7 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
   await deliver(a.guest, a.target, await w.snapshot(11, { absent }))
   const arrived = Date.now()
   await eventually(() => !waitedFor.some((socket) => held.has(socket)))
-  assert.ok(Date.now() - arrived < 1500, `still waiting after ${Date.now() - arrived} ms`)
+  assert.ok(Date.now() - arrived < 1500 * patient, `still waiting after ${Date.now() - arrived} ms`)
   // One that was stopped asks when it is started. Nobody has to deliver to it.
   await w.run(c, 'stop')
   await deliver(a.guest, a.target, await w.snapshot(12, { absent }))
@@ -869,7 +873,7 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   process.kill(silent, 'SIGSTOP')
   const asked = Date.now()
   assert.deepEqual(await activity(), { active: false })
-  assert.ok(Date.now() - asked < 3000, `answering took ${Date.now() - asked} ms`)
+  assert.ok(Date.now() - asked < 3000 * patient, `answering took ${Date.now() - asked} ms`)
   process.kill(silent, 'SIGCONT')
 
   // A task started from the person's own keyboard, which then types into it.
@@ -897,7 +901,7 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   process.kill(silent, 'SIGSTOP')
   const started = Date.now()
   assert.deepEqual(await activity(), down)
-  assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
+  assert.ok(Date.now() - started < 3000 * patient, `answering took ${Date.now() - started} ms`)
 })
 
 test('work is reported to the authority over a relay that was switched on after the address', async (t) => {

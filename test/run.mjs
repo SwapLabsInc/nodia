@@ -5,6 +5,10 @@ import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildApp } from '../apps/mobile/build.mjs'
 
+// Tests make files as most systems do. Where a new file may be changed by its group, as for a new
+// account on Ubuntu, Nodia rightly mistrusts some of them.
+process.umask(0o022)
+
 // Bundles the TypeScript tests that were named, or every access test, and runs them with node:test.
 const root = fileURLToPath(new URL('..', import.meta.url))
 const named = process.argv.slice(2).filter((a) => !a.startsWith('--'))
