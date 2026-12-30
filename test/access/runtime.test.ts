@@ -45,6 +45,8 @@ import {
   scratch,
   socketTo,
   sweep,
+  world,
+  type Node,
   type Placed
 } from './guest'
 import { actor, day, network, targetOf, type Actor } from './network'
@@ -54,42 +56,6 @@ const code = (expected: string) => (error: unknown) => {
   assert.ok(error instanceof AccessFault, String(error))
   assert.equal(error.code, expected, error.message)
   return true
-}
-type Node = { guest: Guest; home: string; target: Target; me: { key: string }; seal: string }
-
-async function world(t: TestContext, count = 1, options: { websocket?: boolean } = {}) {
-  bundle()
-  const relay = await startRelay({ origins: ['https://app.example'], ...options })
-  t.after(() => relay.close())
-  const url = `http://127.0.0.1:${relay.port}/`
-  const net = await network([url])
-  const nodes: Node[] = []
-  for (let i = 1; i <= count; i++) {
-    const home = scratch()
-    t.after(() => sweep(home))
-    const guest = localGuest(home)
-    const target = targetOf(i)
-    const installed = await install(guest, { network: net.id, owner: net.owner.me.key, target })
-    nodes.push({ guest, home, target, me: { key: installed.node }, seal: installed.seal })
-  }
-  const asActors = (list: Node[]) => list as unknown as (Actor & { target: Target })[]
-  const snapshot = (
-    revision: number,
-    input: Parameters<typeof net.snapshot>[1] & { on?: Node[] }
-  ) => {
-    const { on = nodes, ...rest } = input
-    return net.snapshot(revision, { ...rest, nodes: asActors(on) })
-  }
-  const phones: Phone[] = []
-  t.after(() => phones.forEach((p) => p.close()))
-  async function phone(who: Actor, node = nodes[0], target?: Target) {
-    const p = new Phone(who)
-    phones.push(p)
-    const ticket = await net.ticket(who.me.key, 'device')
-    // The runtime registers itself, so a phone may simply have to wait for it.
-    return reached(() => p.connect({ url, ticket }, node.me.key, target))
-  }
-  return { relay, net, nodes, snapshot, phone, url }
 }
 const size = { cols: 80, rows: 24 }
 

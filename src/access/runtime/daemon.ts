@@ -1,4 +1,4 @@
-import { chmodSync, rmSync } from 'node:fs'
+import { chmodSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { accept } from '../protocol/channel'
@@ -10,7 +10,7 @@ import { ActivityReporter, activityIntervals } from './activity'
 import { Links, ticketOf } from '../local/links'
 import { LocalPeer } from '../local/peer'
 import { Replica } from './replica'
-import { Session } from './session'
+import { attachUntil, Session } from './session'
 import { compareWithSiblings } from './siblings'
 import { directory, fingerprint, load, software, takeLock } from './store'
 import { Terminals } from './terminals'
@@ -90,7 +90,23 @@ export async function runDaemon(workspace: string, program: string) {
     )
   }
 
+  // A message that waits in a terminal for its agent is withdrawn when whoever sent it may no longer
+  // attach, connected or not. So every host is told until when each key may.
+  async function tellHosts() {
+    const keys = [saved.owner, ...(replica.current?.manifest.devices ?? []).map((d) => d.key)]
+    const may = Object.fromEntries(keys.map((key) => [key, attachUntil(replica, key)]))
+    const hosts = readdirSync('t').filter((name) => name.endsWith('.sock'))
+    await Promise.all(
+      hosts.map(async (name) => {
+        const peer = await terminals.open('tm-' + name.slice(0, 16)).catch(() => undefined)
+        peer?.send({ do: 'chat.access', may })
+        peer?.close()
+      })
+    )
+  }
+
   function changed() {
+    void tellHosts().catch(() => {})
     if (replica.retired) {
       for (const session of [...sessions]) session.recheck()
       // Whoever brought this news still has to hear that it was stored.
@@ -199,6 +215,8 @@ export async function runDaemon(workspace: string, program: string) {
     setTimeout(() => replica.retired && ending.resolve(exits.retired), 30_000)
   else {
     dial()
+    // What was decided while this process was away holds for the messages that waited meanwhile.
+    void tellHosts().catch(() => {})
     // Siblings may be reachable at addresses of their own before, or without, any relay.
     void reconcile()
   }
@@ -213,6 +231,7 @@ export async function runDaemon(workspace: string, program: string) {
     setInterval(
       () => {
         for (const session of [...sessions]) session.recheck()
+        void tellHosts().catch(() => {})
       },
       Math.min(sweepMs, limits.attachLeaseMs)
     ),
