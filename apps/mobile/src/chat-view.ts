@@ -157,9 +157,10 @@ export function chatView(target: { terminal: string; life: string }, events: Eve
   // this one request: they name it, and they take no tap in the moment after they appear, when a
   // finger may still be on its way to what was there before.
   function card(ask: Ask) {
-    // Whoever cannot see all of it cannot allow it, whatever else is said about it.
-    const mine = ask.answerable && !ask.cut
     const [plan, question] = [ask.kind === 'plan', ask.kind === 'question']
+    // Whoever cannot see all of it cannot allow it, whatever else is said about it. Neither can
+    // anybody allow what shows nothing.
+    const mine = ask.answerable && !ask.cut && (question || ask.body !== '')
     const questions = mine ? (ask.questions ?? []) : []
     const answer = (is: () => ChatAnswer) => () => void session.answer(ask.ask, is())
     const all = { tabindex: '0', role: 'group', 'aria-label': 'All of it' }

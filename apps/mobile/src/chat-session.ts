@@ -19,15 +19,20 @@ type Said = Partial<Record<FaultCode, string>>
 const late = 'Answered on the computer'
 const unclear = 'That may not have arrived. Look before you do it again.'
 const failed = 'That did not work. Try again, or use the terminal.'
-// What a refusal means for each thing that can be asked for. An empty one needs no words.
+// A workspace that says one of these has clearly not done what was asked. Anything else leaves open
+// whether it happened, and silence most of all.
+const no: FaultCode[] = ['invalid', 'conflict', 'limit', 'stale_target']
+// The words for what became of each thing that can be asked for. An empty one needs none.
 const refused = {
   'chat.send': {
     limit: 'Another message is already waiting.',
     invalid: 'This cannot be sent from the chat. Use the terminal.',
+    stale_target: 'This conversation is over. Nothing was sent.',
     // Stopped at the computer: the screen says so itself.
     conflict: '',
     unavailable: ''
   },
+  // The agent has it already. Nothing comes back: whoever gets a text back sends it again.
   'chat.unsend': { not_found: 'It has already gone out.' },
   'chat.stop': { not_found: '', conflict: '', stale_target: '' },
   'chat.answer': { conflict: late, not_found: late, stale_target: late }
@@ -75,8 +80,11 @@ export class ChatSession {
     return this.line.run(async (channel) => {
       channel.onevent = (event) => {
         const { terminal, life } = this.target
-        if (event.event === 'chat.changed' && event.terminal === terminal && event.life === life)
-          this.read(channel).catch(() => channel.close())
+        const mine = 'life' in event && event.terminal === terminal && event.life === life
+        if (mine && event.event === 'chat.changed') this.read(channel).catch(() => channel.close())
+        // This phone has lost its access to the terminal and stays connected. Asking again tells
+        // what it may still do.
+        if (mine && event.event === 'terminal.detached') channel.close()
       }
       this.reading = false
       await this.read(channel)
@@ -143,12 +151,12 @@ export class ChatSession {
       this.unsent = undefined
     }
     if (this.queued && this.queued.send !== waiting) {
-      const { text } = this.queued
+      const gone = this.queued
       this.queued = undefined
       // Stopped at the computer while it waited, or cleared away with its conversation, and not
-      // said by anybody since: it never went out.
-      const out = page.entries.some((e) => e.kind === 'person' && e.text === text)
-      if ((page.halted || fresh) && !out) this.listener.back(text)
+      // said by anybody since. Nobody says whether it went out, so it is shown as not confirmed.
+      const out = page.entries.some((e) => e.kind === 'person' && e.text === gone.text)
+      if ((page.halted || fresh) && !out) this.unsent ??= { ...gone, lost: true }
     }
     this.page = page
   }
@@ -170,8 +178,9 @@ export class ChatSession {
       this.read(channel, first.entry).catch(() => channel.close())
   }
 
-  // A refusal is an answer: it did not happen, and `said` has the words for it. Silence is none.
-  // What was asked may still happen, so it is `lost`, and only a person asks for it again.
+  // A clear no is an answer: it did not happen. Silence is none, and neither is a word that says
+  // nothing about it. What was asked may still happen, so it is `lost`, and only a person asks for
+  // it again.
   private async order<M extends Order>(method: M, params: Own<M>) {
     const channel = this.line.channel
     if (!channel || !this.chat) return
@@ -183,9 +192,11 @@ export class ChatSession {
       return (await channel.call(method, all)) as Reply<'runtime', M>
     } catch (error) {
       const code = error instanceof AccessFault ? error.code : 'unavailable'
-      this.note = (refused[method] as Said)[code] ?? (code === 'unavailable' ? unclear : failed)
-      if (code !== 'unavailable') return
-      channel.close()
+      const words = (refused[method] as Said)[code]
+      const clear = code !== 'unavailable' && (words !== undefined || no.includes(code))
+      this.note = words ?? (clear ? failed : unclear)
+      if (clear) return
+      if (code === 'unavailable') channel.close()
       return 'lost' as const
     } finally {
       this.busy = false
