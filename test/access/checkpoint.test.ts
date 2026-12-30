@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { createServer } from 'node:http'
 import http2 from 'node:http2'
 import { syncBuiltinESMExports } from 'node:module'
@@ -105,9 +113,11 @@ if (process.env.NODIA_STANDIN_CLOUD) {
     const submitted: { name: string; snapshot?: string }[] = []
     // What the hub does with the next submission, and whether it can list what it has.
     const control = {
-      next: 'accept' as 'accept' | 'refuse' | 'drop' | 'start and drop',
+      next: 'accept' as 'accept' | 'refuse' | 'drop' | 'start late' | 'start and fail',
       lists: true
     }
+    // VMs that were started and do not show anywhere yet.
+    const hidden: Box[] = []
     let made = 0
     const publish = () =>
       writeFileSync(
@@ -163,16 +173,18 @@ if (process.env.NODIA_STANDIN_CLOUD) {
         // A new VM. It exists from here on, whether or not the caller ever hears about it.
         const n = ++made
         const projectRoot = projects[Number(body.projectId.slice(1))]
-        boxes.push({
+        const started = {
           id: 'box' + n,
           sandboxId: 'sb' + n,
           name: body.name,
           projectRoot,
           state: 'RUNNING'
-        })
+        }
+        ;(how === 'start late' ? hidden : boxes).push(started)
         submitted.push({ name: body.name, snapshot: body.opts.snapshot })
         publish()
-        if (how === 'start and drop') return void request.socket.destroy()
+        if (how === 'start late') return void request.socket.destroy()
+        if (how === 'start and fail') return reply({ error: 'Something broke' }, 500)
         return reply({ jobId: 'job' + n })
       }
       if (!box) return reply({}, 404)
@@ -228,6 +240,20 @@ if (process.env.NODIA_STANDIN_CLOUD) {
       remove(name: string) {
         boxes.splice(0, boxes.length, ...boxes.filter((b) => b.name !== name))
         publish()
+      },
+      // What was started shows at last.
+      appear() {
+        boxes.push(...hidden.splice(0))
+        publish()
+      },
+      // Six minutes go by for every submission whose outcome is still unknown.
+      later() {
+        for (const name of readdirSync(join(pc.home, '.nodia'))) {
+          const file = join(pc.home, '.nodia', name, 'state.json')
+          const saved = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
+          if (saved.pendingAt && !saved.jobId)
+            writeFileSync(file, JSON.stringify({ pendingAt: saved.pendingAt - 6 * 60_000 }))
+        }
       },
       nodia(args: string[], cwd = pc.home) {
         return this.run(['checkpoint', ...args], cwd)
@@ -380,18 +406,33 @@ if (process.env.NODIA_STANDIN_CLOUD) {
     // even a hub that cannot list its VMs just then.
     w.control.next = 'refuse'
     assert.equal((await restore(one)).code, 1)
-    // That next request is lost before the hub starts anything. The run after it looks, finds
-    // nothing and tries again: this time the VM is started and only the reply is lost.
+    // That next request is lost before the hub starts anything.
     Object.assign(w.control, { next: 'drop', lists: false })
     assert.equal((await restore(one)).code, 1)
     assert.equal(attempts(), 2)
     w.control.lists = true
-    w.control.next = 'start and drop'
+
+    // Nobody knows what became of it. A VM that it started can take a while to show, so for a few
+    // minutes the command neither looks nor submits, and says how long that is.
+    const early = await restore(one)
+    assert.equal(early.code, 1)
+    assert.match(early.stderr, /minute/)
+    assert.equal(attempts(), 2)
+
+    // After that time it looks, finds nothing and tries again. Now a VM is started, the reply is
+    // lost, and the VM does not show at once. A repeat straight away would find nothing either,
+    // and must not start a second one.
+    w.later()
+    w.control.next = 'start late'
     assert.equal((await restore(one)).code, 1)
     assert.deepEqual([attempts(), w.submitted.length], [3, 1])
+    assert.equal((await restore(one)).code, 1)
+    assert.equal(attempts(), 3)
 
-    // Now there is a VM, and no run starts another: not while it is there, and not while the hub
-    // cannot say whether it is. Each time the person is told which VM this is about.
+    // The VM shows. No run starts another: not while it is there, and not while the hub cannot say
+    // whether it is. Each time the person is told which VM this is about.
+    w.appear()
+    w.later()
     const found = await restore(one)
     w.control.lists = false
     const blind = await restore(one)
@@ -403,43 +444,54 @@ if (process.env.NODIA_STANDIN_CLOUD) {
     assert.notEqual(found.stderr, blind.stderr)
     assert.equal(attempts(), 3)
 
-    // The person destroys that VM. The same command, a fifth time, is the one that works, and its
-    // answer is lost as well.
+    // The person destroys it. The next submission fails with an error of the hub's own, which has
+    // started a VM all the same: that is not a refusal, and the next run finds what it left.
     w.remove(w.submitted[0].name)
+    w.control.next = 'start and fail'
+    assert.equal((await restore(one)).code, 1)
+    assert.deepEqual([attempts(), w.submitted.length], [4, 2])
+    w.later()
+    const left = await restore(one)
+    assert.equal(left.code, 1)
+    assert(left.stderr.includes(w.submitted[1].name))
+    assert.equal(attempts(), 4)
+
+    // That one is destroyed too, and the same command works at last. Its answer is lost as well.
+    w.remove(w.submitted[1].name)
     const done = await restore(one)
     assert.equal(done.code, 0)
     const made = done.json()
     assert.deepEqual(
       [made.instanceId, made.previousInstance, made.started],
-      ['box3.sb3', 'box1.sb1', true]
+      ['box4.sb4', 'box1.sb1', true]
     )
     const repeated = await restore(one)
     assert.equal(repeated.code, 0)
     assert.deepEqual(repeated.json(), { ...made, started: false })
     // The same words still mean the same VM after it sat idle and was paused.
-    w.boxes.find((b) => b.id === 'box3')!.state = 'PAUSED'
+    w.boxes.find((b) => b.id === 'box4')!.state = 'PAUSED'
     w.publish()
     assert.deepEqual((await restore(one)).json(), repeated.json())
-    assert.equal(attempts(), 4)
+    assert.equal(attempts(), 5)
 
     // Only --again asks for another VM from the same checkpoint.
     const next = await restore(one, '--again')
     assert.equal(next.code, 0)
     assert.deepEqual(
       [next.json().instanceId, next.json().previousInstance, next.json().started],
-      ['box4.sb4', 'box3.sb3', true]
+      ['box5.sb5', 'box4.sb4', true]
     )
     assert.deepEqual(
       w.submitted.map((s) => s.snapshot),
-      [one.ref, one.ref, one.ref]
+      [one.ref, one.ref, one.ref, one.ref]
     )
     assert.equal(new Set(w.submitted.map((s) => s.name)).size, 2)
 
     // Nothing ever touched a VM that was replaced, and everything else names the newest one.
-    assert.equal(w.requests.filter((r) => /box[13]\/(pause|resume|destroy)/.test(r)).length, 0)
+    assert.equal(w.requests.filter((r) => /box[14]\/(pause|resume|destroy)/.test(r)).length, 0)
     assert.equal(
       JSON.parse(readFileSync(join(registry, 'demo.json'), 'utf8')).target.instance,
-      'box4.sb4'
+      'box5.sb5'
     )
     await eventually(() => w.sdk().includes('sync'))
   })

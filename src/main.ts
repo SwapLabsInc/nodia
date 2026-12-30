@@ -40,6 +40,10 @@ import { takeBack } from './access/owner/authority'
 import { cli, standalone, usage as standaloneUsage } from './workspaces/cli'
 
 const root = join(homedir(), '.nodia')
+// How long a VM that was started can take to show at the hub and the provider. Until then a look
+// that finds nothing has not found out anything.
+const settleMs = 5 * 60_000
+const minutes = (ms: number) => (ms > 60_000 ? Math.ceil(ms / 60_000) + ' minutes' : 'a minute')
 const usage = `${standaloneUsage}
 
 Phone access
@@ -221,14 +225,24 @@ async function instance(
     return exclusive(dir, async () => {
       if (existsSync(dir)) {
         const again = 'then run the same command again.'
-        if (!unsettled())
+        const sentAt = unsettledSince()
+        if (sentAt === undefined)
           throw new Fault(
             'pending',
             restore
               ? `An earlier attempt left ${name} behind. nodia fleet lists it. Destroy it, ${again}`
               : 'Workspace already exists. Check its inventory.'
           )
-        // Nobody learned whether that submission started a VM. Look for it before another try.
+        // Nobody learned whether that submission started a VM. Look for it before another try,
+        // and not before it had the time to show. A time that lies ahead is no time to wait for.
+        const wait = sentAt + settleMs - Date.now()
+        if (wait > 0 && wait <= settleMs)
+          throw new Fault(
+            'pending',
+            `It is not known yet whether an earlier attempt started a VM named ${name}. One ` +
+              'that was started can take a while to show. ' +
+              `Run the same command again in ${minutes(wait)}.`
+          )
         const there = await launched(name).catch(() => undefined)
         if (there)
           throw new Fault(
@@ -344,7 +358,7 @@ async function instance(
           throw new Fault(
             'pending',
             `It is not known whether a VM named ${name} was started. Run the same command ` +
-              'again: it looks for that VM before it starts another.'
+              `again in ${minutes(settleMs)}: it looks for that VM before it starts another.`
           )
         } else if (boxId) {
           if (!verifiedSandbox || (await hub.box(boxId)) !== verifiedSandbox)
@@ -357,13 +371,15 @@ async function instance(
     })
   }
 
-  // A record of a submission whose outcome nobody learned: no job, no box, only when it was sent.
-  function unsettled() {
+  // When a submission was sent whose outcome nobody learned. Its record has no job and no box,
+  // only that time.
+  function unsettledSince(): number | undefined {
     try {
       const saved = JSON.parse(readFileSync(state, 'utf8'))
-      return Number.isFinite(saved.pendingAt) && !saved.jobId && !saved.boxId && !saved.sandboxId
+      if (Number.isFinite(saved.pendingAt) && !saved.jobId && !saved.boxId && !saved.sandboxId)
+        return saved.pendingAt
     } catch {
-      return false
+      // Not such a record.
     }
   }
 
