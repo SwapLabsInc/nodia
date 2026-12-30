@@ -1,4 +1,4 @@
-import { hex, random, toBase64, utf8, type Bytes } from '../../../src/access/protocol/bytes'
+import { concat, hex, random, toBase64, utf8, type Bytes } from '../../../src/access/protocol/bytes'
 import type { Channel } from '../../../src/access/protocol/channel'
 import { retryDelay } from '../../../src/access/protocol/limits'
 import { AccessFault, type Row, type TerminalInfo } from '../../../src/access/protocol/schema'
@@ -17,14 +17,18 @@ type Listener = {
   uncertain: () => void
 }
 
+const pieceBytes = 32_768
+
 // One attachment to one terminal. It survives reconnects by position, and never types anything twice.
 export class TerminalSession {
   cursor?: number
   info: TerminalInfo
   private channel?: Channel<'runtime'>
   private stream = 0
-  private outbox: { write: string; data: string }[] = []
+  private outbox: Bytes[] = []
   private unconfirmed = new Set<string>()
+  // Several pieces of one paste can be refused. That is one thing to say.
+  private told = false
   private closed = false
   private wakeUp?: () => void
   private size?: { cols: number; rows: number }
@@ -125,21 +129,29 @@ export class TerminalSession {
   }
   type(text: string) {
     if (!this.channel?.open) return false
+    this.told = false
     const bytes = utf8(text)
-    for (let i = 0; i < bytes.length; i += 32_768)
-      this.outbox.push({ write: hex(random(8)), data: toBase64(bytes.subarray(i, i + 32_768)) })
+    // What still waits goes out as one piece with what is typed after it.
+    const last = this.outbox.at(-1)
+    if (last && last.length + bytes.length <= pieceBytes)
+      this.outbox[this.outbox.length - 1] = concat(last, bytes)
+    else
+      for (let i = 0; i < bytes.length; i += pieceBytes)
+        this.outbox.push(bytes.slice(i, i + pieceBytes))
     this.flush(this.channel)
     return true
   }
-  // A few at a time: a workspace refuses more than 32 requests at once, and a paste can be longer.
-  private flush(channel: Channel<'runtime'>) {
-    while (this.channel === channel && channel.open && this.unconfirmed.size < 8) {
+  // A workspace refuses more than 32 requests at once, and a paste can be longer than that. Ordinary
+  // typing never waits here: what is still on the phone when a connection is lost is lost with it.
+  private flush(channel: Channel<'runtime'>, most = 24) {
+    while (this.channel === channel && channel.open && this.unconfirmed.size < most) {
       const next = this.outbox.shift()
       if (!next) return
-      this.unconfirmed.add(next.write)
-      channel.call('terminal.write', { ...this.target, ...next }).then(
+      const write = hex(random(8))
+      this.unconfirmed.add(write)
+      channel.call('terminal.write', { ...this.target, write, data: toBase64(next) }).then(
         () => {
-          this.unconfirmed.delete(next.write)
+          this.unconfirmed.delete(write)
           this.flush(channel)
         },
         (error: unknown) => {
@@ -147,10 +159,11 @@ export class TerminalSession {
           // run without it.
           if (!(error instanceof AccessFault) || error.code === 'unavailable')
             return channel.close()
-          this.unconfirmed.delete(next.write)
-          if (this.channel !== channel) return
+          this.unconfirmed.delete(write)
+          if (this.channel !== channel || this.closed) return
           this.outbox = []
-          this.listener.uncertain()
+          if (!this.told) this.listener.uncertain()
+          this.told = true
         }
       )
     }
@@ -170,6 +183,8 @@ export class TerminalSession {
   }
   close() {
     this.closed = true
+    // What was typed before leaving still goes out.
+    if (this.channel) this.flush(this.channel, 31)
     this.channel?.close()
     this.wakeUp?.()
   }

@@ -82,13 +82,26 @@ export class Session {
     }
   }
 
+  // Reaching a terminal takes a moment, in which this phone can have gone or lost its access. What
+  // ends its attachments then found none here.
+  private async reach({ terminal, life }: { terminal: string; life: string }) {
+    const peer = await this.terminals.open(terminal, life)
+    try {
+      if (!this.channel?.open) throw new AccessFault('unavailable')
+      if (!this.mayAttach()) throw new AccessFault('unauthorized')
+      return peer
+    } catch (error) {
+      peer.close()
+      throw error
+    }
+  }
   private async withHost<T>(
     target: { terminal: string; life: string },
     task: (peer: LocalPeer) => Promise<T>
   ) {
     const open = this.attachments.get(target.terminal)
     if (open) return task(open.peer)
-    const peer = await this.terminals.open(target.terminal, target.life)
+    const peer = await this.reach(target)
     try {
       return await task(peer)
     } finally {
@@ -113,16 +126,8 @@ export class Session {
       'terminal.create': async (input) => viewed(await terminals.create(input), key),
       'terminal.attach': async ({ terminal, life, stream, cursor }) => {
         this.attachments.get(terminal)?.peer.close()
-        const peer = await terminals.open(terminal, life)
-        // That took a moment, in which this phone can have gone, lost its access or asked again. What
-        // ends its attachments then found none here.
-        try {
-          if (!this.channel?.open) throw new AccessFault('unavailable')
-          if (!this.mayAttach()) throw new AccessFault('unauthorized')
-        } catch (error) {
-          peer.close()
-          throw error
-        }
+        const peer = await this.reach({ terminal, life })
+        // It may have asked for the same one again meanwhile.
         this.attachments.get(terminal)?.peer.close()
         const attachment = { peer, stream }
         this.attachments.set(terminal, attachment)

@@ -2937,17 +2937,29 @@ test('a long paste arrives whole, or stops where it was refused and says so', as
   const paste = Array.from({ length: 250_000 }, (_, i) => String(i)).join(' ')
   assert.ok(paste.length > 40 * 32_768)
   assert.ok(session.type(paste))
-  await eventually(() => taken.length >= paste.length)
-  assert.ok(taken === paste && uncertain === 0)
+  // Typed while the paste is still on its way: it comes after it.
+  const typed = ' and then some'
+  for (const letter of typed) session.type(letter)
+  await eventually(() => taken.length >= paste.length + typed.length)
+  assert.ok(taken === paste + typed && uncertain === 0)
 
   taken = ''
   refuseAt = 10 * 32_768
   session.type(paste)
   await eventually(() => uncertain > 0)
   await new Promise((resolve) => setTimeout(resolve, 100))
-  // Nothing behind the gap came through.
+  // Nothing behind the gap came through, and it is said once.
   assert.equal(taken, paste.slice(0, taken.length))
+  assert.equal(uncertain, 1)
+
+  // Whoever goes back at once has still typed what they typed.
+  refuseAt = Infinity
+  taken = ''
+  const command = 'git commit --all --message "Before I go"\n'
+  for (const letter of command) session.type(letter)
   session.close()
+  await eventually(() => taken.length >= command.length)
+  assert.ok(taken === command && uncertain === 1)
 })
 
 test('the publishing build refuses an origin that the app would have to share', async (t) => {
