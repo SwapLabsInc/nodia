@@ -300,7 +300,9 @@ async function instance(
           process.stderr.once('error', end)
           process.stderr.write(
             'Nodia: Stopping took too long, and what was started may still be there. ' +
-              'Destroy the workspace to remove it.\n',
+              (restore
+                ? 'nodia fleet lists it. Destroy it there.\n'
+                : 'Destroy the workspace to remove it.\n'),
             end
           )
         }, stopping.limitMs).unref()
