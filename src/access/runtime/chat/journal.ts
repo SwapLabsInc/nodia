@@ -2,6 +2,7 @@ import {
   chatLimits,
   clipped,
   legible,
+  uncoloured,
   type Ask,
   type ChatAnswer,
   type ChatPage,
@@ -15,7 +16,10 @@ import type { Request, Upsert } from './seam'
 
 type Kept = Entry & { key?: string; input?: string; output?: string; detailCut?: boolean }
 
+// Nothing is left out of what a person may decide about or of what was run. Only what a program
+// printed loses its colours.
 const prose = (text: string, max: number) => clipped(legible(text), max)
+const printed = (text: string, max: number) => prose(uncoloured(text), max)
 const line = (text: string, max: number) => prose(text.replace(/\s*[\r\n]+\s*/g, ' '), max)
 const words = (kept: Kept) =>
   kept.text.length + (kept.name?.length ?? 0) + (kept.title?.length ?? 0)
@@ -52,7 +56,7 @@ export class Journal {
     kept.kind = said.kind
     kept.state = said.state ?? kept.state
     if (said.text !== undefined) {
-      const text = prose(said.text, chatLimits.text)
+      const text = printed(said.text, chatLimits.text)
       kept.text = text.text
       kept.cut = text.cut || said.cut
     } else if (said.cut) kept.cut = true
@@ -60,7 +64,7 @@ export class Journal {
     if (said.title !== undefined) kept.title = line(said.title, chatLimits.title).text
     for (const part of ['input', 'output'] as const) {
       if (said[part] === undefined) continue
-      const text = prose(said[part], chatLimits.detail[part])
+      const text = (part === 'output' ? printed : prose)(said[part], chatLimits.detail[part])
       kept[part] = text.text
       if (text.cut || said.cut) kept.detailCut = true
     }
@@ -129,14 +133,14 @@ export class Journal {
   }
 }
 
-// A request as a phone sees it. One that is not shown whole is decided at the computer, and so is a
-// question that comes without anything to choose from.
+// A request as a phone sees it. One that is not shown whole is decided at the computer, and so is one
+// that shows nothing to decide about: a question without choices, anything else without a body.
 export function asked(ask: string, said: Request, since: number): Ask {
   const tool = line(said.tool, 80)
   const title = line(said.title, chatLimits.title)
   const body = prose(said.body, chatLimits.text)
   const cut = said.cut || tool.cut || title.cut || body.cut
-  const open = said.kind !== 'question' || said.questions !== undefined
+  const open = said.kind === 'question' ? said.questions !== undefined : /\S/.test(body.text)
   return {
     ask,
     kind: said.kind,
