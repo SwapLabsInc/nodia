@@ -1,4 +1,4 @@
-import { relayed } from '../../src/access/protocol/schema'
+import { directly, relayed } from '../../src/access/protocol/schema'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { test } from 'node:test'
+import { describe, test, type TestContext } from 'node:test'
 import { connect } from '../../src/access/protocol/channel'
 import { hex, random } from '../../src/access/protocol/bytes'
 import { connectRelay } from '../../src/access/protocol/relay-client'
@@ -14,8 +14,30 @@ import type { Payloads, Row } from '../../src/access/protocol/schema'
 import { openEnvelope, supersedes, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { startRelay } from '../../src/access/relay/server'
 import { eventually, Phone, reached, sweep } from './guest'
-import { computer, pairPhone, type Paired } from './owner-computer'
+import {
+  ask,
+  commandLine,
+  computer,
+  defaultApp,
+  luxorCloud,
+  luxorMachines,
+  openAt,
+  pairPhone,
+  pairWith,
+  plain,
+  settled,
+  stateOf,
+  switchOff,
+  typed,
+  type Paired
+} from './owner-computer'
 import { actor } from './network'
+
+await commandLine(async () => ({
+  ...(await import('../../src/access/owner')),
+  ...(await import('../../src/access/address/luxor')),
+  ...(await import('../../src/errors'))
+}))
 
 const idleMs = 4000
 // Speaks Claude Code's hook contract: the settings it was given decide what runs when.
@@ -32,7 +54,7 @@ process.stdin.on('data', (text) => {
 })
 `
 
-test('create, pair once, turn the computer off, idle, wake one, work, recover, come back', async (t) => {
+async function withRelay(t: TestContext) {
   const relay = await startRelay({ origins: ['https://app.example'] })
   t.after(() => relay.close())
   const url = `http://127.0.0.1:${relay.port}/`
@@ -378,5 +400,126 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
       ' s and ' +
       Math.round((await inspect('checkout')).ranMs / 1000) +
       ' s'
+  )
+}
+
+async function alone(t: TestContext) {
+  const pc = computer(undefined, defaultApp)
+  const cloud = await luxorCloud()
+  const machines = await luxorMachines(pc, cloud)
+  const cleanup: (() => unknown)[] = [() => pc.close(), () => cloud.close(), () => machines.close()]
+  t.after(async () => {
+    for (const step of cleanup.reverse()) await step()
+  })
+  const undo = (step: () => unknown) => void cleanup.push(step)
+  const billing = machines.add('billing', 'b')
+  const checkout = machines.add('checkout', 'c')
+  const phone = await actor()
+  const { paired } = await pairWith(pc, phone)
+  await settled(pc, 2)
+  // Each machine has an address of its own, and one more address leads to the newer of the two.
+  const shared = () => cloud.addresses().find((a) => a.slug === stateOf(pc).home.slug)?.session
+  assert.equal(cloud.addresses().length, 3)
+  assert.equal(shared(), checkout.sandboxId)
+
+  // Off. Nothing of the owner's runs, and there never was a relay.
+  const back = await switchOff(pc)
+  const both = await eventually(async () => {
+    const next = await ask(phone, paired)
+    return next.view.rows.length === 2 && next.view.rows.every((r) => r.node && r.direct) && next
+  }, 25_000)
+  assert.deepEqual(both.view.rows.map((r) => r.label).sort(), ['billing', 'checkout'])
+  assert.deepEqual(
+    both.view.routes.map((r) => r.relay),
+    [undefined]
+  )
+  const row = (view: Paired, label: string) => view.view.rows.find((r) => r.label === label)!
+  for (const label of ['billing', 'checkout'])
+    await typed(
+      await openAt(undo, phone, both, row(both, label)),
+      'echo "in $(pwd)"\n',
+      new RegExp(`in ${label === 'billing' ? billing.home : checkout.home}`)
+    )
+  // A phone that knows nothing but the shared address finds the newest machine behind it, and
+  // only that one: a server of one runtime forwards for nobody else.
+  const home = both.view.home!
+  assert.ok(!both.view.rows.some((r) => r.direct!.includes(home)))
+  await typed(await openAt(undo, phone, both, row(both, 'checkout'), home), 'echo hi\n', /hi/)
+  const [way] = directly(both.view.routes, home)
+  const link = await connectRelay({ url: plain(way.relay), identity: phone.me, ticket: way.ticket })
+  undo(() => link.close())
+  await assert.rejects(link.open(row(both, 'billing').node!), /offline|unavailable/i)
+
+  // Back on, and a third machine. The phone learns of it from whichever answers, and the shared
+  // address has moved there without changing.
+  back()
+  const third = machines.add('third', 'd')
+  await pc.rpc({ method: 'access.sync' })
+  const three = await eventually(async () => {
+    const next = await ask(phone, both)
+    return next.view.rows.filter((r) => r.node && r.direct).length === 3 && next
+  }, 25_000)
+  assert.equal(three.view.home, home)
+  assert.equal(shared(), third.sandboxId)
+  await typed(
+    await openAt(undo, phone, three, row(three, 'third'), home),
+    'echo "in $(pwd)"\n',
+    new RegExp(`in ${third.home}`)
+  )
+  // Nothing changed, so the next pass moves nothing and makes nothing.
+  const moves = () => cloud.calls.filter((c) => ['expose', 'bind', 'unbind', 'delete'].includes(c))
+  const before = moves().length
+  await pc.rpc({ method: 'access.sync' })
+  assert.equal(moves().length, before)
+
+  // The newest one is paused: the shared address goes to the newest that still runs, and the
+  // paused machine keeps its own for when it is back.
+  machines.pause('third', 'd')
+  await pc.rpc({ method: 'access.sync' })
+  assert.equal(shared(), checkout.sandboxId)
+  assert.equal(cloud.addresses().length, 4)
+  assert.equal(stateOf(pc).home.url, home)
+  // Luxor would give it another name this time. Then nobody is told a shared address at all.
+  cloud.settings.rehost = true
+  machines.pause('third', 'd', false)
+  await pc.rpc({ method: 'access.sync' })
+  assert.equal(shared(), undefined)
+  assert.equal(stateOf(pc).home.url, undefined)
+  const renamed = await eventually(async () => {
+    const next = await ask(phone, three)
+    return next.view.revision > three.view.revision && next
+  })
+  assert.equal(renamed.view.home, undefined)
+  await pc.rpc({ method: 'access.sync' })
+  assert.equal(shared(), undefined)
+
+  // The newest is paused once more, and the shared address is made anew on the one that runs.
+  machines.pause('third', 'd')
+  await pc.rpc({ method: 'access.sync' })
+  assert.equal(shared(), checkout.sandboxId)
+  // A machine that is left out gives its address back. One that is paused keeps its own, and both
+  // go with the last phone, whether their machine runs or not.
+  assert.equal((await pc.nodia(['access', 'exclude', billing.workspaceId])).code, 0)
+  assert.deepEqual(
+    cloud
+      .addresses()
+      .map((a) => a.session)
+      .sort(),
+    [checkout.sandboxId, checkout.sandboxId, third.sandboxId]
+  )
+  await pc.rpc({ method: 'access.devices.revoke', device: phone.me.key })
+  assert.deepEqual(cloud.addresses(), [])
+  assert.deepEqual(stateOf(pc).leaving ?? [], [])
+}
+
+// Each has its own computer, machines and provider, so neither waits for the other.
+describe('the whole way', { concurrency: true }, () => {
+  test(
+    'create, pair once, turn the computer off, idle, wake one, work, recover, come back',
+    withRelay
+  )
+  test(
+    'no relay anywhere: pair through one machine, switch the computer off, open both, learn of a third',
+    alone
   )
 })

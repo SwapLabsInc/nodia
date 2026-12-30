@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { Fault } from '../../errors'
 import type { Guest } from '../enroll'
 import { AccessFault } from '../protocol/schema'
 
@@ -77,7 +78,10 @@ rm -rf "$dir"`
     let output: string
     try {
       output = await guest.run(script, undefined, timeoutMs + 15_000)
-    } catch {
+    } catch (error) {
+      // Somebody else is using that workspace for a moment. That says nothing about the machine,
+      // and whoever asked may ask again.
+      if (error instanceof Fault && error.code === 'busy') throw error
       throw new AccessFault('unavailable', unreachable)
     }
     const line = output

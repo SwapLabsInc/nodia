@@ -6,7 +6,7 @@ import { localRecords } from '../../recovery'
 import { luxor } from '../../workspaces/luxor'
 import type { Command } from '../../workspaces/provider'
 import { inventory, type Entry } from '../../workspaces/registry'
-import { guestCommand } from '../../workspaces/service'
+import { accessPort, guestCommand, hostCommand, machineCommand } from '../../workspaces/service'
 import type { Guest } from '../enroll'
 import type { Row, Target } from '../protocol/schema'
 import type { State } from './state'
@@ -24,10 +24,23 @@ export type Candidate = {
   running: boolean
   note?: string
   hourlyUsd?: number
+  // When it was created, where this computer has a record of that.
+  createdAt?: number
   guest: () => Guest
+  place: Place
 }
+// Where the address of a workspace is made, and what has to be asked for it.
+export type Place =
+  | { kind: 'luxor'; instance: string }
+  // Tailscale runs on the machine, not in the container. Without `port` there is no container, and
+  // the workspace is that machine.
+  | { kind: 'machine'; host: string; beside: (stop?: AbortSignal) => Guest; port?: Port }
+  | { kind: 'here'; port: Port }
+// The loopback port a container reserved for phone access. Undefined for one made before it did.
+type Port = (limit?: number) => Promise<number | undefined>
 export type Excluded = { workspace: string; label: string; reason: string }
-export type Found = { candidates: Candidate[]; excluded: Excluded[]; partial: boolean }
+// `at` is when the look began. Nothing that came to be known after that is missing from it.
+export type Found = { candidates: Candidate[]; excluded: Excluded[]; partial: boolean; at: number }
 
 const localOnly = 'Runs on the computer that created it. Reachable only while that computer is on.'
 const states: Record<string, Row['observed']['value']> = {
@@ -40,7 +53,8 @@ const states: Record<string, Row['observed']['value']> = {
 }
 
 // The provider checks its own ownership mark every time it builds a command.
-const guest = (command: (script: string) => Promise<Command>): Guest => ({
+// `stop` ends whatever is still running there, for a question nobody waits for any more.
+const guest = (command: (script: string) => Promise<Command>, stop?: AbortSignal): Guest => ({
   async run(script, input, timeoutMs = 60_000) {
     const { program, args, luxorProxy } = await command(script)
     const env: NodeJS.ProcessEnv = gitEnv()
@@ -54,7 +68,8 @@ const guest = (command: (script: string) => Promise<Command>): Guest => ({
         env,
         stdio: ['pipe', 'pipe', 'ignore'],
         timeout: timeoutMs,
-        killSignal: 'SIGKILL'
+        killSignal: 'SIGKILL',
+        signal: stop
       })
       const chunks: Buffer[] = []
       let size = 0
@@ -75,18 +90,35 @@ const guest = (command: (script: string) => Promise<Command>): Guest => ({
   }
 })
 
+// A machine by its SSH name alone, for what is left there once its workspace is gone.
+export const machine = (host: string): Guest =>
+  guest(async (script) => machineCommand(host, script))
+
+// A container that was made again is another incarnation, on an SSH machine as on this computer.
 const binding = ({ target, workspaceId }: Entry) =>
   target.provider === 'docker'
     ? target.container && ['docker', target.socket, target.container].join('\0')
     : target.provider === 'ssh'
-      ? ['ssh', target.host, workspaceId].join('\0')
+      ? ['ssh', target.host, target.container ?? workspaceId].join('\0')
       : target.instance && ['luxor', target.instance].join('\0')
+function place({ name, workspaceId, target }: Entry): Place {
+  const port: Port = (limit) => accessPort(name, workspaceId, limit)
+  if (target.provider === 'docker') return { kind: 'here', port }
+  if (target.provider === 'luxor') return { kind: 'luxor', instance: target.instance! }
+  return {
+    kind: 'machine',
+    host: target.host,
+    beside: (stop) => guest((script) => hostCommand(name, workspaceId, script), stop),
+    port: target.socket === undefined ? undefined : port
+  }
+}
 
 // Joins what this computer can prove it owns. A cloud listing alone never adds a workspace.
 export async function discover(
   state: Pick<State, 'labels'>,
   fleet: FleetReader = () => monitor({ action: 'list' })
 ): Promise<Found> {
+  const at = Date.now()
   const candidates = new Map<string, Candidate>()
   const excluded: Excluded[] = []
   let partial = false
@@ -108,7 +140,9 @@ export async function discover(
       observed: { value: entry.state, source: 'registry', at: entry.createdAt },
       running: entry.state === 'running',
       note: target.provider === 'docker' ? localOnly : undefined,
-      guest: () => guest((script) => guestCommand(name, workspace, script))
+      createdAt: entry.createdAt,
+      guest: () => guest((script) => guestCommand(name, workspace, script)),
+      place: place(entry)
     })
   }
   // Orca creates its machines without the portable registry. Without any of them there is no reason
@@ -155,14 +189,16 @@ export async function discover(
         observed: { value: observed, source: 'provider', at: now },
         running: observed === 'running',
         hourlyUsd: vm.hourly || undefined,
+        createdAt: known?.createdAt,
         guest: () =>
           guest((script) =>
             luxor({ provider: 'luxor', instance: instanceId }, workspace).command(script)
-          )
+          ),
+        place: { kind: 'luxor', instance: instanceId }
       })
     }
   }
-  return { candidates: [...candidates.values()], excluded, partial }
+  return { candidates: [...candidates.values()], excluded, partial, at }
 }
 
 // Opaque outside this computer: it reveals neither the host nor the provider's own identifiers.
