@@ -69,7 +69,7 @@ function pretend() {
       Cmd: string[]
       WorkingDir: string
     }
-    State: { Status: string; Pid: number }
+    State: { Status: string; Pid: number; Unpublished?: boolean }
     HostConfig: { PortBindings: Record<string, Binding[]> } & Record<string, unknown>
     NetworkSettings: { Ports: Record<string, Binding[]> }
   }
@@ -104,7 +104,7 @@ function pretend() {
   const boxes = (): Box[] =>
     stored().map((box) =>
       box.State.Status === 'running' && !alive(box.State.Pid)
-        ? { ...box, State: { Status: 'exited', Pid: 0 } }
+        ? { ...box, State: { ...box.State, Status: 'exited', Pid: 0 } }
         : box
     )
   const find = (ref = '') =>
@@ -147,7 +147,7 @@ function pretend() {
   }
   const stop = (box: Box) => {
     for (let round = 0; round < 20 && inside(box.Id).length; round++) signal(box.Id, 'SIGKILL')
-    box.State = { Status: 'exited', Pid: 0 }
+    box.State = { ...box.State, Status: 'exited', Pid: 0 }
     box.NetworkSettings.Ports = {}
     save(box)
   }
@@ -174,12 +174,16 @@ function pretend() {
 
   async function act() {
     switch (verb) {
-      case 'context':
+      case 'context': {
+        // A named context is a file with its endpoint. The one that is not named is this engine.
+        const name = args.includes('--') ? args.at(-1)! : process.env.DOCKER_CONTEXT
+        const known = join(root, 'contexts', name ?? '')
+        if (name && !fs.existsSync(known)) refuse(`context "${name}" does not exist`)
+        const host = name ? fs.readFileSync(known, 'utf8') : (process.env.DOCKER_HOST ?? socket)
         return console.log(
-          render(option('--format') ?? '', {
-            Endpoints: { docker: { Host: process.env.DOCKER_HOST ?? socket } }
-          })
+          render(option('--format') ?? '', { Endpoints: { docker: { Host: host } } })
         )
+      }
       case 'version':
         return console.log(render(option('--format') ?? '', { Server: { Version: 'stand-in' } }))
       case 'create': {
@@ -245,14 +249,18 @@ function pretend() {
         const box = find(args.at(-1))
         if (verb === 'restart') stop(box)
         if (box.State.Status !== 'running') {
-          for (const [inner, [wanted]] of Object.entries(box.HostConfig.PortBindings)) {
+          // Docker 29 never publishes a container's ports again once a start failed on one.
+          const wanted = box.State.Unpublished ? [] : Object.entries(box.HostConfig.PortBindings)
+          for (const [inner, [at]] of wanted) {
             // Without a number Docker picks one, and a different one every time.
-            const port = await listen(wanted.HostIp, Number(wanted.HostPort))
-            if (!port)
+            const port = await listen(at.HostIp, Number(at.HostPort))
+            if (!port) {
+              save({ ...box, State: { ...box.State, Unpublished: true } })
               refuse(
-                `Error response from daemon: Bind for ${wanted.HostIp}:${wanted.HostPort} failed: port is already allocated`
+                `Error response from daemon: Bind for ${at.HostIp}:${at.HostPort} failed: port is already allocated`
               )
-            box.NetworkSettings.Ports[inner] = [{ HostIp: wanted.HostIp, HostPort: String(port) }]
+            }
+            box.NetworkSettings.Ports[inner] = [{ HostIp: at.HostIp, HostPort: String(port) }]
           }
           const main = spawn(box.Config.Entrypoint[0], box.Config.Cmd, {
             ...world(box),
@@ -260,7 +268,7 @@ function pretend() {
             stdio: 'ignore'
           })
           main.unref()
-          box.State = { Status: 'running', Pid: main.pid ?? 0 }
+          box.State = { ...box.State, Status: 'running', Pid: main.pid ?? 0 }
           save(box)
         }
         return console.log(box.Id)
@@ -357,7 +365,8 @@ export async function stage(): Promise<Stage> {
     execFileSync(engine[0], [...engine.slice(1), ...args], {
       encoding: 'utf8',
       input,
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 300_000
     }).trim()
   const tls = scratch()
   const run = 'run-' + process.pid
@@ -470,7 +479,7 @@ export async function sshHost(
   writeFileSync(join(dir, 'authorized'), readFileSync(join(dir, 'user.pub')), { mode: 0o600 })
   writeFileSync(
     join(dir, 'config'),
-    `ListenAddress 127.0.0.1:${port}\nHostKey ${dir}/host\nAuthorizedKeysFile ${dir}/authorized\nPidFile none\nUsePAM no\nStrictModes no\nPasswordAuthentication no\nAcceptEnv DOCKER_HOST\nSetEnv HOME=${home} SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH=${options.path ?? `${bin}:${process.env.PATH}`}\n`
+    `ListenAddress 127.0.0.1:${port}\nHostKey ${dir}/host\nAuthorizedKeysFile ${dir}/authorized\nPidFile none\nUsePAM no\nStrictModes no\nPasswordAuthentication no\nAcceptEnv DOCKER_HOST DOCKER_CONTEXT\nSetEnv HOME=${home} SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH=${options.path ?? `${bin}:${process.env.PATH}`}\n`
   )
   writeFileSync(
     join(dir, 'known'),
@@ -524,10 +533,12 @@ export type Place = {
 const direct =
   (bin: string, env: NodeJS.ProcessEnv = process.env) =>
   (...args: string[]) =>
+    // These block the whole file, which a test's own time limit cannot interrupt.
     execFileSync(join(bin, 'docker'), args, {
       encoding: 'utf8',
       env,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 60_000
     }).trim()
 const real = () => `#!/bin/sh\nexec ${process.env.NODIA_TEST_DOCKER} "$@"\n`
 
@@ -580,7 +591,8 @@ export function service(
   const child = spawnSync(process.execPath, [process.argv[1]], {
     encoding: 'utf8',
     cwd: pc.home,
-    env: { ...pc.env, NODIA_TEST_SERVICE: JSON.stringify(call) }
+    env: { ...pc.env, NODIA_TEST_SERVICE: JSON.stringify(call) },
+    timeout: 60_000
   })
   const reply = JSON.parse(child.stdout) as { value?: unknown; error?: string }
   if (reply.error !== undefined) throw new Error(reply.error)
@@ -685,30 +697,72 @@ export async function scenario(place: Place, world: Stage) {
   assert.equal((await pc.nodia(['ls', '--json'])).stdout.trim(), '[]')
 }
 
+// A record as `nodia up` leaves it, for a container that a test made by hand.
+export function register(
+  place: Place,
+  name: string,
+  workspaceId: string,
+  state: 'creating' | 'running',
+  container?: string
+) {
+  const registry = join(place.pc.home, '.nodia', 'workspaces')
+  mkdirSync(registry, { recursive: true, mode: 0o700 })
+  const socket = place.docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}')
+  writeFileSync(
+    join(registry, name + '.json'),
+    JSON.stringify({
+      version: 1,
+      name,
+      workspaceId,
+      project: place.pc.home,
+      createdAt: Date.now(),
+      state,
+      target: place.host
+        ? { provider: 'ssh', host: 'devbox', socket, container }
+        : { provider: 'docker', socket, container }
+    }),
+    { mode: 0o600 }
+  )
+}
+const recorded = (pc: Computer, name: string) =>
+  JSON.parse(readFileSync(join(pc.home, '.nodia', 'workspaces', name + '.json'), 'utf8')) as {
+    workspaceId: string
+  }
+const listening = (port: number) =>
+  new Promise<ReturnType<typeof createServer>>((resolve) => {
+    const server = createServer().listen(port, '127.0.0.1', () => resolve(server))
+  })
+
 // Takes the port a new container reserved just before the engine would bind it, as often as the
-// file `occupy` says, and writes down which ports it took.
-export function occupier(place: Place, times: number) {
+// file `occupy` says, and writes down each port it took.
+export function occupier(place: Place) {
   const dir = join(place.pc.root, 'occupier')
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'occupy'), String(times))
-  if (!existsSync(join(place.bin, 'docker-engine'))) {
-    copyFileSync(join(place.bin, 'docker'), join(place.bin, 'docker-engine'))
-    chmodSync(join(place.bin, 'docker-engine'), 0o755)
-    writeFileSync(join(dir, 'taken'), '')
-    executable(
-      join(place.bin, 'docker'),
-      `#!/bin/sh
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'occupy'), '0')
+  writeFileSync(join(dir, 'taken'), '')
+  copyFileSync(join(place.bin, 'docker'), join(place.bin, 'docker-engine'))
+  chmodSync(join(place.bin, 'docker-engine'), 0o755)
+  // A port that somebody else already holds is taken just as well, and written down too.
+  const hold = `const [port, list] = process.argv.slice(1), note = () => require("node:fs").appendFileSync(list, port + "\\n"); require("node:net").createServer().on("error", note).listen(Number(port), "127.0.0.1", note)`
+  executable(
+    join(place.bin, 'docker'),
+    `#!/bin/sh
 if [ "$1" = --host ] && [ "$3" = start ] && [ "$(cat "${dir}/occupy")" -gt 0 ]; then
   echo $(($(cat "${dir}/occupy") - 1)) > "${dir}/occupy"
   port=$("${place.bin}/docker-engine" inspect --format '{{index .Config.Labels "io.swaplabs.nodia.access-port"}}' "$4")
-  "${process.execPath}" -e 'require("node:net").createServer().listen(Number(process.argv[1]), "127.0.0.1", () => require("node:fs").appendFileSync(process.argv[2], process.argv[1] + "\\n"))' "$port" "${dir}/taken" </dev/null >/dev/null 2>&1 &
-  until grep -qx "$port" "${dir}/taken"; do sleep 0.05; done
+  before=$(wc -l < "${dir}/taken")
+  "${process.execPath}" -e '${hold}' "$port" "${dir}/taken" </dev/null >/dev/null 2>&1 &
+  waited=0
+  until [ "$(wc -l < "${dir}/taken")" -gt "$before" ] || [ $waited -ge 100 ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
 fi
 exec "${place.bin}/docker-engine" "$@"
 `
-    )
-  }
+  )
   return {
+    times: (n: number) => writeFileSync(join(dir, 'occupy'), String(n)),
     taken: () => readFileSync(join(dir, 'taken'), 'utf8').split('\n').filter(Boolean).map(Number),
     // The listeners are this machine's processes, whatever HOME the engine's caller had.
     close: () => spawnSync('pkill', ['-f', join(dir, 'taken')])
@@ -717,8 +771,18 @@ exec "${place.bin}/docker-engine" "$@"
 
 export async function reservesPort(place: Place, world: Stage) {
   const { pc, docker } = place
-  const busy = occupier(place, 1)
+  const busy = occupier(place)
+  const undo: (() => unknown)[] = [() => busy.close()]
+  const up2 = async (name: string, config: string) => {
+    const cwd = pc.project(name)
+    writeFileSync(join(cwd, 'nodia.yaml'), 'version: 1\n' + config)
+    return pc.nodia(['up', '--name', name, '--trust', '--json', ...place.where], { cwd })
+  }
+  const named = (id: string) => docker('ps', '-aq', '--no-trunc', '--filter', `name=nodia-${id}`)
+  const destroyed = async (name: string) =>
+    assert.equal((await pc.nodia(['destroy', '--name', name, '--confirm'])).code, 0, name)
   try {
+    busy.times(1)
     const { workspaceId, container } = await up(place, 'shop', imageOf(world))
     const port = service(pc, 'accessPort', 'shop', workspaceId) as number
     const [first] = busy.taken()
@@ -728,12 +792,10 @@ export async function reservesPort(place: Place, world: Stage) {
     )
     assert.notEqual(port, first)
     // The container that could not have its port is gone, and one took its place.
-    const named = () =>
-      docker('ps', '-aq', '--no-trunc', '--filter', `label=${owner}=${workspaceId}`)
-    assert.equal(named(), container)
+    assert.equal(named(workspaceId), container)
     // The same number on both sides, on loopback and nowhere else.
     assert.equal(docker('port', container), `${port}/tcp -> 127.0.0.1:${port}`)
-    const listening = pc.nodia([
+    const served = pc.nodia([
       'run',
       '--name',
       'shop',
@@ -753,33 +815,70 @@ export async function reservesPort(place: Place, world: Stage) {
         })
     )
     assert.equal(heard, 'reached')
-    assert.equal((await listening).code, 0)
+    assert.equal((await served).code, 0)
 
     docker('restart', '-t', '1', container)
     assert.equal(docker('port', container), `${port}/tcp -> 127.0.0.1:${port}`)
     assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
 
+    // Stopped, with somebody else on its port: it keeps the number and says which one is in the
+    // way. Docker 29 then never publishes that container's ports again, and what is not published
+    // is never given out as a port.
+    docker('stop', '-t', '1', container)
+    assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
+    const squatter = await listening(port)
+    const blocked = await pc.nodia(['resume', '--name', 'shop'])
+    await new Promise((resolve) => squatter.close(resolve))
+    assert.notEqual(blocked.code, 0)
+    assert.match(blocked.stderr, new RegExp(`\\b${port}\\b`))
+    assert.equal((await pc.nodia(['resume', '--name', 'shop'])).code, 0)
+    if (docker('port', container) === `${port}/tcp -> 127.0.0.1:${port}`)
+      assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
+    else assert.throws(() => service(pc, 'accessPort', 'shop', workspaceId), /not published/)
+
     // Five tries, then it gives up and still leaves no container.
-    writeFileSync(join(pc.root, 'occupier', 'occupy'), '9')
-    const cwd = pc.project('unlucky')
-    writeFileSync(join(cwd, 'nodia.yaml'), 'version: 1\n' + imageOf(world))
-    const failed = await pc.nodia(
-      ['up', '--name', 'unlucky', '--trust', '--json', ...place.where],
-      { cwd }
+    const before = busy.taken().length
+    busy.times(9)
+    assert.notEqual((await up2('unlucky', imageOf(world))).code, 0)
+    busy.times(0)
+    const tried = busy.taken().slice(before)
+    assert.equal(tried.length, 5)
+    assert.equal(new Set(tried).size, 5)
+    assert.equal(named(recorded(pc, 'unlucky').workspaceId), '')
+    assert.equal(named(workspaceId), container)
+    await destroyed('unlucky')
+
+    // A taken port from nodia.yaml is the person's to sort out. No other number is tried for
+    // them, and the container stays to be looked at.
+    const theirs = await listening(0)
+    undo.push(() => theirs.close())
+    const { port: held } = theirs.address() as AddressInfo
+    assert.notEqual((await up2('clash', `${imageOf(world)}ports: [${held}]\n`)).code, 0)
+    assert.match(named(recorded(pc, 'clash').workspaceId), /^[a-f0-9]{64}$/)
+    await destroyed('clash')
+
+    // A label alone is not a port: without the publication behind it nothing is answered.
+    const id = 'ws-' + randomBytes(12).toString('hex')
+    const claims = docker(
+      'create',
+      '--name',
+      'nodia-' + id,
+      '--label',
+      `${owner}=${id}`,
+      '--label',
+      `io.swaplabs.nodia.access-port=${port}`,
+      '--entrypoint',
+      '/bin/sh',
+      world.image,
+      '-c',
+      'sleep 300'
     )
-    assert.notEqual(failed.code, 0)
-    const tried = busy.taken()
-    assert.equal(tried.length, 6)
-    assert.equal(new Set(tried).size, 6)
-    const record = JSON.parse(
-      readFileSync(join(pc.home, '.nodia', 'workspaces', 'unlucky.json'), 'utf8')
-    )
-    assert.equal(docker('ps', '-aq', '--filter', `name=nodia-${record.workspaceId}`), '')
-    assert.equal(named(), container)
-    for (const name of ['unlucky', 'shop'])
-      assert.equal((await pc.nodia(['destroy', '--name', name, '--confirm'])).code, 0)
+    undo.push(() => docker('rm', '-f', claims))
+    register(place, 'claims', id, 'running', claims)
+    assert.throws(() => service(pc, 'accessPort', 'claims', id), /not published/)
+    await destroyed('shop')
   } finally {
-    busy.close()
+    for (const step of undo.reverse()) await step()
   }
 }
 
@@ -802,29 +901,9 @@ export async function leavesForeign(place: Place, world: Stage) {
   )
   try {
     docker('start', foreign)
-    const socket = docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}')
-    const registry = join(pc.home, '.nodia', 'workspaces')
-    mkdirSync(registry, { recursive: true, mode: 0o700 })
-    const target = place.host
-      ? { provider: 'ssh', host: 'devbox', socket }
-      : { provider: 'docker', socket }
-    const record = (name: string, state: string, container?: string) =>
-      writeFileSync(
-        join(registry, name + '.json'),
-        JSON.stringify({
-          version: 1,
-          name,
-          workspaceId: id,
-          project: pc.home,
-          createdAt: Date.now(),
-          state,
-          target: { ...target, container }
-        }),
-        { mode: 0o600 }
-      )
     // One creation that never learned its container, and one record that names this very one.
-    record('half', 'creating')
-    record('full', 'running', foreign)
+    register(place, 'half', id, 'creating')
+    register(place, 'full', id, 'running', foreign)
     for (const name of ['half', 'full']) {
       const destroyed = await pc.nodia(['destroy', '--name', name, '--confirm'])
       assert.notEqual(destroyed.code, 0, name)

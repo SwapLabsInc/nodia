@@ -183,13 +183,17 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
       'box-denied': `unix://${sockets}/denied`,
       'box-elsewhere': 'tcp://192.0.2.1:2375'
     }
+    // And here its client is set to a context that it does not have.
+    const odd = 'Host box-odd\n  SetEnv DOCKER_CONTEXT=nodia-test-no-such-context\n'
     const host = await sshHost(pc, {
       path: join(pc.root, 'remote-bin'),
-      names: Object.keys(engines),
+      names: [...Object.keys(engines), 'box-odd'],
       client:
+        odd +
         Object.entries(engines)
           .map(([name, at]) => `Host ${name}\n  SetEnv DOCKER_HOST=${at}\n`)
-          .join('') + `Host box-gone\n  HostName 127.0.0.1\n  Port ${closed}\n`
+          .join('') +
+        `Host box-gone\n  HostName 127.0.0.1\n  Port ${closed}\n`
     })
     undo.push(async () => {
       await host.stop()
@@ -222,10 +226,11 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
       })
     } else standIn(host.bin)
     chmodSync(join(sockets, 'denied'), 0)
-    for (const name of Object.keys(engines)) said[name] = await refusal(name)
-    // Five problems, five answers, and each names the machine it is about.
+    for (const name of [...Object.keys(engines), 'box-odd']) said[name] = await refusal(name)
+    // Six problems, six answers, and each names the machine it is about. The last one is for
+    // whatever Nodia cannot tell, which is not allowed to pass for one of the others.
     const answers = Object.entries(said).map(([name, text]) => text.replaceAll(name, 'HOST'))
-    assert.equal(new Set(answers).size, 5, JSON.stringify(said))
+    assert.equal(new Set(answers).size, 6, JSON.stringify(said))
     for (const answer of answers) assert.match(answer, /HOST/)
     assert.match(said.devbox, /https:\/\/docs\.docker\.com\/engine\/install\//)
     // Who may use Docker controls the machine. That is said where access is asked for, and once.
@@ -233,14 +238,22 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
       Object.keys(said).filter((name) => /full control/.test(said[name])),
       ['box-denied']
     )
-    // This computer answers for its own Docker in the same words.
-    for (const name of ['box-stopped', 'box-elsewhere'] as const) {
-      const here = await pc.nodia(['up', '--name', 'shop', '--json'], {
-        cwd,
-        env: { DOCKER_HOST: engines[name] }
-      })
+    // This computer answers for its own Docker in the same words. A context that was chosen
+    // counts before DOCKER_HOST, as it does for Docker itself.
+    const contexts = join(pc.home, '.docker-stand-in', 'contexts')
+    mkdirSync(contexts, { recursive: true })
+    writeFileSync(join(contexts, 'far'), engines['box-elsewhere'])
+    for (const [name, env] of [
+      ['box-stopped', { DOCKER_HOST: engines['box-stopped'] }],
+      ['box-elsewhere', { DOCKER_HOST: engines['box-elsewhere'] }],
+      ['box-elsewhere', { DOCKER_CONTEXT: 'far', DOCKER_HOST: engines['box-stopped'] }],
+      ['box-odd', { DOCKER_CONTEXT: 'nodia-test-no-such-context' }]
+    ] as const) {
+      const here = await pc.nodia(['up', '--name', 'shop', '--json'], { cwd, env })
       assert.notEqual(here.code, 0)
-      assert.equal(here.stderr, said[name].replaceAll(name, 'this computer'))
+      // Here a command to try needs no `ssh HOST` in front.
+      const same = said[name].replaceAll(`ssh ${name} `, '').replaceAll(name, 'this computer')
+      assert.equal(here.stderr, same, JSON.stringify(env))
     }
     assert.deepEqual(readdirSync(host.home), [])
     assert.equal(existsSync(join(pc.home, '.nodia', 'workspaces', 'shop.json')), false)
