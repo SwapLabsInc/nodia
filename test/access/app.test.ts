@@ -1513,7 +1513,7 @@ describe('without a relay', { concurrency: 4 }, () => {
       // longer to say that it knows nothing newer than the workspaces take to refuse.
       const stranger = await impostor(t)
       stranger.say.slowMs = 500
-      const { page } = await w.phone()
+      const { page, requests } = await w.phone()
       // The phone's list is newer than what the workspaces hold, and names a newer route first.
       // They refuse the ticket for that one, and let the phone in with the older one it also has.
       await w.pair(page, async () => {
@@ -1521,7 +1521,6 @@ describe('without a relay', { concurrency: 4 }, () => {
         for (const host of w.hosts) await deliver(host.guest, host.target, one)
         return w.snapshot(2, { rerouted: true, home: stranger.url })
       })
-      await aged(page)
       await page.getByRole('button', { name: 'Open checkout-api' }).click()
       await page.getByRole('button', { name: 'Shell' }).click()
       await sees(page, '$')
@@ -1537,6 +1536,16 @@ describe('without a relay', { concurrency: 4 }, () => {
       await shotBoth(page, 'terminal-refused')
       await page.getByRole('button', { name: 'Back' }).click()
       await refresh(page)
+      // So soon after connecting, a refusal most likely means that a workspace has not heard of
+      // this phone yet. Nothing is said about removal, and it is asked again without being told to.
+      for (const { label } of w.hosts) await says(page, label, /Getting ready/)
+      await settle(400)
+      assert.equal(await page.getByText('This phone may have been removed').count(), 0)
+      const asked = requests.length
+      await eventually(() => requests.length > asked)
+      await shotBoth(page, 'list-getting-ready')
+      // With a pairing older than that, the same refusals are a hint that the phone was removed.
+      await aged(page)
       await page.getByText('This phone may have been removed').waitFor()
       for (const { label } of w.hosts) {
         await says(page, label, /Refused/)

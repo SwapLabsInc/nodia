@@ -6,7 +6,6 @@ import {
   options,
   setOption,
   textSizes,
-  type KeyName,
   type Options
 } from './options'
 
