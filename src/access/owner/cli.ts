@@ -9,8 +9,8 @@ import { runInteractive } from '../../workspaces/service'
 import type { AccessRequest, AccessResult } from '../contract'
 import { runBroker } from './broker'
 import { access, capabilities, startPairing } from './index'
-import { latest, sync } from './publish'
-import { forget, kindOf, serving } from './reach'
+import { forgetEverything, hasten, latest, sync } from './publish'
+import { kindOf, serving } from './reach'
 import {
   change,
   configured,
@@ -98,7 +98,9 @@ async function pair(args: string[]) {
         .join('') +
       (started.preview.some((p) => p.state === 'enrolled' || p.state === 'deferred')
         ? ''
-        : 'Nothing is there for it to open yet. Start a workspace, and it appears on the phone by itself.\n')
+        : started.preview.some((p) => p.state === 'failed')
+          ? 'None of them can be opened from the phone yet. What is missing is said beside each.\n'
+          : 'Nothing is there for it to open yet. Start a workspace, and it appears on the phone by itself.\n')
   )
   stdout.write(
     '\n' +
@@ -232,15 +234,13 @@ async function manage(args: string[]) {
           'This forgets every phone and creates a new network. Pass --confirm, then pair again.'
         )
       if (configured()) {
-        // A reset forgets what there is to take away, so this is the last chance to do it. Records
-        // that cannot be read are what a reset is for, and name nothing that could be taken away.
-        const left = await forget().catch(() => [])
+        // A reset forgets what there is to take away, so this is the last chance to do it.
+        const left = await forgetEverything()
         if (left.length)
           console.log(
-            `${left.length} address(es) could not be taken away, because where they are did not answer. They are forgotten now.`
+            `${left.length} address(es) could not be taken away, because where they are did not answer. They are forgotten now, and a phone that was paired may keep its access there for up to 7 days.`
           )
-      }
-      await erase()
+      } else await erase()
       return console.log('Phone access was reset. Run nodia pair.')
     case undefined:
     case 'status': {
@@ -383,6 +383,8 @@ async function people(args: string[]) {
       if (!device) throw new Error('That phone is not paired.')
       device.scopes = (['inventory', 'attach', 'wake'] as const).slice(0, level)
     })
+    // A phone that may do less from now on hears that before anything else is done.
+    await hasten()
     return report((await sync()).replication)
   }
   if (args.length) throw new Error(accessUsage)

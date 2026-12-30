@@ -28,9 +28,9 @@ const ready = (reading: Promise<Tailscale>) =>
     (tailscale) => tailscale,
     (): Tailscale => ({ state: 'stopped' })
   )
-const there = (candidate: Candidate) =>
+const there = (candidate: Candidate, stop?: AbortSignal) =>
   candidate.place.kind === 'machine'
-    ? ready(tailscaleThere(candidate.place.beside()))
+    ? ready(tailscaleThere(candidate.place.beside(stop)))
     : Promise.resolve<Tailscale>({ state: 'missing' })
 
 async function through(candidate: Candidate, shown: Wish['shown']): Promise<Meeting> {
@@ -71,18 +71,22 @@ export async function choose(found: Found, wish: Wish): Promise<Meeting> {
     .filter((c) => c.place.kind === 'luxor')
     .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
   if (own) return { kind: 'workspace', candidate: own }
-  // Every machine is asked at once, and each is asked once however many workspaces it holds.
-  const machines = new Map<string, Promise<Tailscale>>()
-  const served = await Promise.all(
-    running.flatMap((candidate) => {
-      if (candidate.place.kind !== 'machine') return []
-      const { host } = candidate.place
-      if (!machines.has(host)) machines.set(host, there(candidate))
-      return [machines.get(host)!.then((tailscale) => ({ candidate, tailscale }))]
+  // Every machine is asked at once, each once however many workspaces it holds, and the first
+  // that is ready will do. The others are not waited for: one that does not answer would keep a
+  // person waiting for a machine that has nothing to do with where they pair.
+  const machines = new Map<string, Candidate>()
+  for (const candidate of running)
+    if (candidate.place.kind === 'machine' && !machines.has(candidate.place.host))
+      machines.set(candidate.place.host, candidate)
+  const others = new AbortController()
+  const reachable = await Promise.any(
+    [...machines.values()].map(async (candidate) => {
+      if ((await there(candidate, others.signal)).state !== 'ready') throw new Error('not ready')
+      return candidate
     })
-  )
-  const reachable = served.find(({ tailscale }) => tailscale.state === 'ready')
-  if (reachable) return { kind: 'workspace', candidate: reachable.candidate }
+  ).catch(() => undefined)
+  others.abort()
+  if (reachable) return { kind: 'workspace', candidate: reachable }
   if ((await ready(tailscaleHere())).state === 'ready') return { kind: 'here' }
   throw new Fault('needs_workspace')
 }

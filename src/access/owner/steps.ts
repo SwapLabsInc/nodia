@@ -46,7 +46,12 @@ async function changed(beside: () => Guest, before: Tailscale['state'], prompt: 
   }
 }
 
-async function machine(host: string, candidate: Candidate, prompt?: Interface) {
+async function machine(
+  host: string,
+  candidate: Candidate,
+  begin: () => Promise<void>,
+  prompt?: Interface
+) {
   const { stderr } = process
   if (candidate.place.kind !== 'machine') return
   const { beside } = candidate.place
@@ -92,7 +97,9 @@ async function machine(host: string, candidate: Candidate, prompt?: Interface) {
             'sudo tailscale up'
           )
     else {
-      // Only asking to serve says where HTTPS is allowed, and what else is in the way.
+      // Only asking to serve says where HTTPS is allowed, and what else is in the way. What that
+      // could make is written down first, which takes records to write it in.
+      await begin()
       const blocked = await expose(candidate, true).then(
         () => undefined,
         (error: unknown) => error
@@ -125,7 +132,11 @@ async function machine(host: string, candidate: Candidate, prompt?: Interface) {
 
 // Goes through what keeps the machines of SSH workspaces from being reached, one machine after the
 // other. Without a terminal it says which workspaces are not reachable yet, and that is all.
-export async function tailscaleSteps(found: Found, shown: (workspace: string) => boolean) {
+export async function tailscaleSteps(
+  found: Found,
+  shown: (workspace: string) => boolean,
+  begin: () => Promise<void>
+) {
   const machines = new Map<string, Candidate>()
   for (const candidate of found.candidates)
     if (
@@ -141,7 +152,7 @@ export async function tailscaleSteps(found: Found, shown: (workspace: string) =>
       ? createInterface({ input: process.stdin, output: process.stderr })
       : undefined
   try {
-    for (const [host, candidate] of machines) await machine(host, candidate, prompt)
+    for (const [host, candidate] of machines) await machine(host, candidate, begin, prompt)
   } finally {
     prompt?.close()
   }

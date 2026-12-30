@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { Fault } from '../../errors'
 import {
   luxorAddress,
@@ -18,6 +18,7 @@ import { machine, targetFor, type Candidate, type Found } from './inventory'
 import {
   change,
   included,
+  locked,
   pairingsOf,
   phoneAccess,
   read,
@@ -42,9 +43,15 @@ const same = (a: Exposure, b: Exposure) => JSON.stringify(a) === JSON.stringify(
 export class Missing extends Error {}
 const noPort = 'Create it again to open it from your phone.'
 const failed = 'Could not give this workspace an address. Run nodia access sync to try again.'
-const slow = 'Its address did not appear in time. Run nodia access sync to try again.'
+export const slow = 'Its address did not appear in time. Run nodia access sync to try again.'
 const unasked =
   'Could not ask this workspace for its address. Check that it can be reached, then run nodia access sync.'
+// The machine did not answer at all. Whatever else is on it need not be asked in the same pass.
+export class Away extends AccessFault {
+  constructor() {
+    super('unavailable', unasked)
+  }
+}
 type Where = 'machine' | 'here'
 const waiting: Record<Exclude<Tailscale['state'], 'ready'>, Record<Where, string>> = {
   missing: {
@@ -96,12 +103,13 @@ export function serving(state: State, workspace: string): Served | undefined {
 // The shared address, while it is known to lead somewhere.
 export const homeOf = (state: State) => (state.home?.tried ? undefined : state.home?.url)
 
-// Whether a workspace keeps an address of its own. A relay reaches every workspace by itself, so
-// with one configured only what exists already stays, and the workspace a phone is paired through.
-function keeps(state: State, workspace: string, existing: boolean) {
-  if (!included(state, workspace) || state.direct[workspace]) return false
+// Whether a workspace keeps an address of its own. The one a phone is being paired through does,
+// whoever else sees it: an address is not a row in anybody's directory. A relay reaches every
+// workspace by itself, so with one configured only what exists already stays beside that.
+export function keeps(state: State, workspace: string, existing: boolean) {
+  if (state.direct[workspace]) return false
   if (pairingsOf(state).some((p) => p.workspace === workspace)) return true
-  return phoneAccess(state) === 'on' && (existing || !state.relay)
+  return included(state, workspace) && phoneAccess(state) === 'on' && (existing || !state.relay)
 }
 
 function leave(state: State, made: Exposure) {
@@ -115,7 +123,7 @@ export function endPairing(state: State, invitation: string) {
   state.pairings = state.pairings?.filter((p) => p !== over)
 }
 // Moves what is no longer wanted to the list of addresses to take away. Only a record changes here.
-function retire(state: State, found: Found) {
+export function retire(state: State, found: Found) {
   const candidates = new Map(found.candidates.map((c) => [c.workspace, c]))
   for (const [workspace, address] of Object.entries(state.addresses ?? {})) {
     const candidate = candidates.get(workspace)
@@ -161,7 +169,7 @@ async function reserved(port: (limit?: number) => Promise<number | undefined>) {
     // that could not be asked, which says nothing about an address that was there.
     if (error instanceof Error && /nodia resume/.test(error.message))
       throw new Missing(error.message.slice(0, 200))
-    throw new AccessFault('unavailable', unasked)
+    throw new Away()
   }
   if (found === undefined) throw new Missing(noPort)
   return found
@@ -169,7 +177,10 @@ async function reserved(port: (limit?: number) => Promise<number | undefined>) {
 // A port that nothing listens on, picked by the machine itself.
 async function freePort(guest: Guest) {
   const script = `node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log("nodia-port "+s.address().port);s.close()})'`
-  const line = (await guest.run(script, undefined, 15_000)).trim().split('\n').at(-1) ?? ''
+  const answer = await guest.run(script, undefined, 15_000).catch(() => {
+    throw new Away()
+  })
+  const line = answer.trim().split('\n').at(-1) ?? ''
   const port = Number(/^nodia-port (\d{1,5})$/.exec(line)?.[1])
   if (!(port > 0 && port < 65536)) throw new AccessFault('unavailable', failed)
   return port
@@ -207,7 +218,12 @@ async function plan(candidate: Candidate, before?: Address, asked = false): Prom
         listen = { host: '127.0.0.1', port: kept ?? (await freePort(candidate.guest())) }
       }
       const beside = () => place.beside()
-      const tailscale = await patiently(() => tailscaleThere(beside()))
+      const tailscale = await patiently(() => tailscaleThere(beside())).catch((error) => {
+        // Of all it can say, only this one means that the machine itself did not answer.
+        throw error instanceof Error && /^Could not reach that machine/.test(error.message)
+          ? new Away()
+          : error
+      })
       const absent = notReady(tailscale, 'machine')
       if (absent && !(asked && tailscale.state === 'consent')) throw new Missing(absent)
       return { made: { kind: 'machine', host: place.host, port: listen.port }, listen, beside }
@@ -259,11 +275,11 @@ export async function expose(candidate: Candidate, asked = false): Promise<strin
   return url
 }
 
-const words = (error: unknown) =>
+export const words = (error: unknown) =>
   (error instanceof AccessFault || error instanceof Missing ? error.message : failed).slice(0, 200)
 // The same, for a pass over all of them: what went wrong is written down in words, the workspace
-// stays as it is, and the next pass tries again.
-async function attempt(candidate: Candidate) {
+// stays as it is, and the next pass tries again. Says whether its machine was away.
+export async function attempt(candidate: Candidate): Promise<'away' | undefined> {
   const { workspace } = candidate
   try {
     await expose(candidate)
@@ -275,21 +291,40 @@ async function attempt(candidate: Candidate) {
       s.failures[workspace] = words(error)
       if (gone) delete s.addresses?.[workspace]?.url
     })
+    if (error instanceof Away) return 'away'
   }
 }
+// A workspace whose machine did not answer a moment ago is not asked in this pass.
+export const skipped = (workspace: string) =>
+  change((s) => void (s.failures[workspace] = new Away().message))
 
-// Runs every lane at once and the tasks of one lane in order, a few lanes at a time.
-export async function lanes(work: Map<string, (() => Promise<unknown>)[]>) {
-  const queue = [...work.values()]
+// One thing to do with one machine. It is told whether that machine was away a moment ago, and
+// says so when it finds that out itself.
+export type Task = (away: boolean) => Promise<'away' | void>
+// One machine is worked on by one process at a time, whichever pass or pairing that is. A pass that
+// waits for a provider keeps nobody from a machine it is not working on.
+export const alone = <T>(lane: string, task: () => Promise<T>, waitMs = 60_000) =>
+  locked('lane-' + createHash('sha256').update(lane).digest('hex').slice(0, 16), task, waitMs)
+// Runs every lane at once and the tasks of one lane in order, a few lanes at a time. A lane is one
+// machine, so nothing in it waits for another machine. A lane somebody else is at for too long is
+// left for the next pass.
+export async function lanes(work: Map<string, Task[]>) {
+  const queue = [...work]
   await Promise.all(
     Array.from({ length: Math.min(together, queue.length) }, async () => {
-      for (let lane; (lane = queue.shift()); ) for (const task of lane) await task()
+      for (let next; (next = queue.shift()); ) {
+        const [lane, tasks] = next
+        await alone(lane, async () => {
+          let away = false
+          for (const task of tasks) away = (await task(away).catch(() => {})) === 'away' || away
+        }).catch(() => {})
+      }
     })
   )
 }
-const lane = (made: { kind: string; host?: string }, workspace: string) =>
-  // Tailscale on one machine is asked one thing at a time.
-  made.kind === 'machine' ? 'machine ' + made.host : made.kind === 'here' ? 'here' : workspace
+// Tailscale on one machine is asked one thing at a time, and so is the one on this computer.
+export const laneOf = (made: { kind: string; host?: string }, otherwise: string) =>
+  made.kind === 'machine' ? 'machine ' + made.host : made.kind === 'here' ? 'here' : otherwise
 // Waits for the work, but not longer than this. What is late goes on by itself.
 export async function within(ms: number, work: Promise<unknown>) {
   let timer: NodeJS.Timeout | undefined
@@ -301,20 +336,25 @@ export async function within(ms: number, work: Promise<unknown>) {
   }
 }
 
-// Points the shared address at the newest workspace that runs. Asked once for each machine it could
-// move to, whatever comes of it, and never again for the machine it is on. The workspace a first
-// phone is being paired through has it from the start: its runtime would start again for it a
-// moment after the phone came in otherwise.
-async function rehome(found: Found) {
+// Points the shared address at the newest workspace that runs and that phones see. Asked once for
+// each machine it could move to, whatever comes of it, and never again for the machine it is on.
+// The workspace a first phone is being paired through counts as seen: nobody else is there to be
+// told, and its runtime would start again for the address a moment after the phone came in.
+export async function rehome(found: Found) {
   const state = read()
   if (phoneAccess(state) === 'off') return
+  const meeting = (workspace: string) =>
+    !state.devices.length && pairingsOf(state).some((p) => p.workspace === workspace)
   // By when it was created, and where no record says so, by when it first had an address.
   const running = new Map(
     found.candidates.flatMap((c) => (c.running ? [[c.workspace, c.createdAt] as const] : []))
   )
   const [newest] = Object.entries(state.addresses ?? {})
     .flatMap(([workspace, a]) =>
-      a.made.kind === 'luxor' && a.url && running.has(workspace)
+      a.made.kind === 'luxor' &&
+      a.url &&
+      running.has(workspace) &&
+      (included(state, workspace) || meeting(workspace))
         ? [{ workspace, since: running.get(workspace) ?? a.since, ...a.made }]
         : []
     )
@@ -325,6 +365,7 @@ async function rehome(found: Found) {
   const slug = home?.slug ?? newSlug()
   const previous =
     home?.url && home.instance ? { instance: home.instance, url: home.url } : undefined
+  // On record before it is asked for: an address that exists and that nothing remembers stays.
   await change((s) => void (s.home = { ...s.home, slug, tried: instance }))
   const moved = await moveHome({ instance, slug, port, previous }).then(
     (url) => ({ url }),
@@ -338,68 +379,50 @@ async function rehome(found: Found) {
   })
 }
 
-// Takes away what is on the list, and keeps on it whatever could not be reached.
-async function withdraw() {
+// What is on the list to take away, as work for each machine. Whatever cannot be reached stays on
+// the list, and a machine that did not answer is not asked about the next one in the same pass.
+export function withdrawals(): Map<string, Task[]> {
   const state = read()
   const current = Object.values(state.addresses ?? {})
-  const work = new Map<string, (() => Promise<void>)[]>()
-  const done: Exposure[] = []
+  const work = new Map<string, Task[]>()
   for (const [index, made] of (state.leaving ?? []).entries()) {
-    const task = async () => {
+    const gone = () =>
+      change((s) => void (s.leaving = s.leaving?.filter((other) => !same(other, made))))
+    const task: Task = async (away) => {
       // An address that is in use again under the same name is not taken from whoever has it now.
-      if (!current.some((a) => same(a.made, made)))
-        await publisher(made)
-          .withdraw()
-          .then(() => done.push(made))
-          .catch(() => {})
-      else done.push(made)
+      if (current.some((a) => same(a.made, made))) return gone()
+      if (away) return 'away'
+      const taken = await publisher(made)
+        .withdraw()
+        .then(
+          () => true,
+          () => false
+        )
+      if (taken) return gone()
+      return 'away'
     }
-    const key = lane(made, 'luxor ' + index)
+    const key = laneOf(made, 'leaving ' + index)
     work.set(key, [...(work.get(key) ?? []), task])
   }
-  if (!work.size) return
-  await within(roundMs, lanes(work))
-  await change((s) => {
-    s.leaving = s.leaving?.filter((made) => !done.some((gone) => same(gone, made)))
-  })
+  return work
 }
 
-// One pass: what is no longer wanted leaves, every running workspace that should have an address
-// gets or keeps one, and the shared address follows. `installed` says which runtimes are there.
-export async function reach(found: Found, installed: (candidate: Candidate) => boolean) {
-  await change((s) => retire(s, found))
-  const state = read()
-  const work = new Map<string, (() => Promise<void>)[]>()
-  const pending = new Set<string>()
-  for (const candidate of found.candidates) {
-    const { workspace, place } = candidate
-    const existing = state.addresses?.[workspace] !== undefined
-    if (!candidate.running || !installed(candidate) || !keeps(state, workspace, existing)) continue
-    const key = lane(place, workspace)
-    pending.add(workspace)
-    const task = () => attempt(candidate).finally(() => pending.delete(workspace))
-    work.set(key, [...(work.get(key) ?? []), task])
-  }
-  if (work.size && (await within(roundMs, lanes(work))) === 'late')
-    await change((s) => {
-      for (const workspace of pending) s.failures[workspace] = slow
-    })
-  await within(roundMs, rehome(found))
-  await withdraw()
-}
-
-// Everything Nodia made is to go: for a reset, which forgets what there is to take away.
+// Everything Nodia made is to go: for a reset, which forgets what there is to take away. The
+// caller holds off every pass meanwhile, or one of them would make an address again.
 export async function forget() {
   await change((s) => {
+    // With nobody paired nothing is wanted any more, also by a pairing that is under way right now.
+    s.devices = []
     for (const address of Object.values(s.addresses ?? {})) leave(s, address.made)
     delete s.addresses
     if (s.home) forsake(s, s.home)
     delete s.home
     for (const { invitation } of s.pairings ?? []) endPairing(s, invitation)
   })
-  await withdraw()
+  await within(roundMs, lanes(withdrawals()))
   return read().leaving ?? []
 }
+export const roundLimitMs = roundMs
 
 export type Kind = 'own address' | 'Tailscale' | 'relay' | 'manual'
 // How a phone gets to this workspace, or would.

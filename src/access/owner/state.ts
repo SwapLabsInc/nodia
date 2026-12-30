@@ -169,15 +169,51 @@ const state = z.strictObject({
         pid: z.number().int().positive(),
         // The workspace the phone meets this computer in, set up before any phone is paired.
         workspace: workspace.optional(),
+        // The runtime that was set up there for this invitation, where the workspace is not one
+        // that paired phones see. It has no directory, so it lets in nobody but whoever holds the
+        // invitation, and it is no reader of the directory until a phone has come in through it.
+        meeting: z
+          .strictObject({
+            incarnation: target.shape.incarnation,
+            generation: target.shape.generation,
+            key,
+            seal: key,
+            software: z.string().max(40),
+            direct: served.optional()
+          })
+          .optional(),
         // Or the port of a server on this computer that exists for this invitation alone.
         here: port.optional(),
+        // A phone is being let in, and this is everything that letting it in changed. It is
+        // written with the change and taken away when the approval is complete. Whoever finds it
+        // without that, with the process gone, changes all of it back: the phone never came in.
+        approving: z
+          .strictObject({
+            device: key,
+            // The record this phone had before, if it was paired already.
+            replaced: device.optional(),
+            // Phone access was off before.
+            enabled: z.literal(true).optional(),
+            // Not every workspace was included before.
+            include: z.literal(true).optional(),
+            // The workspaces that were not selected before.
+            selected: z.array(workspace).max(256),
+            // Another relay was on record before, or none.
+            relay: z.strictObject({ was: relayUrl.optional() }).optional(),
+            // The runtime of the meeting place became a reader of the directory.
+            node: key.optional()
+          })
+          .optional(),
         // A phone came in through it. Its process stays a while for a reply that got lost, and
         // that is no reason any more to keep anything else.
         paired: z.literal(true).optional()
       })
     )
     .max(4)
-    .optional()
+    .optional(),
+  // Workspaces in which a runtime may be left that no record of a reader names: an invitation was
+  // setting it up when it ended. It is taken away as soon as the workspace can be asked to.
+  strays: z.array(workspace).max(limits.rows).optional()
 })
 export type State = z.infer<typeof state>
 export type Address = NonNullable<State['addresses']>[string]
@@ -272,14 +308,12 @@ const tended = (p: Pairing, now: number) =>
 export const pairingsOf = (state: State, now = Date.now()) =>
   (state.pairings ?? []).filter((p) => !p.paired && tended(p, now))
 // And those whose process is gone, so that whoever notices undoes what was set up for them.
-export const abandoned = (state: State, now = Date.now()) =>
+export const abandoned = (state: Pick<State, 'pairings'>, now = Date.now()) =>
   (state.pairings ?? []).filter((p) => !tended(p, now))
+// What paired phones see and may open. An invitation changes none of it until its phone is let in.
 export const included = (state: State, workspace: string) =>
   !state.excluded.includes(workspace) &&
-  (state.include === 'all' ||
-    state.selected.includes(workspace) ||
-    // A phone that is being paired meets this computer there, whatever else it will see.
-    (state.pairings ?? []).some((p) => p.workspace === workspace))
+  (state.include === 'all' || state.selected.includes(workspace))
 // Addresses exist for phones: for one that is paired, or for one that is being paired.
 export const phoneAccess = (state: State): 'on' | 'pairing' | 'off' =>
   state.devices.length ? 'on' : pairingsOf(state).length ? 'pairing' : 'off'
@@ -288,6 +322,7 @@ export const unsettled = (state: State) =>
   state.enabled ||
   state.nodes.length > 0 ||
   (state.pairings?.length ?? 0) > 0 ||
+  (state.strays?.length ?? 0) > 0 ||
   (state.leaving?.length ?? 0) > 0 ||
   Object.keys(state.addresses ?? {}).length > 0
 
@@ -314,6 +349,7 @@ export function change<T>(edit: (current: State) => T | Promise<T>): Promise<T> 
     if (!Object.keys(current.addresses ?? {}).length) delete current.addresses
     if (!current.leaving?.length) delete current.leaving
     if (!current.pairings?.length) delete current.pairings
+    if (!current.strays?.length) delete current.strays
     durable(statePath, JSON.stringify(state.parse(current)))
     return result
   })

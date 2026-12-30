@@ -34,12 +34,13 @@ export type Place =
   | { kind: 'luxor'; instance: string }
   // Tailscale runs on the machine, not in the container. Without `port` there is no container, and
   // the workspace is that machine.
-  | { kind: 'machine'; host: string; beside: () => Guest; port?: Port }
+  | { kind: 'machine'; host: string; beside: (stop?: AbortSignal) => Guest; port?: Port }
   | { kind: 'here'; port: Port }
 // The loopback port a container reserved for phone access. Undefined for one made before it did.
 type Port = (limit?: number) => Promise<number | undefined>
 export type Excluded = { workspace: string; label: string; reason: string }
-export type Found = { candidates: Candidate[]; excluded: Excluded[]; partial: boolean }
+// `at` is when the look began. Nothing that came to be known after that is missing from it.
+export type Found = { candidates: Candidate[]; excluded: Excluded[]; partial: boolean; at: number }
 
 const localOnly = 'Runs on the computer that created it. Reachable only while that computer is on.'
 const states: Record<string, Row['observed']['value']> = {
@@ -52,7 +53,8 @@ const states: Record<string, Row['observed']['value']> = {
 }
 
 // The provider checks its own ownership mark every time it builds a command.
-const guest = (command: (script: string) => Promise<Command>): Guest => ({
+// `stop` ends whatever is still running there, for a question nobody waits for any more.
+const guest = (command: (script: string) => Promise<Command>, stop?: AbortSignal): Guest => ({
   async run(script, input, timeoutMs = 60_000) {
     const { program, args, luxorProxy } = await command(script)
     const env: NodeJS.ProcessEnv = gitEnv()
@@ -66,7 +68,8 @@ const guest = (command: (script: string) => Promise<Command>): Guest => ({
         env,
         stdio: ['pipe', 'pipe', 'ignore'],
         timeout: timeoutMs,
-        killSignal: 'SIGKILL'
+        killSignal: 'SIGKILL',
+        signal: stop
       })
       const chunks: Buffer[] = []
       let size = 0
@@ -105,7 +108,7 @@ function place({ name, workspaceId, target }: Entry): Place {
   return {
     kind: 'machine',
     host: target.host,
-    beside: () => guest((script) => hostCommand(name, workspaceId, script)),
+    beside: (stop) => guest((script) => hostCommand(name, workspaceId, script), stop),
     port: target.socket === undefined ? undefined : port
   }
 }
@@ -115,6 +118,7 @@ export async function discover(
   state: Pick<State, 'labels'>,
   fleet: FleetReader = () => monitor({ action: 'list' })
 ): Promise<Found> {
+  const at = Date.now()
   const candidates = new Map<string, Candidate>()
   const excluded: Excluded[] = []
   let partial = false
@@ -194,7 +198,7 @@ export async function discover(
       })
     }
   }
-  return { candidates: [...candidates.values()], excluded, partial }
+  return { candidates: [...candidates.values()], excluded, partial, at }
 }
 
 // Opaque outside this computer: it reveals neither the host nor the provider's own identifiers.

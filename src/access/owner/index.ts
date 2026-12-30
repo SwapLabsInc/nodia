@@ -16,12 +16,13 @@ import {
   active,
   conclude,
   enrollmentOf,
+  hasten,
+  meetAt,
   replication,
   revocationPending,
   revoke,
   sync
 } from './publish'
-import { serving } from './reach'
 import { abandoned, change, configured, initialise, ownerKeys, read, type State } from './state'
 
 export { accessCli, accessUsage } from './cli'
@@ -70,7 +71,12 @@ export type PairOptions = {
   // Hears what is being set up, while it takes time.
   say?: (text: string) => void
   // Gets to sort out what keeps workspaces from being reached, before a meeting place is chosen.
-  attend?: (found: Found, shown: (workspace: string) => boolean) => Promise<void>
+  // `begin` makes the records, for a step that has something to write down.
+  attend?: (
+    found: Found,
+    shown: (workspace: string) => boolean,
+    begin: () => Promise<void>
+  ) => Promise<void>
 }
 const unreachable =
   'This computer could not reach that workspace at its own address. Check that this computer is in the same network as the workspace, then try again.'
@@ -83,28 +89,44 @@ async function start(
   const app = r.app ?? known.app
   if (!app) throw new Fault('needs_app')
   const relay = r.relay ?? known.relay
-  await initialise({ relay, app })
-  await change((s) => {
-    s.app = app
-    learn(s, r.labels)
-  })
+  // Nothing is written until there is a place to meet, or a step that has to write something.
+  const begin = async () => {
+    await initialise({ relay, app })
+    await change((s) => {
+      s.app = app
+      learn(s, r.labels)
+    })
+  }
+  const records = () => (configured() ? read() : undefined)
   // An invitation whose process is gone is cleared away first, with what it left behind.
-  if (abandoned(read()).length) await sync().catch(() => {})
-  const state = read()
-  const found = await discover(state)
-  const shown = (workspace: string) =>
-    !state.excluded.includes(workspace) &&
-    (r.include === 'all' ||
-      state.include === 'all' ||
-      state.selected.includes(workspace) ||
-      (r.workspaces ?? []).includes(workspace))
-  await options.attend?.(found, shown)
+  if (abandoned(records() ?? { pairings: [] }).length) await sync().catch(() => {})
+  const look = () => {
+    const given = Object.fromEntries((r.labels ?? []).map((l) => [l.workspace, l.label]))
+    return discover({ labels: { ...records()?.labels, ...given } })
+  }
+  const shown = (workspace: string) => {
+    const state = records()
+    return (
+      !state?.excluded.includes(workspace) &&
+      (r.include === 'all' ||
+        state?.include === 'all' ||
+        state?.selected.includes(workspace) === true ||
+        (r.workspaces ?? []).includes(workspace))
+    )
+  }
+  let found = await look()
+  if (options.attend) {
+    await options.attend(found, shown, begin)
+    // That took as long as a person took. What is there now is looked at again.
+    found = await look()
+  }
   const meeting = await choose(found, {
     relay: r.relay,
     configured: known.relay,
     via: options.via,
     shown
   })
+  await begin()
   const id = 'iv-' + hex(random(16))
   const secret = newNonce()
   const expiresAt = Date.now() + limits.invitationMs
@@ -143,22 +165,12 @@ async function start(
       // The runtime has to be there and reachable before the first phone, which meets us in it.
       const { workspace, label } = meeting.candidate
       options.say?.(`Setting up ${label} for your phone to meet this computer in.`)
-      await sync({ found, workspaces: [workspace] })
-      const after = read()
-      const url = serving(after, workspace)?.url
-      if (!url || !active(after).some((n) => n.workspace === workspace))
-        throw new Fault(
-          'access',
-          after.failures[workspace] ??
-            'Could not set up that workspace for pairing. Run nodia access status, then try again.'
-        )
-      meet = await startBroker({ ...common, meet: { kind: 'workspace', url, workspace } }).catch(
-        (error) => {
-          throw error instanceof Fault && error.code === 'access'
-            ? new Fault('access', unreachable)
-            : error
-        }
-      )
+      const at = async (again: boolean) => {
+        const url = await meetAt(id, workspace, again)
+        return startBroker({ ...common, meet: { kind: 'workspace', url, workspace } }, unreachable)
+      }
+      // What is on record may be an address that is gone. Then it is made anew, once.
+      meet = await at(false).catch(() => at(true))
     }
   } catch (error) {
     await conclude(id)
@@ -289,6 +301,8 @@ async function answer(r: AccessRequest): Promise<unknown> {
       return configured() ? devices() : []
     case 'access.devices.revoke': {
       await revoke(r.device)
+      // Before anything else, and without waiting for a pass that may be under way.
+      await hasten()
       await sync()
       const found = devices().find((d) => d.device === r.device)
       if (!found) throw new Fault('access', 'That phone is not paired.')

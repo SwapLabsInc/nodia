@@ -43,9 +43,10 @@ import { sign } from '../protocol/signed'
 import { checkSealKey, forReader } from '../protocol/snapshot'
 import { startRelay, type Relay } from '../relay/server'
 import { accessResults, type AccessResult } from '../contract'
+import { admit, complete, takeBack } from './approval'
 import { frontDoor } from './door'
 import { discover } from './inventory'
-import { conclude, isTaken, publish, reconcile, replication, tell, windowMs } from './publish'
+import { conclude, inform, isTaken, publish, reconcile, replication, windowMs } from './publish'
 import { endPairing, within } from './reach'
 import { scheduleSync } from './schedule'
 import { change, newToken, ownerKeys, pairingGraceMs, read, root } from './state'
@@ -107,6 +108,7 @@ export async function runBroker() {
   let deferred: (() => void) | undefined
   let closing = false
   let own: Relay | undefined
+  let advice: string | undefined
   let door: Awaited<ReturnType<typeof frontDoor>> | undefined
   const links = new Set<RelayLink>()
   // Who Tailscale said was calling, for everything that came in through this computer's address,
@@ -218,20 +220,24 @@ export async function runBroker() {
     approving = true
     const device = chosen.key
     entering = { key: device, seal: chosen.seal, done: chosen.approved.promise }
+    // The runtime that was set up for meeting alone hears of the phone in what follows. If the
+    // phone is not let in after all, that runtime is of no further use.
+    let joined = false
     try {
       const now = Date.now()
+      // The phone and everything that letting it in changes are written at once, together with
+      // what to change back. Whoever finds that without the approval complete takes it all back.
       const current = await change((s) => {
         if (
           isTaken({ ...s, devices: s.devices.filter((d) => d.key !== device) }, device, owner.key)
         )
           throw new Fault('invitation')
-        s.enabled = true
-        if (input.include === 'all') s.include = 'all'
-        s.selected = [...new Set([...s.selected, ...input.selected])]
-        if (input.relay) s.relay = input.relay
-        s.devices = [
-          ...s.devices.filter((d) => d.key !== device),
-          {
+        admit(s, {
+          invitation: input.id,
+          include: input.include,
+          selected: input.selected,
+          relay: input.relay,
+          device: {
             key: device,
             seal: chosen.seal,
             label: chosen.label,
@@ -241,35 +247,41 @@ export async function runBroker() {
             until: now + windowMs,
             coldToken: newToken()
           }
-        ]
+        })
+        joined = s.pairings?.find((p) => p.invitation === input.id)?.approving?.node !== undefined
         return structuredClone(s)
       })
       // The phone should see what already exists right away. Setting it up follows in the background.
       const slow = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4000))
-      const found = await Promise.race([discover(current).catch(() => undefined), slow])
-      // Nothing found in time is not the same as nothing there.
-      if (found) await change((s) => reconcile(s, found))
+      const found =
+        (await Promise.race([discover(current).catch(() => undefined), slow])) ??
+        (await Promise.race([earlier, undefined]))
+      // Nothing found in time is not the same as nothing there, and a look that was not taken
+      // under the lock of a pass adds what it sees and takes nothing away.
+      if (found) await change((s) => reconcile(s, found, false))
       const snapshot = await publish(true)
       if (!snapshot) throw new Fault('access')
       // The workspace the phone is at right now is the first one it will ask, and a runtime that
       // has not stored this directory turns the phone away. So that one hears it first, if it is
       // quick about it. Everybody else follows in the background.
       const { meet } = input
-      const host =
-        meet.kind === 'workspace' && read().nodes.find((n) => n.workspace === meet.workspace)
-      if (host) await within(5000, tell(snapshot, new Set([host.key])))
-      // From now on the phone decides what is kept, not the invitation it came through.
-      await change((s) => {
-        const mine = s.pairings?.find((p) => p.invitation === input.id)
-        if (mine) Object.assign(mine, { paired: true, workspace: undefined })
-      })
+      if (meet.kind === 'workspace') await within(5000, inform(snapshot, meet.workspace, found))
+      // Complete. Until this is written, the phone is one that never came in.
+      await change((s) => complete(s, input.id))
       winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }
     } catch (error) {
-      // Half let in would be the worst outcome: a member that nobody believes exists.
+      // Half let in would be the worst outcome: a member that nobody believes exists. Everything
+      // is changed back. Where that cannot be done here it stays on record with the invitation,
+      // which ends, and whoever finds its process gone does it.
       entering = undefined
-      await change((s) => void (s.devices = s.devices.filter((d) => d.key !== device)))
+      const undone = await change((s) => takeBack(s, input.id)).then(
+        () => true,
+        () => false
+      )
       approving = false
-      deferred?.()
+      if (!undone || joined)
+        end('failed', 'Letting the phone in did not work. Start pairing again.')
+      else deferred?.()
       throw error
     }
     approving = false
@@ -357,7 +369,13 @@ export async function runBroker() {
       if (!mine) throw new Fault('invitation')
       mine.here = port
     })
-    const { url } = await serveHere(port).ensure()
+    const { url } = await serveHere(port)
+      .ensure()
+      .catch((error) => {
+        // What Tailscale wants done first is advice for the person. Nothing else that fails here is.
+        if (error instanceof AccessFault) advice = error.message.slice(0, 200)
+        throw error
+      })
     const here = await tailscaleHere().catch(() => undefined)
     account = here?.state === 'ready' ? here.account : undefined
     own.core.names = [new URL(url).host, at]
@@ -382,6 +400,11 @@ export async function runBroker() {
     )
   // Whoever started this may have gone meanwhile. Then nobody holds the link to this invitation.
   process.stdout.on('error', () => end('cancelled'))
+  // For the moment a phone is let in: what there is, as far as it was known when this began.
+  const earlier =
+    input.meet.kind === 'workspace'
+      ? discover(read()).catch(() => undefined)
+      : Promise.resolve(undefined)
   let meet: string
   try {
     if (!known) throw new Fault('invitation')
@@ -391,9 +414,9 @@ export async function runBroker() {
     for (const link of links) link.close()
     await door?.close()
     await own?.close()
-    // Only words that were written for a person leave this process.
-    const reason = error instanceof AccessFault ? error.message.slice(0, 200) : undefined
-    return say({ error: input.meet.kind, reason })
+    // A workspace holds two invitations at a time, and says so in one word.
+    const full = error instanceof AccessFault && /refused: limit$/.test(error.message)
+    return say({ error: input.meet.kind, reason: advice, full: full || undefined })
   }
 
   const server = createServer((socket) => {
@@ -436,7 +459,8 @@ export async function runBroker() {
 }
 
 // Starts the process that holds one invitation, and returns the address the phone is sent to.
-export async function startBroker(input: BrokerInput): Promise<string> {
+// `unreached` is what to say when the meeting place did not answer, where that is not a relay.
+export async function startBroker(input: BrokerInput, unreached?: string): Promise<string> {
   if (process.platform === 'win32')
     throw new Fault('platform', 'Pair a phone from Linux, macOS or WSL.')
   const child = spawn(process.execPath, [process.argv[1], 'access', 'broker'], {
@@ -460,15 +484,19 @@ export async function startBroker(input: BrokerInput): Promise<string> {
     ready?: true
     meet?: string
     reason?: string
+    full?: true
   }
   if (reply.ready && reply.meet) return reply.meet
   child.kill('SIGTERM')
   throw new Fault(
     'access',
-    reply.reason ??
-      (input.meet.kind === 'relay'
-        ? 'Could not reach the relay. Check its address and try again.'
-        : 'This computer could not reach the place where your phone would meet it. Run nodia access status, then try again.')
+    reply.full
+      ? 'Two invitations are still open at that workspace, and it holds no more at a time. Wait two minutes or cancel one, then try again.'
+      : (reply.reason ??
+        unreached ??
+        (input.meet.kind === 'relay'
+          ? 'Could not reach the relay. Check its address and try again.'
+          : 'This computer could not give itself an address for your phone to meet it at. Run nodia access status, then try again.'))
   )
 }
 
