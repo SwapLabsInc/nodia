@@ -694,7 +694,10 @@ function facts(row: Row) {
               : usesTailscale(row)
                 ? "Can't reach it. Check that Tailscale is on."
                 : "Can't reach it right now",
-    lastSeen: `Last seen ${seen[observed.value]}, ${ago(observed.at)}`
+    // What the registry says was never read from the machine, and its time is that of creation.
+    lastSeen:
+      `Last seen ${seen[observed.value]}` +
+      (observed.source === 'registry' ? '' : `, ${ago(observed.at)}`)
   }
 }
 const providers = { docker: 'Docker', ssh: 'SSH', luxor: 'Luxor' }
