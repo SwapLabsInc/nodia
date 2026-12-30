@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs, {
   existsSync,
   mkdirSync,
@@ -130,7 +130,7 @@ async function sealed(t: TestContext, home: string, work: string, fake: Fake) {
   writeFileSync(join(config, '.claude.json'), JSON.stringify(known))
   writeFileSync(join(config, 'settings.json'), '{"permissions":{"defaultMode":"default"}}')
   return {
-    ...fakeClaude(home, { program: real }),
+    ...fakeClaude(home, { program: real, wrapped: fake.wrapped }),
     CLAUDE_CONFIG_DIR: config,
     ANTHROPIC_BASE_URL: await model(t),
     ANTHROPIC_API_KEY: 'sk-ant-api03-' + '0'.repeat(40),
@@ -160,7 +160,13 @@ const finished = 'agent The command is finished.'
 // Claude Code in a terminal of its own, started as `terminals.ts` starts it, and a stand-in for
 // that terminal's host: it takes what the bridge tells and what the hook asks, as the real host
 // would.
-async function open(t: TestContext, fake: Fake = {}, more: Record<string, string> = {}) {
+// `inside`: in one more terminal of its own, as under tmux or `script`.
+async function open(
+  t: TestContext,
+  fake: Fake = {},
+  more: Record<string, string> = {},
+  inside = false
+) {
   // Not beneath a home: a real Claude Code reads the instructions of every folder above its own.
   const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
   t.after(() => sweep(home))
@@ -207,7 +213,8 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
   const argv = claudeArgv(env.SHELL, program, start)
   // The host writes down which terminal it made, beside its socket.
   const made = `tty > ${quote(join(home, 'h.tty'))} && stty rows 40 cols 100`
-  const command = `${made} && exec ${argv.map(quote).join(' ')}`
+  const run = argv.map(quote).join(' ')
+  const command = `${made} && exec ${inside ? `script -qfec ${quote(run)} /dev/null` : run}`
   const child = spawn('script', ['-qfec', command, '/dev/null'], {
     cwd: work,
     env: { ...env, NODIA_TERMINAL: join(home, 'h.sock') },
@@ -268,7 +275,8 @@ async function open(t: TestContext, fake: Fake = {}, more: Record<string, string
       ),
     tool: () => told.findLast((m) => m.do === 'chat.entry' && m.kind === 'tool' && m.output) as any
   }
-  if (fake.mods !== false && fake.trusted !== false && start.mod)
+  if (inside) await until(() => c.shows('Claude Code v'), 30_000)
+  else if (fake.mods !== false && fake.trusted !== false && start.mod)
     await until(() => heard().includes('idle') && c.shows('Claude Code v'), 30_000)
   if (real) await sleep(1500)
   return c
@@ -469,11 +477,14 @@ test('what is typed while a tool runs is in the chat where the agent is handed i
   assert.equal(said, `person do-long,tool Bash running,tool done,person and the tests?,${finished}`)
 })
 
-test('a session in the background has no part in the chat, and says that it has the screen', async (t) => {
+test('a session in the background has no part in the chat, and says whose conversation it took', async (t) => {
   const c = await open(t)
+  await c.say('first')
+  await c.turned()
   const hooks = c.acts.length
   // Claude Code's agent view. From here on it runs sessions in the background: each another process
-  // on another terminal, started with this terminal's settings, its mod and its socket.
+  // on another terminal, started with this terminal's settings, its mod and its socket. The
+  // conversation that was on the screen is moved into one of them.
   c.type('\u001b[D')
   await c.until(() => c.heard().includes('left'), 30_000)
   // A task for a session of its own. Its hooks say that it works, and then it has to be allowed.
@@ -488,10 +499,46 @@ test('a session in the background has no part in the chat, and says that it has 
   await c.say('still here')
   await c.until(() => c.shows('You said: still here'), 30_000)
   await sleep(real ? 3000 : 500)
-  assert.deepEqual(
-    [[...new Set(c.heard())], c.asks, c.left()],
-    [['join', 'idle', 'left'], [], false]
-  )
+  // Nothing of that is told, and the first bridge is not sent away.
+  const since = c.heard().slice(c.heard().indexOf('left'))
+  assert.deepEqual([[...new Set(since)], c.asks, c.left()], [['left'], [], false])
+  // Only the one that has the conversation says so, by the name under which the chat knows it.
+  const joined = c.told.flatMap((m) => (m.do === 'chat.join' ? [m.session] : []))
+  const moved = c.told.flatMap((m) => (m.do === 'chat.left' ? [m.session] : []))
+  assert.deepEqual(moved, joined)
+})
+
+test('a fork runs in the background, and the conversation on the screen goes on', async (t) => {
+  const c = await open(t)
+  await c.say('first')
+  await c.turned()
+  await c.say('/fork')
+  await c.until(() => c.shows('waiting for a prompt'), 30_000)
+  await sleep(real ? 4000 : 500)
+  await c.say('second')
+  assert.equal(spoken(await c.turned()), 'person second,agent You said: second')
+  assert.ok(!c.heard().includes('left'), String(c.heard()))
+})
+
+test('in a terminal of its own inside this one Claude Code has no chat, and takes none away', async (t) => {
+  // Under tmux or `script` it is not on the terminal that the host made, and has no job either.
+  const c = await open(t, {}, {}, true)
+  await c.say('do-bash')
+  const worked = () => c.acts.filter((state) => state === 'active').length >= 2
+  await c.until(worked, 30_000)
+  await sleep(real ? 3000 : 500)
+  // Its own hooks have spoken, so the host says that the chat is off, and the app opens the
+  // terminal. Nothing else was said, and no phone is asked what the screen asks.
+  assert.deepEqual([c.told, c.asks], [[], []])
+})
+
+test('behind a wrapper that gives every new conversation a session, the chat is planned as ever', async (t) => {
+  // It takes `--plugin-dir mod plugin list` for a conversation, and Claude Code then ends at a flag
+  // that its commands do not know.
+  const c = await open(t, { wrapped: true })
+  assert.deepEqual([c.start.chat, typeof c.start.mod], [{}, 'string'])
+  await c.say('hello')
+  assert.equal(spoken(await c.turned()), 'person hello,agent You said: hello')
 })
 
 test('a claude that a tool of the session starts has no part in the chat', async (t) => {
@@ -658,15 +705,39 @@ test(
       await c.until(() => c.shows('You said: hello'))
       assert.deepEqual(c.told, [])
     }
-    // A wrapper that drops what it is given, and runs on: it is given two seconds, and ended.
+    // A wrapper that never answers is ended when the time is up, with all that it started.
     const home = mkdtempSync(join(tmpdir(), 'nodia-claude-'))
     t.after(() => sweep(home))
     const env = { HOME: home, ...fakeClaude(home) }
+    const [dir, claude] = [join(home, 'runtime'), join(home, 'bin', 'claude')]
     const nap = `sleep 60.${process.pid}`
-    writeFileSync(join(home, 'bin', 'claude'), `#!/bin/sh\necho '2.1.358 (Claude Code)'\n${nap}\n`)
-    const start = await claudeStart(env.SHELL, program, join(home, 'runtime'), home, env)
-    assert.deepEqual(start, { chat: { why: 'off' } })
-    assert.throws(() => execFileSync('pgrep', ['-f', nap]))
+    t.after(() => spawnSync('pkill', ['-f', nap]))
+    const naps = () => spawnSync('pgrep', ['-f', nap], { encoding: 'utf8' }).stdout.trim()
+    const start = (ms?: number) => claudeStart(env.SHELL, program, dir, home, env, ms)
+    writeFileSync(claude, `#!/bin/sh\necho '2.1.358 (Claude Code)'\n${nap}\n`)
+    let began = Date.now()
+    assert.deepEqual(await start(700), { chat: { why: 'off' } })
+    assert.ok(Date.now() - began >= 650, `${Date.now() - began} ms`)
+    assert.equal(naps(), '')
+    // An older one is known as soon as it has said its version. What it still does is not waited
+    // for and keeps nothing alive here, and it is ended all the same when the time is up.
+    writeFileSync(claude, `#!/bin/sh\n[ "$1" = --version ] && echo 2.1.100 || exec ${nap}\n`)
+    const held = () =>
+      process
+        .getActiveResourcesInfo()
+        .filter((kind) => /^(Timeout|ProcessWrap|PipeWrap)$/.test(kind))
+    const idle = held()
+    began = Date.now()
+    assert.deepEqual(await start(700), { chat: { why: 'old' } })
+    assert.deepEqual(held(), idle)
+    assert.ok(Date.now() - began < 500, `${Date.now() - began} ms`)
+    await eventually(() => naps() !== '')
+    await eventually(() => naps() === '')
+    assert.ok(Date.now() - began >= 650, `${Date.now() - began} ms`)
+    // A wrapper may take longer than Claude Code itself, a second and more each time it is asked.
+    const slow = `#!/bin/sh\nsleep 1.2\n[ "$1" = --version ] && echo '2.1.358 (Claude Code)'\ntrue\n`
+    writeFileSync(claude, slow)
+    assert.deepEqual((await start()).chat, {})
   }
 )
 
@@ -701,11 +772,13 @@ test('the chat is planned from the version, and no hook asks where nobody is ask
   assert.equal((await started('2.1.358', { [skipped]: '' })).asks, true)
 
   // Asked in the project's folder, where a version manager may choose another one. And answered
-  // when the version is there: a login profile may leave something running that never ends.
+  // when the answer is there: a login profile may leave something running. That is not ours to
+  // end, and a shell that is started later would not start it again.
   const project = join(home, 'project')
   mkdirSync(project)
   writeFileSync(join(project, 'pinned'), '')
   const nap = `sleep 61.${process.pid}`
+  t.after(() => spawnSync('pkill', ['-f', nap]))
   const env = { HOME: home, ...fakeClaude(home) }
   const pinned = `#!/bin/sh\n${nap} &\n[ -e pinned ] && echo 2.1.100 || echo 2.1.358\n`
   writeFileSync(join(home, 'bin', 'claude'), pinned)
@@ -714,7 +787,10 @@ test('the chat is planned from the version, and no hook asks where nobody is ask
   assert.deepEqual(await claudeStart(shell, program, dir, project, env), { chat: { why: 'old' } })
   assert.deepEqual((await claudeStart(shell, program, dir, home, env)).chat, {})
   assert.ok(Date.now() - began < 1500, `${Date.now() - began} ms`)
-  assert.throws(() => execFileSync('pgrep', ['-f', nap]))
+  // One for each time that `claude` was asked, twice in each start, and all of them still there.
+  await sleep(400)
+  const left = spawnSync('pgrep', ['-f', nap], { encoding: 'utf8' }).stdout.trim().split('\n')
+  assert.equal(left.length, 4, String(left))
 })
 
 test('the mod is written once, whole and private, and never where the code is', async (t) => {
@@ -763,6 +839,11 @@ test('the mod is written once, whole and private, and never where the code is', 
   const full = join(home, 'full')
   assert.deepEqual(await claudeStart(env.SHELL, program, full, home, env), { chat: { why: 'off' } })
   assert.deepEqual(readdirSync(join(full, 'mods')), [])
+  // An older Claude Code is still said to be one.
+  const older = { HOME: home, ...fakeClaude(join(home, 'older'), { version: '2.1.100' }) }
+  assert.deepEqual(await claudeStart(older.SHELL, program, full, home, older), {
+    chat: { why: 'old' }
+  })
   mended()
   const then = await claudeStart(env.SHELL, program, full, home, env)
   assert.equal(then.mod, join(full, 'mods', basename(mod!)))

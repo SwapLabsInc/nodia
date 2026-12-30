@@ -8,7 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises'
 import { LocalPeer } from '../../src/access/local/peer'
 import { chatLimits, entry } from '../../src/access/protocol/chat'
 import { asking, decision } from '../../src/access/runtime/chat/ask'
-import { told } from '../../src/access/runtime/chat/bridge'
+import { movedFrom, told } from '../../src/access/runtime/chat/bridge'
 import { entries } from '../../src/access/runtime/chat/rows'
 import { fromAdapter, request, type Request } from '../../src/access/runtime/chat/seam'
 import { eventually, scratch, sweep } from './guest'
@@ -432,7 +432,29 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
   assert.equal((await hooked(t, event, allow)).asked.length, 1)
 
   // The bridge likewise: it joins from the host's terminal, and from nowhere else. In a background
-  // session it says the one thing that it knows, that such a session has the screen now, and goes.
+  // session it says whose conversation was moved there, when the job's folder notes one, and goes.
+  // Claude Code writes that note for nobody else, so whatever is not exactly it says nothing.
+  const job = (state?: string) => {
+    const dir = scratch()
+    t.after(() => sweep(dir))
+    if (state !== undefined) writeFileSync(join(dir, 'state.json'), state)
+    return { CLAUDE_JOB_DIR: dir }
+  }
+  const noted = (state: object) =>
+    job(JSON.stringify({ template: 'bg', sessionId: 'j1', ...state }))
+  assert.equal(movedFrom(noted({ movedFromSessionId: 's0' })), 's0')
+  for (const other of [
+    noted({ forkParentSessionId: 's0' }),
+    noted({ movedFromSessionId: '' }),
+    noted({ movedFromSessionId: ['s0'] }),
+    noted({ movedFromSessionId: 's'.repeat(201) }),
+    noted({ movedFromSessionId: 's0', pad: ' '.repeat(1024 * 1024) }),
+    job('["s0"]'),
+    job('{"movedFromSessionId":"s0"'),
+    job(),
+    {}
+  ])
+    assert.equal(movedFrom(other), undefined, JSON.stringify(other).slice(0, 80))
   const bridged = async (env: Record<string, string>, behind?: boolean) => {
     const home = scratch()
     t.after(() => sweep(home))
@@ -440,7 +462,8 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
     const sockets = new Set<Socket>()
     const server = createServer((socket) => {
       sockets.add(socket)
-      new LocalPeer(socket).onmessage = (message) => joined.push(message.do)
+      new LocalPeer(socket).onmessage = ({ do: said, session }) =>
+        joined.push(said === 'chat.left' ? `left ${session}` : said)
     })
     await new Promise<void>((done) => server.listen(join(home, 'host.sock'), done))
     symlinkSync('host.sock', join(home, 'elsewhere.sock'))
@@ -456,8 +479,11 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
     return { joined, ended, pipe, sockets }
   }
   for (const [env, behind, says] of [
-    [{}, true, ['chat.left']],
-    [{ CLAUDE_JOB_DIR: '/jobs/1' }, false, ['chat.left']],
+    [noted({ movedFromSessionId: 's0' }), false, ['left s0']],
+    [noted({ forkParentSessionId: 's0' }), false, []],
+    [job(), false, []],
+    // Under tmux or `script`: another terminal, and no job.
+    [{}, true, []],
     [unknown, false, []]
   ] as const) {
     const apart = await bridged(env, behind)

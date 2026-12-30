@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from 'node:fs'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { sendId } from '../../protocol/chat'
 import { dial } from '../../local/peer'
 import { entries, loose, note, words } from './rows'
@@ -89,21 +89,38 @@ export function told(line: unknown, heard: Heard): FromAdapter[] {
 // Claude Code runs more sessions than the one on the screen: its agent view starts them in the
 // background, each a process of its own with this terminal's settings and its socket. Only the
 // session whose terminal this is has a chat here, and only its requests go to a phone. It runs on
-// the terminal that the host made: `screen`. A background session never does, and it has a folder
-// for its job in its environment: `behind`. Nothing is said where neither can be told.
-export function place(socket: string, env: NodeJS.ProcessEnv = process.env) {
-  if (env.CLAUDE_JOB_DIR !== undefined) return 'behind'
+// the terminal that the host made. A background session never does, and it has a folder for its
+// job in its environment. Where it cannot be told, this is not that session.
+export function onScreen(socket: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.CLAUDE_JOB_DIR !== undefined) return false
   try {
     const tty = readFileSync(socket.replace(/\.sock$/, '.tty'), 'utf8').trim()
-    if (!/^\/dev\/pts\/\d+$/.test(tty)) return
+    if (!/^\/dev\/pts\/\d+$/.test(tty)) return false
     const device = String(statSync(tty).rdev)
     // Claude Code starts its helpers without a terminal. Then the one that started them counts.
     for (let pid = String(process.pid), up = 0; up < 6 && Number(pid) > 1; up++) {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
       const [, parent, , , on] = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
-      if (on !== '0') return on === device ? 'screen' : 'behind'
+      if (on !== '0') return on === device
       pid = parent
     }
+  } catch {
+    // Not known.
+  }
+  return false
+}
+
+// The session that Claude Code has moved into this background one: the agent view and `/bg` take a
+// conversation off the screen that way, and note in the job's folder whose it was. A fork has no
+// such note, nor has a task. Nor has the job that takes the screen when the agent view is opened on
+// a session without a conversation yet: its chat goes on, empty, while what is typed runs there.
+// The file is not documented, so anything but exactly this says nothing.
+export function movedFrom(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  try {
+    const file = join(env.CLAUDE_JOB_DIR!, 'state.json')
+    if (statSync(file).size > 1024 * 1024) return
+    const from = words(loose(JSON.parse(readFileSync(file, 'utf8'))).movedFromSessionId)
+    return from && from.length <= 200 ? from : undefined
   } catch {
     // Not known.
   }
@@ -111,8 +128,10 @@ export function place(socket: string, env: NodeJS.ProcessEnv = process.env) {
 
 export async function bridge() {
   const socket = process.env.NODIA_TERMINAL
-  const where = socket && place(socket)
-  if (!socket || !where) return
+  if (!socket) return
+  const here = onScreen(socket)
+  const moved = here ? undefined : movedFrom()
+  if (!here && !moved) return
   // A socket's full path may be longer than the system allows. Its name never is.
   process.chdir(dirname(socket))
   const peer = await dial(basename(socket))
@@ -123,10 +142,9 @@ export async function bridge() {
       setTimeout(done, 1000)
       peer.socket.end(done)
     })
-  // A background session of this terminal is there only because somebody opened the agent view.
-  // From then on the screen holds such a session, and no longer the conversation of the chat.
-  if (where === 'behind') {
-    peer.send({ do: 'chat.left' } satisfies FromAdapter)
+  // The conversation of the chat runs here now, where no phone sees it and nothing joins.
+  if (moved) {
+    peer.send({ do: 'chat.left', session: moved } satisfies FromAdapter)
     return said()
   }
   peer.onclose = leave

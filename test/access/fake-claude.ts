@@ -13,7 +13,8 @@ import { pathToFileURL } from 'node:url'
 // In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows
 // a request, `/clear` and `/resume` swap the conversation, and ← on an empty prompt is the agent
 // view, where text and Enter starts a session in the background. From then on such a session has
-// the screen, also after Esc, and this process only passes the keys on.
+// the screen, also after Esc, and this process only passes the keys on. `/fork` starts a session in
+// the background too, and stays.
 
 // What the agent does in a turn, one after the other.
 export type Step =
@@ -46,6 +47,8 @@ export type Fake = {
   deaf?: number
   // What a session in the background is started with.
   task?: string
+  // `claude` is a wrapper, as on our own machines, and the stand-in is behind it.
+  wrapped?: boolean
 }
 
 const pick = (...labels: string[]) => labels.map((label) => ({ label, description: label + '.' }))
@@ -95,6 +98,24 @@ case "$2" in *'$'[0-9@*{]*) echo 'This shell knows no such parameter' >&2; exit 
 exec /bin/sh -c "$2"
 `
 
+// A wrapper that gives each new conversation a session of its own. `--plugin-dir` may take several
+// values in it, so a word after that flag is one of them and no command.
+const wrapper = `#!/bin/sh
+several=; value=; command=
+for word; do
+  case "$word" in
+    --plugin-dir) several=1 ;;
+    --settings|--session-id) several=; value=1 ;;
+    -*) several=; value= ;;
+    *) if [ "$several$value" ]; then value=; else command=$word; break; fi ;;
+  esac
+done
+case "$command" in
+  plugin|mcp|update|doctor) exec claude-direct "$@" ;;
+  *) exec claude-direct "$@" --session-id "$(cat /proc/sys/kernel/random/uuid)" ;;
+esac
+`
+
 // Puts a `claude` where a terminal finds it, and returns what the workspace's environment needs for
 // that. The shell beside it is no login shell: the profile of the machine that runs the tests may
 // put another `claude`, with a real account, first on PATH.
@@ -106,7 +127,9 @@ export function fakeClaude(home: string, fake: Fake = {}): { PATH: string; SHELL
   const run = fake.program
     ? quoted(fake.program)
     : `env FAKE_CLAUDE=${quoted(JSON.stringify(fake))} ${standIn}`
-  writeFileSync(join(bin, 'claude'), `#!/bin/sh\nexec ${run} "$@"\n`, { mode: 0o755 })
+  const direct = fake.wrapped ? 'claude-direct' : 'claude'
+  writeFileSync(join(bin, direct), `#!/bin/sh\nexec ${run} "$@"\n`, { mode: 0o755 })
+  if (fake.wrapped) writeFileSync(join(bin, 'claude'), wrapper, { mode: 0o755 })
   writeFileSync(join(bin, 'sh'), strict, { mode: 0o755 })
   return { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, SHELL: join(bin, 'sh') }
 }
@@ -168,15 +191,25 @@ async function main() {
   const version = fake.version ?? '2.1.358'
   const args = process.argv.slice(2)
   if (args.includes('--version')) return void console.log(`${version} (Claude Code)`)
-  const valued = (flag: string) => args.flatMap((arg, i) => (arg === flag ? [args[i + 1]] : []))
+  const valued = (flag: string) =>
+    args.flatMap((arg, i) =>
+      arg === flag ? [args[i + 1]] : arg.startsWith(flag + '=') ? [arg.slice(flag.length + 1)] : []
+    )
   const [major, minor, patch] = version.split('.').map(Number)
   const old = major * 1e6 + minor * 1e3 + patch < 2_001_339
   // Unknown to an older one, and refused where an organisation allows no mods from a folder.
-  if ((old || fake.sideload === false) && args.includes('--plugin-dir')) {
+  if ((old || fake.sideload === false) && valued('--plugin-dir').length) {
     console.error(old ? "error: unknown option '--plugin-dir'" : 'error: --plugin-dir is disabled')
     process.exit(1)
   }
-  if (args.includes('plugin')) return void console.log('No plugins installed.')
+  if (args.includes('plugin')) {
+    // A command, and no conversation: it knows no session.
+    if (args.includes('--session-id')) {
+      console.error("error: unknown option '--session-id'")
+      process.exit(1)
+    }
+    return void console.log('No plugins installed.')
+  }
   const settings = JSON.parse(valued('--settings')[0] ?? '{}')
   const all = { ...scripts, ...fake.scripts }
   const say = (line: string) => process.stdout.write(line + '\r\n')
@@ -436,6 +469,7 @@ async function main() {
   }
 
   async function turn({ text, origin, started }: Prompt, waited = false) {
+    begun = true
     const stop = new AbortController()
     const turnId = randomUUID()
     running = { id: turnId, stop }
@@ -462,25 +496,28 @@ async function main() {
   }
   const prompted = (prompt: Prompt) => (running ? waiting.push(prompt) : void turn(prompt))
 
-  // The agent view runs sessions in the background: each another process on another terminal, with
-  // everything that this one was started with, and a folder for its job. One is kept ready from the
-  // moment the view opens, and has the screen from then on. The others are given a task.
+  // Claude Code runs sessions in the background: each another process on another terminal, with
+  // everything that this one was started with, and a folder for its job. What is noted there says
+  // where it came from. One that is only kept ready has no note yet.
   let screen: ChildProcess | undefined
-  function background(task?: string) {
+  let begun = false
+  function background(noted?: object, task?: string) {
     const quoted = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
+    const job = join(process.env.HOME ?? process.cwd(), 'jobs', randomUUID().slice(0, 8))
+    mkdirSync(job, { recursive: true })
+    if (noted) writeFileSync(join(job, 'state.json'), JSON.stringify({ template: 'bg', ...noted }))
     const env = {
       ...process.env,
-      CLAUDE_JOB_DIR: process.cwd(),
+      CLAUDE_JOB_DIR: job,
       FAKE_CLAUDE: JSON.stringify({ ...fake, task })
     }
     const command = 'exec ' + process.argv.map(quoted).join(' ')
     const child = spawn('script', ['-qfec', command, '/dev/null'], {
       env,
-      stdio: ['pipe', task ? 'ignore' : 'pipe', 'ignore']
+      stdio: ['pipe', 'pipe', 'ignore']
     })
     children.add(child)
-    if (task) say('1 working ' + task)
-    else child.stdout!.pipe(process.stdout)
+    child.stdout!.resume()
     return child
   }
 
@@ -503,11 +540,20 @@ async function main() {
       const text = draft
       if (char === '←') {
         view = true
-        screen ??= background()
+        // A session in the background has the screen from here on, and one more is kept ready. A
+        // conversation is moved there, and noted as that. Where there was none yet, nothing is.
+        if (!screen) {
+          screen = background(begun ? { movedFromSessionId: session } : { intent: '' })
+          screen.stdout!.pipe(process.stdout)
+          background()
+        }
       } else if (char === '\u001b') view = false
       else if (char === '\r') draft = ''
       else if (char >= ' ') draft += char
-      if (char === '\r' && text.trim()) background(text)
+      if (char === '\r' && text.trim()) {
+        background({ intent: text }, text)
+        say('1 working ' + text)
+      }
     } else if (screen) screen.stdin!.write(char)
     else if (dialog) {
       if (char === '\r') dialog(true)
@@ -525,7 +571,10 @@ async function main() {
       halted = false
       say('❯ ' + text)
       if (/^\/(clear|resume)$/.test(text)) void swapped(text)
-      else {
+      else if (text === '/fork') {
+        background({ forkParentSessionId: session })
+        say('session waiting for a prompt')
+      } else {
         // Typed while the agent works, it is queued, and said to be.
         if (running) void row('queue', 'user', words(text), { kind: 'engine' })
         prompted({ text, origin: { kind: 'composer' }, typed: true })

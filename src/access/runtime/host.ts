@@ -134,8 +134,8 @@ function chatOf(spec: Launch, typed: () => void) {
   let hooked = false
   // The conversation began before anything of it was told here.
   let late = false
-  // The agent has put another session on the screen, one that it runs in the background and that
-  // has no chat. This conversation is then as if nothing spoke for it, whatever still does.
+  // The agent has moved this conversation into a session that it runs in the background, which has
+  // no chat. Here it is then as if nothing spoke for it, whatever still does.
   let away = false
   const readers = new Set<Viewer>()
   const asks: Pending[] = []
@@ -284,6 +284,9 @@ function chatOf(spec: Launch, typed: () => void) {
     const here = said.do === 'chat.entry' && said.kind === 'person' && !handed.size
     if (here || (said.do === 'chat.join' && said.session !== session)) away = false
     if (said.do === 'chat.left') {
+      // Only this chat's own conversation: the agent's one daemon starts the background sessions
+      // of every terminal with the socket of the first.
+      if (said.session !== session?.replace(/~\d+$/, '')) return {}
       away = true
       // A message that the agent still has would begin where nobody sees it.
       for (const given of handed.values()) given.doomed = true

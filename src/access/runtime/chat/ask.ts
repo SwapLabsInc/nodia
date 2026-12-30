@@ -3,7 +3,7 @@ import { text } from 'node:stream/consumers'
 import { z } from 'zod'
 import { chatLimits, chatMethods, clipped, legible, question } from '../../protocol/chat'
 import { dial } from '../../local/peer'
-import { place } from './bridge'
+import { onScreen } from './bridge'
 import { described, line, loose, refusedOnPhone, words } from './rows'
 import type { Request, Settled } from './seam'
 
@@ -102,7 +102,7 @@ export async function ask() {
   // A helper agent's dialog is drawn only after this returns: waiting would hold up the computer.
   // And a session in the background is not the one whose terminal a phone has before it.
   if (!socket || tool === undefined || event.agent_id != null) return
-  if (place(socket) !== 'screen') return
+  if (!onScreen(socket)) return
   const wanted = asking(tool, event.tool_input)
   // A socket's full path may be longer than the system allows. Its name never is.
   process.chdir(dirname(socket))

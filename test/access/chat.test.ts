@@ -818,9 +818,13 @@ test('a session that has left the screen has no chat until its person types into
   const waited = id()
   assert.deepEqual(await send('Later.', waited), { state: 'waiting', duplicate: false })
 
-  // Claude Code's agent view was opened: a session that it runs in the background says so over a
-  // connection of its own, and is gone. What is on the screen now is not this conversation.
-  await w.speaker(at).says({ do: 'chat.left' })
+  // Claude Code has moved a conversation into a session that it runs in the background, which says
+  // so over a connection of its own and is gone. Its one daemon starts those of every terminal with
+  // the socket of the first, so another terminal's conversation is heard here too, and ignored.
+  await w.speaker(at).says({ do: 'chat.left', session: 's0' })
+  assert.deepEqual([await why(), (await read(p, at)).ask?.body], [undefined, 'ls'])
+  // This one's own: Claude Code's agent view was opened, and the screen no longer holds it.
+  await w.speaker(at).says({ do: 'chat.left', session: 's1' })
   assert.deepEqual((await request).answer, { is: 'none' })
   const left = await read(p, at)
   assert.deepEqual(
@@ -855,7 +859,7 @@ test('a session that has left the screen has no chat until its person types into
 
   // The agent has that message and has not begun it when the view is opened again. Its prompt is
   // not somebody at the computer, and it is stopped as soon as it begins where nobody sees it.
-  await w.speaker(at).says({ do: 'chat.left' })
+  await w.speaker(at).says({ do: 'chat.left', session: 's1' })
   await state('working', 't3')
   await says('d', 'person', 'Later.')
   assert.equal(await why(), 'stopped')
@@ -863,10 +867,12 @@ test('a session that has left the screen has no chat until its person types into
   assert.equal((await agent.hears('abort')).turn, 't3')
   assert.equal(await why(), 'stopped')
   // Another conversation of the first process is on the screen as well.
-  await agent.says({ do: 'chat.join', session: 's2' })
+  await agent.says({ do: 'chat.join', session: 's2~1' })
   assert.equal(await why(), undefined)
-  // And a program that has ended has ended, wherever its sessions were.
-  await w.speaker(at).says({ do: 'chat.left' })
+  // A conversation that was cleared or resumed is named here with a count behind the agent's name
+  // for it. And a program that has ended has ended, wherever its sessions were.
+  await w.speaker(at).says({ do: 'chat.left', session: 's2' })
+  assert.equal(await why(), 'stopped')
   w.end(at)
   await eventually(async () => (await read(p, at)).status === 'ended')
   assert.equal(await why(), undefined)

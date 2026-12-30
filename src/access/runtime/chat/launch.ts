@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import type { Socket } from 'node:net'
 import { dirname, join } from 'node:path'
 import type { ChatPlan } from './seam'
 
@@ -26,32 +27,52 @@ export type ClaudeStart = {
 }
 
 // The `claude` of a login shell, where people put it on PATH, and in the project's folder, where a
-// version manager chooses it. It gets two seconds, and whatever it started is gone afterwards. What
-// it printed is `enough` at once: a login profile may leave a job running that keeps the pipe open.
-type Probe = { cwd: string; env: NodeJS.ProcessEnv; enough?: RegExp }
-function run(shell: string, script: string, { cwd, env, enough }: Probe) {
-  return new Promise<{ said: string; code?: number | null }>((resolve) => {
+// version manager chooses it. One shell for all that is asked, so that a slow profile is paid once.
+// `read` is given what was printed so far, and the first thing that it makes of it is the answer.
+// A job that a login profile leaves running is not ours and stays, pipe and all. Only a shell that
+// still runs when the time is up is ended, with whatever it started.
+type Probe = { cwd: string; env: NodeJS.ProcessEnv; ms: number }
+function asked<T>(shell: string, script: string, at: Probe, read: (said: string) => T | undefined) {
+  return new Promise<T | undefined>((resolve) => {
     const child = spawn(shell, ['-lc', script], {
-      cwd,
-      env,
+      cwd: at.cwd,
+      env: at.env,
       detached: true,
-      stdio: ['ignore', enough ? 'pipe' : 'ignore', 'ignore']
+      stdio: ['ignore', 'pipe', 'ignore']
     })
     let said = ''
-    const done = (code?: number | null) => {
-      clearTimeout(timer)
+    let answered = false
+    const answer = (found?: T) => {
+      if (answered) return
+      answered = true
+      resolve(found)
+      // From here on nothing of it keeps this process alive.
+      child.unref()
+      ;(child.stdout as Socket).unref()
+    }
+    const late = setTimeout(() => {
+      answer()
       try {
         process.kill(-child.pid!, 'SIGKILL')
       } catch {}
-      resolve({ said, code })
-    }
-    const timer = setTimeout(done, 2000)
-    child.stdout?.on('data', (data) => {
+    }, at.ms).unref()
+    child.stdout.on('data', (data) => {
+      if (answered) return
       if (said.length < 65_536) said += data
-      if (enough!.test(said)) done(0)
+      const found = read(said)
+      if (found !== undefined) answer(found)
     })
-    child.on('error', () => done())
-    child.on('exit', done)
+    child.on('error', () => {
+      clearTimeout(late)
+      answer()
+    })
+    child.on('exit', () => {
+      clearTimeout(late)
+      // What it printed last may still be on its way, and a job may hold the pipe open for good.
+      if (child.stdout.readableEnded) return answer()
+      child.stdout.once('end', () => answer())
+      setTimeout(answer, 200)
+    })
   })
 }
 const version = /^nodia-asks\n(?:(.*)\n)?nodia-version\n(\d+)\.(\d+)\.(\d+)\b.*\n/m
@@ -87,29 +108,38 @@ function written(dir: string, program: string): string {
 
 // Once for each start, in the folder where it will run. An older Claude Code would stop at a flag
 // that it does not know, and so would one whose organisation allows no mods from a folder: they get
-// none. Whatever cannot be found out is no chat, and a start as it always was.
+// none. Whatever cannot be found out in `ms` is no chat, and a start as it always was.
 export async function claudeStart(
   shell: string,
   program: string,
   dir: string,
   cwd: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  ms = 5000
 ): Promise<ClaudeStart> {
-  const off: ClaudeStart = { chat: { why: 'off' } }
-  // Nothing that only one kind of shell understands: a login shell may be fish.
-  const asks = `echo nodia-asks; printenv ${unasked}; echo nodia-version; exec claude --version`
-  const found = version.exec((await run(shell, asks, { cwd, env, enough: version })).said)
-  if (!found) return off
-  const numbers = found.slice(2).map(Number)
-  const differs = numbers.findIndex((part, index) => part !== oldest[index])
-  if (differs >= 0 && numbers[differs] < oldest[differs]) return { chat: { why: 'old' } }
+  let mod: string | undefined
   try {
-    const mod = written(dir, program)
-    // Where no mod may come from a folder, Claude Code ends at the flag, here as at its start.
-    const lists = 'exec claude --plugin-dir "$NODIA_CLAUDE_MOD" plugin list'
-    const listed = await run(shell, lists, { cwd, env: { ...env, NODIA_CLAUDE_MOD: mod } })
-    return listed.code === 0 ? { chat: {}, mod, asks: !found[1] } : off
+    mod = written(dir, program)
   } catch {
-    return off
+    // Then there is no chat. An older Claude Code is still said to be one.
   }
+  // Where no mod may come from a folder, Claude Code ends at the flag, here as at its start. The
+  // flag takes its value with `=`: a wrapper of `claude` may let it have several, and then `plugin`
+  // would be one of them. Nothing that only one kind of shell understands: a login shell may be
+  // fish.
+  const lists =
+    'claude --plugin-dir="$NODIA_CLAUDE_MOD" plugin list >/dev/null && echo nodia-listed'
+  const asks = `echo nodia-asks; printenv ${unasked}; echo nodia-version; claude --version`
+  const read = (said: string): ClaudeStart | undefined => {
+    const found = version.exec(said)
+    if (!found) return
+    const numbers = found.slice(2).map(Number)
+    const differs = numbers.findIndex((part, index) => part !== oldest[index])
+    if (differs >= 0 && numbers[differs] < oldest[differs]) return { chat: { why: 'old' } }
+    if (mod && /^nodia-listed$/m.test(said.slice(found.index + found[0].length)))
+      return { chat: {}, mod, asks: !found[1] }
+  }
+  const script = mod ? `${asks}; ${lists}` : asks
+  const at = { cwd, env: { ...env, NODIA_CLAUDE_MOD: mod }, ms }
+  return (await asked(shell, script, at, read)) ?? { chat: { why: 'off' } }
 }
