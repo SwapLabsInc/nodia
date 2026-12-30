@@ -5,6 +5,30 @@ where a [lifecycle authority](../../docs/access-authority.md) allows it, starts 
 There is no account and no server behind it. It talks to each workspace at that workspace's own
 address, and to a relay only when you run one.
 
+## What is on the screen
+
+- **The list.** Workspaces stand in groups: Needs input, Working, Idle and Not reachable, with
+  Pinned above them. A workspace moves out of Idle only on what it said itself: an agent that
+  reports work is Working, and an agent that reports having stopped is waiting for you. A shell
+  reports nothing, so nothing is claimed for it. Not reachable means that the app looked and got no
+  answer or a refusal. It says nothing about whether the machine is running or costs money.
+- **A row** is its name and one line: where it runs and how many sessions it has. The whole row
+  opens. Its menu holds everything else: why it cannot be reached, pin, connection details, and
+  starting something new.
+- **Opening.** A workspace with exactly one running session opens straight into it, and back leads to
+  the list. With none or several there is a screen to choose or start one.
+- **The round button** starts a shell, Claude or Codex in a workspace that answers. The one opened
+  last is chosen already.
+- **A terminal** has two rows of keys. Ctrl, Shift and Alt stay down for the next key. Arrows repeat
+  while held. Holding the keyboard key, or More keys in the menu, shows the rest: Home, End, PgUp,
+  PgDn, ^C, ^D, ^Z, ^L and a few characters. Resting a finger on the output selects the word under
+  it, moving it selects further, and Copy appears. Two fingers change the text size.
+- **Settings.** Light, dark or the phone's choice; a terminal that matches or is always dark; text
+  size; keeping the screen on while a terminal is open, where the browser can; which keys are in the
+  first grid; the order of the list; what this phone is called and may do; disconnecting it; the
+  version and a check for a newer one. They are kept on the phone only. A value that this version
+  does not understand counts as its default, and the others stay.
+
 ## Where it has to live
 
 The app keeps its keys in the browser, and a browser ties them to the origin. Whatever else is served
@@ -15,15 +39,17 @@ every project of an account shares that origin.
 ## Host it on GitHub Pages
 
 `.github/workflows/pages.yml` builds, checks and publishes `dist/mobile`. It runs only when somebody
-starts it by hand on `main`. Nothing here has been run against GitHub yet.
+starts it by hand on `main`. Nothing here has been run against GitHub yet: the DNS record for
+`nodia-dev.swaplabs.xyz` and the Pages settings in steps 2, 4 and 5 are still to be made.
 
 1. Choose a subdomain that will serve only this app, such as `nodia.example.com`.
 2. At your DNS provider add a `CNAME` record from that name to `<account>.github.io`. Verify the domain
    for the account or organisation first (Settings, Pages, Add a domain), so that nobody else can claim
    the name while it points at GitHub.
-3. Put the origin in `apps/mobile/site.json`, for example `{ "origin": "https://nodia.example.com" }`,
-   and merge that to `main`. Until then the publishing build fails, and it also fails for an origin
-   with a path, a port, plain `http` or a `github.io` name.
+3. The origin stands in `apps/mobile/site.json`. This repository publishes at
+   `https://nodia-dev.swaplabs.xyz`. To publish a copy elsewhere, put your own there, for example
+   `{ "origin": "https://nodia.example.com" }`, and merge that to `main`. The publishing build
+   fails for `null` and for an origin with a path, a port, plain `http` or a `github.io` name.
 4. In the repository, Settings, Pages: set Source to GitHub Actions, enter the same host name as the
    custom domain, wait for the certificate and turn on Enforce HTTPS. A workflow deployment takes the
    host name from this setting. The `CNAME` file in the build only records the name, so keep the two
@@ -81,14 +107,20 @@ allowed. Inline scripts, `eval` and style attributes are not.
 - Opening the app asks at most four places for a newer list, side by side, for at most six seconds, and
   shows the first good answer at once. A paused machine that refuses and a sleeping one that says
   nothing delay nobody.
-- "Online" is said per workspace and only of the rows on screen. Each is asked once, a few at a time,
-  and the connection is closed again. While the list is in front of you it is asked again every 30
-  seconds. Hiding the app or leaving the list ends every check at once, also those still waiting.
+- "Online" is said per workspace and only of the rows on screen, or of a folded group whose heading
+  is. Each is asked once, a few at a time, and the connection is closed again. One that answers
+  and that this phone may open is then asked what runs in it, two at a time, which is where the
+  number of sessions and the groups Working and Needs input come from. While the list is in front
+  of you all of it is asked again every 30 seconds. Hiding the app or leaving the list ends every
+  check at once, also those still waiting. None of it starts anything or keeps a workspace awake.
+- For two minutes after a phone was connected, a workspace that refuses it has most likely not
+  stored the list that names it yet. Its row says "Getting ready", nothing is said about removal,
+  and it is asked again every three seconds.
 - Only a workspace that the signed list names, and that has proven its key, can say that this phone
   was removed. Then the app says "This phone was removed" and stops asking. Whatever an address or a
-  relay says before that is a hint, because anybody who answers there could say it: the app shows
-  "This workspace refused this phone. It may have been removed on your computer." with Connect again,
-  keeps what it has stored and goes on asking. Once every address that answers refuses and none
+  relay says before that is a hint, because anybody who answers there could say it: the row says
+  "Refused", its menu says "This workspace refused this phone. It may have been removed on your
+  computer." with Connect again, and the app keeps what it has stored and goes on asking. Once every address that answers refuses and none
   accepts, it says so once at the top as well. A proven removal stays on screen, also after the app
   is opened again, until a workspace accepts the phone or it is connected again.
 - The same goes for the list itself. An answer counts when it comes from a workspace that the signed
@@ -96,14 +128,21 @@ allowed. Inline scripts, `eval` and style attributes are not.
   if it brings a list that the owner signed and that is newer than the one on the phone.
 - A row with several addresses is usable as soon as one of them works.
 - An address ending in `.ts.net` answers only while Tailscale is connected on the phone. When such a
-  workspace does not answer, the app says "Check that Tailscale is on". It cannot know whether it is.
+  workspace does not answer, its menu says "Check that Tailscale is on". The app cannot know whether
+  it is.
+- Connection details, in a row's menu, say how a workspace is reached (its own address, Tailscale, a
+  relay), when it last answered while the app was open, and how old the list is. They show no
+  address and no key.
 - Starting a paused workspace from the phone needs a relay, because the service that does it has no
   address of its own. Without one, the app says to resume it from your computer.
 
 ## What stays on the phone
 
 Two WebCrypto keys that cannot be exported, the owner's public key and the last directory, still
-sealed. The service worker holds only the app's own files. "Forget this phone" erases all of it. A page
+sealed. Beside them, in the clear: the options, and the identifiers of the workspaces that were
+pinned or opened last, at most 32 and 16 of them. Their names stay in the sealed directory. The
+service worker holds only the app's own files. "Disconnect this phone" in Settings erases all of
+it, and says what is left to do on the computer: remove the phone there too, with `nodia devices`. A page
 running from this origin could still *use* the keys, which is why the origin matters. A phone that
 paired with an earlier version stays paired. If what it stored cannot be read, it says so and asks you
 to connect it again.
@@ -115,10 +154,18 @@ If the app is open in another tab at that moment, that tab goes on with the old 
 has something to store. It then finds the new connection stored, writes nothing and loads it.
 
 A new version installs in the background and takes over on the next launch or when you tap Update.
+"Check for an update" in Settings asks the host at once.
+
+An invitation link that is opened while the app is still starting is asked about as soon as it has
+started, like one that it was opened with.
 
 ## Before a release, on real devices
 
-Automated checks run in headless Chromium at 390 × 844. These need a person and have not been done:
+Automated checks run in headless Chromium at 390 × 844, with the list and a terminal also at 320 wide,
+in landscape, with text at twice its size, with more contrast and with forced colours. On every
+screen they ask the browser's accessibility tree for the name of each control, measure each
+control for a finger (44 px) and each text against its background (4.5:1, in both themes), and look
+at where the focus is. Touch is a synthetic finger. These need a person and have not been done:
 
 - [ ] iPhone, Safari 17 or newer: open the site, Add to Home Screen, open it from there, scan inside the
       app, compare the digits, approve, list, open a shell, type.
@@ -143,6 +190,16 @@ Automated checks run in headless Chromium at 390 × 844. These need a person and
       Settings shows the new version.
 - [ ] iPhone, on-screen keyboard: the prompt stays visible, nothing zooms, Ctrl and arrows work, and an
       IME such as Japanese or Chinese composes correctly.
+- [ ] iPhone and Android, in a terminal: rest a finger on a word, move it, tap Copy and paste
+      elsewhere. Two fingers change the text size and the page itself does not zoom. Hold an arrow: it
+      repeats. Hold the keyboard key: the second grid appears. One finger still scrolls.
+- [ ] iPhone and Android: the keys and the round button clear the home indicator, and in landscape
+      nothing is under the notch.
+- [ ] iPhone and Android: with "Keep the screen on" set, the screen stays on in a terminal and dims
+      again after leaving it.
+- [ ] Either: set the phone's text size to its largest. Names wrap to two lines and nothing is cut off.
+- [ ] Either: choose Dark in Settings on a phone set to light, close the app and open it again. Note
+      whether a light screen flashes first. The choice is read from storage, which takes a moment.
 - [ ] Android, Chrome 137 or newer: the same list.
 - [ ] Either: start on Wi-Fi, switch to cellular with a terminal open. It reconnects with no lost or
       repeated output.
