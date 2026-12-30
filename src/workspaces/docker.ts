@@ -20,10 +20,14 @@ const each = places.map((p) => `"${p}"`).join(' ')
 // On a machine that others use too, a docker that one of them put there, or can replace, would run
 // as this account. So one is taken from outside the PATH only when it and its folder belong to root
 // or to the account itself and nobody else may write to them, which is asked again every time.
+// The admin group of a Mac (80) may: its members can become root, and Homebrew's folders are theirs.
 const usual = `if ! command -v docker >/dev/null 2>&1; then
   nodia_own() {
     set -- $(ls -ldnL "$1" 2>/dev/null)
-    case "$1" in ?????w*|????????w*) return 1;; esac
+    case "$1" in
+      ????????w*) return 1;;
+      ?????w*) [ "$4" = 0 ] || [ "$(uname -s) $4" = "Darwin 80" ] || return 1;;
+    esac
     [ "$3" = 0 ] || [ "$3" = "$(id -u)" ]
   }
   for place in ${each}; do
