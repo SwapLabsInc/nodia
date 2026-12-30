@@ -42,12 +42,96 @@ import { computer } from './owner-computer'
 import { actor, day, network, targetOf, type Actor } from './network'
 
 const skip = chromiumPath() ? false : 'Headless Chromium is not installed'
-const shots = join(homedir(), '.cache', 'nodia-direct', 'shots')
+const shots = join(homedir(), '.cache', 'nodia-direct', 'design')
 mkdirSync(shots, { recursive: true })
+// Looks at a screen the way the browser describes it to assistive technology, and at the colours
+// and sizes it computed: every control has a name and room for a finger, every text can be read
+// against what is behind it, nothing is wider than the screen, there is one title, and the focus
+// is somewhere on the screen that is showing.
+async function audit(page: Page, name: string) {
+  const cdp = await page.context().newCDPSession(page)
+  const { nodes } = (await cdp.send('Accessibility.getFullAXTree')) as {
+    nodes: { ignored: boolean; role?: { value: string }; name?: { value: string } }[]
+  }
+  await cdp.detach()
+  const controls = ['button', 'link', 'textbox', 'searchbox', 'radio', 'switch', 'checkbox']
+  const unnamed = nodes
+    .filter((n) => !n.ignored && controls.includes(n.role?.value ?? '') && !n.name?.value.trim())
+    .map((n) => n.role!.value)
+  const found = await page.evaluate(() => {
+    const light = (rgb: number[]) => {
+      const [r, g, b] = rgb.map((c) =>
+        c / 255 <= 0.03928 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4
+      )
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    const read = (color: string) => {
+      const parts = color.match(/[\d.]+/g)!.map(Number)
+      return { rgb: parts.slice(0, 3), alpha: parts[3] ?? 1 }
+    }
+    const behind = (element: Element) => {
+      const layers = []
+      for (let e: Element | null = element; e; e = e.parentElement) {
+        const layer = read(getComputedStyle(e).backgroundColor)
+        if (layer.alpha > 0) layers.push(layer)
+        if (layer.alpha === 1) break
+      }
+      return layers.reduceRight(
+        (under, { rgb, alpha }) => rgb.map((c, i) => c * alpha + under[i] * (1 - alpha)),
+        [255, 255, 255]
+      )
+    }
+    const shown = (element: Element) =>
+      element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+      !element.closest('.xterm, .visually-hidden, [aria-disabled=true], [inert]') &&
+      // Whatever is behind an open sheet is out of reach and dimmed.
+      (!document.querySelector('dialog[open]') || element.closest('dialog[open]') !== null)
+    const contrast: string[] = []
+    const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      const element = node.parentElement!
+      if (!node.textContent!.trim() || !shown(element)) continue
+      const style = getComputedStyle(element)
+      const ink = read(style.color)
+      const ground = behind(element)
+      const mixed = ink.rgb.map((c, i) => c * ink.alpha + ground[i] * (1 - ink.alpha))
+      const [a, b] = [light(mixed), light(ground)].sort((x, y) => y - x)
+      const ratio = (a + 0.05) / (b + 0.05)
+      const size = parseFloat(style.fontSize)
+      const large = size >= 24 || (size >= 18.66 && Number(style.fontWeight) >= 700)
+      if (ratio < (large ? 3 : 4.5))
+        contrast.push(`${node.textContent!.trim().slice(0, 30)} ${ratio.toFixed(2)}`)
+    }
+    const small: string[] = []
+    for (const control of document.querySelectorAll<HTMLElement>('button, a[href], input')) {
+      // A radio button or a switch is pressed on its label.
+      const target = control.closest('label') ?? control
+      if (!shown(target)) continue
+      const { width, height } = target.getBoundingClientRect()
+      if (width < 43.5 || height < 43.5)
+        small.push(
+          `${control.ariaLabel ?? control.textContent} ${Math.round(width)}x${Math.round(height)}`
+        )
+    }
+    const on = document.activeElement
+    return {
+      contrast,
+      small,
+      titles: [...document.querySelectorAll('h1')].filter(shown).length,
+      wide: document.documentElement.scrollWidth - innerWidth,
+      focused: on !== null && on !== document.body && on.closest('#app, dialog') !== null
+    }
+  })
+  const fine = { unnamed: [], contrast: [], small: [], titles: 1, wide: 0, focused: true }
+  const sheet = (await page.locator('dialog[open]').count()) > 0
+  assert.deepEqual({ unnamed, ...found, titles: sheet ? 1 : found.titles }, fine, name)
+}
 // A button caught halfway through a change of colour is not a state anybody sees for long.
 async function shot(page: Page, name: string, fullPage = false) {
   for (const frame of page.frames())
     await frame.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)).then())
+  // A page that only holds the app in a frame has nothing of its own to look at.
+  if (page.frames().length === 1) await audit(page, name)
   await page.screenshot({ path: join(shots, name + '.png'), fullPage })
 }
 // The same screen in both colour schemes, without opening the phone twice.
@@ -70,7 +154,7 @@ type Net = Awaited<ReturnType<typeof network>>
 // The owner's half of pairing at `meet`, with the test deciding what the phone is told.
 async function pairAt(
   page: Page,
-  input: { app: string; meet: string; net: Net },
+  input: { app: string; meet: string; net: Net; asked?: () => Promise<void> },
   first: (device: Actor) => Promise<Snapshot>
 ) {
   const { net, meet } = input
@@ -124,13 +208,15 @@ async function pairAt(
   }
   await page.goto(invitationLink(input.app, invitation))
   // Opening a link only asks. Nothing has been sent to anybody yet.
+  await page.getByRole('button', { name: 'Connect' }).waitFor()
+  await input.asked?.()
   await page.getByRole('button', { name: 'Connect' }).click()
   await page.waitForFunction(() =>
     /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
   )
   const digits = (await page.textContent('.digits'))!.replace(' ', '')
   assert.equal(digits, shown)
-  await page.getByRole('heading', { name: 'Workspaces' }).waitFor()
+  await page.getByRole('heading', { name: 'Workspaces', exact: true }).waitFor()
   link.close()
   return { secret, digits }
 }
@@ -221,482 +307,536 @@ const sees = (page: Page, text: string | RegExp) =>
     return typeof text === 'string' ? all.includes(text) : text.test(all)
   })
 
-test(
-  'the phone finds a workspace created later, through a relay that remembers nothing',
-  { skip },
-  async (t) => {
-    for (const websocket of [true, false])
-      await t.test(
-        websocket ? 'over WebSocket' : 'over HTTPS where upgrades are blocked',
-        async (t) => {
-          const w = await world(t, { websocket, hosts: ['checkout-api', 'billing-worker'] })
-          const [a, b] = w.hosts
-          const first = await w.phone()
-          await w.pair(first.page, async (revision) => {
-            const one = await w.snapshot(revision, [a])
-            await deliver(a.guest, a.target, one)
-            return one
+// One row of the list. It says in a word or two how things stand. The sentence that explains it, and
+// whatever can be done about it, is in the sheet that its menu opens.
+const row = (page: Page, label: string) => page.locator('li[data-workspace]', { hasText: label })
+const says = (page: Page, label: string, words: RegExp) =>
+  eventually(async () => words.test(await row(page, label).innerText()))
+const online = /Online|sessions?$/
+const unreachable = /Not reachable/
+async function about(page: Page, label: string) {
+  await row(page, label)
+    .getByRole('button', { name: /^More for/ })
+    .click()
+  return page.getByRole('dialog')
+}
+async function explains(page: Page, label: string, sentence: string | RegExp) {
+  const sheet = await about(page, label)
+  await sheet.getByText(sentence).waitFor()
+  await page.keyboard.press('Escape')
+  await sheet.waitFor({ state: 'detached' })
+}
+const upToDate = (page: Page) => page.locator('.top').getByText('Up to date').waitFor()
+// For two minutes after pairing a refusal is taken to mean that a workspace has not heard of the
+// phone yet. Whatever is about a refusal that means more starts with a pairing older than that.
+async function aged(page: Page) {
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve) => {
+      const r = indexedDB.open('nodia')
+      r.onsuccess = () => resolve(r.result)
+    })
+    const store = db.transaction('records', 'readwrite').objectStore('records')
+    const stored = await new Promise<{ pairedAt: number }>((resolve) => {
+      const r = store.get('paired')
+      r.onsuccess = () => resolve(r.result)
+    })
+    await new Promise((resolve) => {
+      const r = store.put({ ...stored, pairedAt: stored.pairedAt - 600_000 }, 'paired')
+      r.onsuccess = resolve
+    })
+    db.close()
+  })
+  await page.reload()
+  await page.getByRole('heading', { name: 'Workspaces' }).waitFor()
+}
+
+// Each has a relay and a world of its own, so they may run side by side too.
+describe('through a relay', { concurrency: 3 }, () => {
+  test(
+    'the phone finds a workspace created later, through a relay that remembers nothing',
+    { skip },
+    async (t) => {
+      for (const websocket of [true, false])
+        await t.test(
+          websocket ? 'over WebSocket' : 'over HTTPS where upgrades are blocked',
+          async (t) => {
+            const w = await world(t, { websocket, hosts: ['checkout-api', 'billing-worker'] })
+            const [a, b] = w.hosts
+            const first = await w.phone()
+            await w.pair(first.page, async (revision) => {
+              const one = await w.snapshot(revision, [a])
+              await deliver(a.guest, a.target, one)
+              return one
+            })
+            await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+            if (websocket) await shot(first.page, 'list-one-light')
+            await first.context.close()
+
+            // While the phone is closed: B is created, A goes away, and the relay forgets everything.
+            const two = await w.snapshot(2)
+            await deliver(b.guest, b.target, two)
+            await w.run(a, 'stop')
+            await w.restartRelay()
+
+            const again = await w.phone()
+            await again.page.goto(w.site.origin)
+            await again.page.getByRole('heading', { name: 'billing-worker' }).waitFor()
+            await says(again.page, 'checkout-api', unreachable)
+            await explains(again.page, 'checkout-api', "Can't reach it right now")
+            if (websocket) await shot(again.page, 'list-two-light')
+            await again.page.getByRole('button', { name: 'Open billing-worker' }).click()
+            await again.page.getByRole('button', { name: 'Shell' }).click()
+            await sees(again.page, '$')
+            await typeLine(again.page, 'echo "host $((6*7))"')
+            await sees(again.page, 'host 42')
+            assert.deepEqual(again.problems, [])
+            // Nobody but the app's own site and the relay was ever contacted.
+            const allowed = [w.site.origin + '/', w.url, w.url.replace('http', 'ws')]
+            assert.deepEqual(
+              again.requests.filter((r) => !allowed.some((a) => r.startsWith(a))),
+              []
+            )
+            assert.ok(again.requests.every((r) => !r.includes('#') && !r.includes('?')))
+          }
+        )
+    }
+  )
+
+  test(
+    'losing one workspace leaves the open one untouched, and unanswered input is never repeated',
+    { skip },
+    async (t) => {
+      const w = await world(t, { hosts: ['checkout-api', 'billing-worker'] })
+      const [a, b] = w.hosts
+      const { page } = await w.phone()
+      // Every row also names an address of its own, where something that proves no key turns the phone
+      // away. That is not the workspace speaking, so opening goes on to the relay.
+      const other = await impostor(t)
+      other.say.hello = 'revoked'
+      await w.pair(page, async (r) => {
+        const s = await w.snapshot(r, w.hosts, {
+          change: (row) => ({ ...row, direct: [other.url] })
+        })
+        for (const host of w.hosts) await deliver(host.guest, host.target, s)
+        return s
+      })
+      await page.getByRole('button', { name: 'Open billing-worker' }).click()
+      await page.getByRole('button', { name: 'Shell' }).click()
+      await sees(page, '$')
+      await typeLine(page, 'stty -echo; for i in $(seq 1 60); do echo "tick $i;"; sleep 0.03; done')
+      await sees(page, 'tick 5;')
+      await w.run(a, 'stop')
+      await sees(page, 'tick 60;')
+      const ticks = await page.locator('.xterm-rows').innerText()
+      assert.ok(!ticks.includes('no longer available'))
+      await shot(page, 'terminal-output-light')
+
+      // The runtime receives the keys, but its confirmation never gets back to the phone.
+      await typeLine(page, 'clear; n=0')
+      await page.evaluate(() => {
+        const send = WebSocket.prototype.send
+        // Everything the page sends from now on is lost on the way, as when a phone enters a tunnel.
+        WebSocket.prototype.send = function (this: WebSocket, data: never) {
+          if (this.readyState === 1 && (window as { tunnel?: boolean }).tunnel) return
+          return send.call(this, data)
+        }
+        ;(window as { tunnel?: boolean }).tunnel = true
+      })
+      await typeLine(page, 'n=$((n+1)); echo "ran $n;"')
+      await w.restartRelay()
+      await page.evaluate(() => ((window as { tunnel?: boolean }).tunnel = false))
+      await page.getByText('Your last input may not have arrived').waitFor()
+      await shot(page, 'terminal-uncertain-light')
+      await eventually(async () => (await page.locator('.status').getAttribute('hidden')) !== null)
+      await typeLine(page, 'echo "total $n;"')
+      await sees(page, 'total 0;')
+      void b
+    }
+  )
+
+  test(
+    'pairing scrubs the secret, keeps keys that cannot be read, and survives a restart',
+    { skip },
+    async (t) => {
+      const w = await world(t)
+      const [a] = w.hosts
+      const first = await w.phone()
+      const { secret } = await w.pair(first.page, async (r) => {
+        const s = await w.snapshot(r)
+        await deliver(a.guest, a.target, s)
+        return s
+      })
+      assert.equal(first.page.url(), w.site.origin + '/')
+      await first.page.goBack().catch(() => {})
+      assert.ok(!first.page.url().includes('#'))
+      await first.page.goto(w.site.origin)
+      const inside = () =>
+        first.page.evaluate(async () => {
+          const db = await new Promise<IDBDatabase>((resolve) => {
+            const r = indexedDB.open('nodia')
+            r.onsuccess = () => resolve(r.result)
           })
-          await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
-          if (websocket) await shot(first.page, 'list-one-light')
-          await first.context.close()
-
-          // While the phone is closed: B is created, A goes away, and the relay forgets everything.
-          const two = await w.snapshot(2)
-          await deliver(b.guest, b.target, two)
-          await w.run(a, 'stop')
-          await w.restartRelay()
-
-          const again = await w.phone()
-          await again.page.goto(w.site.origin)
-          await again.page.getByRole('heading', { name: 'billing-worker' }).waitFor()
-          await eventually(async () =>
-            /Can't reach it right now/.test(
-              await again.page.locator('li', { hasText: 'checkout-api' }).innerText()
+          const all = await new Promise<unknown[]>((resolve) => {
+            const r = db.transaction('records').objectStore('records').getAll()
+            r.onsuccess = () => resolve(r.result)
+          })
+          db.close()
+          const keys = all.find((v) => (v as { sign?: unknown }).sign) as {
+            sign: CryptoKeyPair
+            seal: CryptoKeyPair
+          }
+          const readable = await Promise.all(
+            [keys.sign, keys.seal].map((k) =>
+              crypto.subtle.exportKey('pkcs8', k.privateKey).then(
+                () => true,
+                () => false
+              )
             )
           )
-          if (websocket) await shot(again.page, 'list-two-light')
-          await again.page.getByRole('button', { name: 'Open billing-worker' }).click()
-          await again.page.getByRole('button', { name: 'Shell' }).click()
-          await sees(again.page, '$')
-          await typeLine(again.page, 'echo "host $((6*7))"')
-          await sees(again.page, 'host 42')
-          assert.deepEqual(again.problems, [])
-          // Nobody but the app's own site and the relay was ever contacted.
-          const allowed = [w.site.origin + '/', w.url, w.url.replace('http', 'ws')]
-          assert.deepEqual(
-            again.requests.filter((r) => !allowed.some((a) => r.startsWith(a))),
-            []
-          )
-          assert.ok(again.requests.every((r) => !r.includes('#') && !r.includes('?')))
-        }
+          const cached: string[] = []
+          for (const name of await caches.keys())
+            for (const request of await (await caches.open(name)).keys())
+              cached.push(new URL(request.url).pathname)
+          return {
+            readable,
+            stored: JSON.stringify(all) + JSON.stringify({ ...localStorage }) + document.cookie,
+            cached
+          }
+        })
+      const found = await inside()
+      assert.deepEqual(found.readable, [false, false])
+      assert.ok(
+        !found.stored.includes(secret) &&
+          !found.stored.includes('checkout-api') &&
+          !found.stored.includes(a.target.workspace)
       )
-  }
-)
+      assert.ok(
+        found.cached.length > 5 &&
+          found.cached.every(
+            (p) => p === '/' || /^\/(app|style|part|icon)[-.]/.test(p) || p === '/config.json'
+          )
+      )
+      await first.page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+      // What a phone stored before direct addresses existed still opens, and is rewritten once.
+      const record = (old: boolean) =>
+        first.page.evaluate(async (old) => {
+          const db = await new Promise<IDBDatabase>((resolve) => {
+            const r = indexedDB.open('nodia')
+            r.onsuccess = () => resolve(r.result)
+          })
+          const store = db.transaction('records', 'readwrite').objectStore('records')
+          const stored = await new Promise<Record<string, unknown>>((resolve) => {
+            const r = store.get('paired')
+            r.onsuccess = () => resolve(r.result)
+          })
+          const { v: _v, ...rest } = stored
+          if (old) store.put({ ...rest, relay: 'https://relay.example/' }, 'paired')
+          db.close()
+          return Object.keys(stored).sort()
+        }, old)
+      assert.deepEqual(await record(true), ['name', 'network', 'owner', 'pairedAt', 'v'])
+      await first.page.reload()
+      await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      assert.deepEqual(await record(false), ['name', 'network', 'owner', 'pairedAt', 'v'])
+      // A stranger's invitation for this same app, opened by mistake, changes nothing by itself.
+      const stranger = await actor()
+      await first.page.goto(
+        invitationLink(w.site.origin, {
+          v: 1,
+          meet: w.url,
+          mailbox: await mailboxForSecret(secret),
+          owner: stranger.me.key,
+          secret,
+          expiresAt: Date.now() + 60_000
+        })
+      )
+      await first.page.reload()
+      await first.page.goto(w.site.origin)
+      await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      await first.context.close()
 
-test(
-  'losing one workspace leaves the open one untouched, and unanswered input is never repeated',
-  { skip },
-  async (t) => {
-    const w = await world(t, { hosts: ['checkout-api', 'billing-worker'] })
-    const [a, b] = w.hosts
-    const { page } = await w.phone()
-    // Every row also names an address of its own, where something that proves no key turns the phone
-    // away. That is not the workspace speaking, so opening goes on to the relay.
-    const other = await impostor(t)
-    other.say.hello = 'revoked'
-    await w.pair(page, async (r) => {
-      const s = await w.snapshot(r, w.hosts, { change: (row) => ({ ...row, direct: [other.url] }) })
-      for (const host of w.hosts) await deliver(host.guest, host.target, s)
-      return s
-    })
-    await page.getByRole('button', { name: 'Open billing-worker' }).click()
-    await page.getByRole('button', { name: 'Shell' }).click()
-    await sees(page, '$')
-    await typeLine(page, 'stty -echo; for i in $(seq 1 60); do echo "tick $i;"; sleep 0.03; done')
-    await sees(page, 'tick 5;')
-    await w.run(a, 'stop')
-    await sees(page, 'tick 60;')
-    const ticks = await page.locator('.xterm-rows').innerText()
-    assert.ok(!ticks.includes('no longer available'))
-    await shot(page, 'terminal-light')
+      // No network at all: the app itself and the dated list still open.
+      w.site.offline(true)
+      await w.relay().close()
+      const dark = await w.phone(true)
+      await dark.page.goto(w.site.origin)
+      await dark.page.getByRole('heading', { name: 'Nothing answered' }).waitFor()
+      await dark.page.getByText(/This list is from/).waitFor()
+      await dark.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      // Nothing offers to open it. Its row leads to what is known about it instead.
+      await says(dark.page, 'checkout-api', unreachable)
+      assert.equal(await dark.page.getByRole('button', { name: 'Open checkout-api' }).count(), 0)
+      await dark.page.getByRole('button', { name: 'About checkout-api' }).waitFor()
+      await shot(dark.page, 'list-offline-one-dark')
+    }
+  )
 
-    // The runtime receives the keys, but its confirmation never gets back to the phone.
-    await typeLine(page, 'clear; n=0')
-    await page.evaluate(() => {
-      const send = WebSocket.prototype.send
-      // Everything the page sends from now on is lost on the way, as when a phone enters a tunnel.
-      WebSocket.prototype.send = function (this: WebSocket, data: never) {
-        if (this.readyState === 1 && (window as { tunnel?: boolean }).tunnel) return
-        return send.call(this, data)
-      }
-      ;(window as { tunnel?: boolean }).tunnel = true
-    })
-    await typeLine(page, 'n=$((n+1)); echo "ran $n;"')
-    await w.restartRelay()
-    await page.evaluate(() => ((window as { tunnel?: boolean }).tunnel = false))
-    await page.getByText('Your last input may not have arrived').waitFor()
-    await shot(page, 'terminal-uncertain-light')
-    await eventually(async () => (await page.locator('.status').getAttribute('hidden')) !== null)
-    await typeLine(page, 'echo "total $n;"')
-    await sees(page, 'total 0;')
-    void b
-  }
-)
+  test(
+    'stale, forked and foreign directories never replace a good one, and the list explains itself',
+    { skip },
+    async (t) => {
+      const w = await world(t)
+      const [a] = w.hosts
+      const { page } = await w.phone()
+      await w.pair(page, async () => w.snapshot(5))
+      // A runtime that is behind.
+      await deliver(
+        a.guest,
+        a.target,
+        await w.snapshot(4, w.hosts, { change: (r) => ({ ...r, label: 'old-name' }) })
+      )
+      const refresh = () => page.getByRole('button', { name: 'Refresh' }).click()
+      await upToDate(page)
+      assert.equal(await page.getByText('old-name').count(), 0)
+      // A second truth for a revision the phone already has.
+      await w.run(a, 'stop')
+      await a.guest.run(`rm "$HOME/.nodia-runtime/${a.target.workspace}/directory.json"`)
+      await deliver(
+        a.guest,
+        a.target,
+        await w.snapshot(6, w.hosts, { change: (r) => ({ ...r, label: 'six' }) })
+      )
+      await eventually(async () => {
+        await refresh().catch(() => {})
+        return page.getByRole('heading', { name: 'six' }).count()
+      })
+      await w.run(a, 'stop')
+      await a.guest.run(`rm "$HOME/.nodia-runtime/${a.target.workspace}/directory.json"`)
+      await deliver(
+        a.guest,
+        a.target,
+        await w.snapshot(7, w.hosts, {
+          scopes: ['inventory'],
+          change: (r) => ({ ...r, label: 'read-only' })
+        })
+      )
+      await eventually(async () => {
+        await refresh().catch(() => {})
+        return page.getByRole('heading', { name: 'read-only' }).count()
+      })
+      await explains(page, 'read-only', 'This phone can see the list only.')
+      assert.equal(await page.getByRole('button', { name: /^Open/ }).count(), 0)
+    }
+  )
 
-test(
-  'pairing scrubs the secret, keeps keys that cannot be read, and survives a restart',
-  { skip },
-  async (t) => {
+  test('hostile terminal output stays inside the terminal', { skip }, async (t) => {
     const w = await world(t)
     const [a] = w.hosts
-    const first = await w.phone()
-    const { secret } = await w.pair(first.page, async (r) => {
-      const s = await w.snapshot(r)
+    const { page, context, problems } = await w.phone()
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: w.site.origin })
+    await w.pair(page, async (r) => {
+      const s = await w.snapshot(r, w.hosts, {
+        change: (row) => ({ ...row, label: '<img src=x onerror=alert(1)>' })
+      })
       await deliver(a.guest, a.target, s)
       return s
     })
-    assert.equal(first.page.url(), w.site.origin + '/')
-    await first.page.goBack().catch(() => {})
-    assert.ok(!first.page.url().includes('#'))
-    await first.page.goto(w.site.origin)
-    const inside = () =>
-      first.page.evaluate(async () => {
-        const db = await new Promise<IDBDatabase>((resolve) => {
-          const r = indexedDB.open('nodia')
-          r.onsuccess = () => resolve(r.result)
-        })
-        const all = await new Promise<unknown[]>((resolve) => {
-          const r = db.transaction('records').objectStore('records').getAll()
-          r.onsuccess = () => resolve(r.result)
-        })
-        db.close()
-        const keys = all.find((v) => (v as { sign?: unknown }).sign) as {
-          sign: CryptoKeyPair
-          seal: CryptoKeyPair
-        }
-        const readable = await Promise.all(
-          [keys.sign, keys.seal].map((k) =>
-            crypto.subtle.exportKey('pkcs8', k.privateKey).then(
-              () => true,
-              () => false
-            )
-          )
-        )
-        const cached: string[] = []
-        for (const name of await caches.keys())
-          for (const request of await (await caches.open(name)).keys())
-            cached.push(new URL(request.url).pathname)
-        return {
-          readable,
-          stored: JSON.stringify(all) + JSON.stringify({ ...localStorage }) + document.cookie,
-          cached
-        }
-      })
-    const found = await inside()
-    assert.deepEqual(found.readable, [false, false])
-    assert.ok(
-      !found.stored.includes(secret) &&
-        !found.stored.includes('checkout-api') &&
-        !found.stored.includes(a.target.workspace)
+    await page.evaluate(() => navigator.clipboard.writeText('mine'))
+    await page.getByRole('button', { name: /^Open/ }).click()
+    await page.getByRole('button', { name: 'Shell' }).click()
+    await sees(page, '$')
+    await typeLine(
+      page,
+      `printf '\\033]52;c;ZXZpbA==\\007\\033]0;Renamed\\007\\033]8;;https://evil.example\\033\\\\link\\033]8;;\\033\\\\ <b>bold</b> <script>alert(2)</script> done\\n'`
     )
-    assert.ok(
-      found.cached.length > 5 &&
-        found.cached.every(
-          (p) => p === '/' || /^\/(app|style|part|icon)[-.]/.test(p) || p === '/config.json'
-        )
-    )
-    await first.page.waitForFunction(() => navigator.serviceWorker.controller !== null)
-    // What a phone stored before direct addresses existed still opens, and is rewritten once.
-    const record = (old: boolean) =>
-      first.page.evaluate(async (old) => {
-        const db = await new Promise<IDBDatabase>((resolve) => {
-          const r = indexedDB.open('nodia')
-          r.onsuccess = () => resolve(r.result)
-        })
-        const store = db.transaction('records', 'readwrite').objectStore('records')
-        const stored = await new Promise<Record<string, unknown>>((resolve) => {
-          const r = store.get('paired')
-          r.onsuccess = () => resolve(r.result)
-        })
-        const { v: _v, ...rest } = stored
-        if (old) store.put({ ...rest, relay: 'https://relay.example/' }, 'paired')
-        db.close()
-        return Object.keys(stored).sort()
-      }, old)
-    assert.deepEqual(await record(true), ['name', 'network', 'owner', 'pairedAt', 'v'])
-    await first.page.reload()
-    await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
-    assert.deepEqual(await record(false), ['name', 'network', 'owner', 'pairedAt', 'v'])
-    // A stranger's invitation for this same app, opened by mistake, changes nothing by itself.
-    const stranger = await actor()
-    await first.page.goto(
-      invitationLink(w.site.origin, {
-        v: 1,
-        meet: w.url,
-        mailbox: await mailboxForSecret(secret),
-        owner: stranger.me.key,
-        secret,
-        expiresAt: Date.now() + 60_000
-      })
-    )
-    await first.page.reload()
-    await first.page.goto(w.site.origin)
-    await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
-    await first.context.close()
-
-    // No network at all: the app itself and the dated list still open.
-    w.site.offline(true)
-    await w.relay().close()
-    const dark = await w.phone(true)
-    await dark.page.goto(w.site.origin)
-    await dark.page.getByText(/Nothing answered\. This list is from/).waitFor()
-    await dark.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
-    assert.equal(
-      await dark.page.getByRole('button', { name: 'Open checkout-api' }).isDisabled(),
-      true
-    )
-    await shot(dark.page, 'list-offline-dark')
-  }
-)
-
-test(
-  'stale, forked and foreign directories never replace a good one, and the list explains itself',
-  { skip },
-  async (t) => {
-    const w = await world(t)
-    const [a] = w.hosts
-    const { page } = await w.phone()
-    await w.pair(page, async () => w.snapshot(5))
-    // A runtime that is behind.
-    await deliver(
-      a.guest,
-      a.target,
-      await w.snapshot(4, w.hosts, { change: (r) => ({ ...r, label: 'old-name' }) })
-    )
-    const refresh = () => page.getByRole('button', { name: 'Refresh' }).click()
-    await page.getByText('Up to date').waitFor()
-    assert.equal(await page.getByText('old-name').count(), 0)
-    // A second truth for a revision the phone already has.
-    await w.run(a, 'stop')
-    await a.guest.run(`rm "$HOME/.nodia-runtime/${a.target.workspace}/directory.json"`)
-    await deliver(
-      a.guest,
-      a.target,
-      await w.snapshot(6, w.hosts, { change: (r) => ({ ...r, label: 'six' }) })
-    )
-    await eventually(async () => {
-      await refresh().catch(() => {})
-      return page.getByRole('heading', { name: 'six' }).count()
-    })
-    await w.run(a, 'stop')
-    await a.guest.run(`rm "$HOME/.nodia-runtime/${a.target.workspace}/directory.json"`)
-    await deliver(
-      a.guest,
-      a.target,
-      await w.snapshot(7, w.hosts, {
-        scopes: ['inventory'],
-        change: (r) => ({ ...r, label: 'read-only' })
-      })
-    )
-    await eventually(async () => {
-      await refresh().catch(() => {})
-      return page.getByRole('heading', { name: 'read-only' }).count()
-    })
-    await page.getByText('This phone can see the list only.').waitFor()
-    assert.equal(await page.getByRole('button', { name: /^Open/ }).count(), 0)
-  }
-)
-
-test('hostile terminal output stays inside the terminal', { skip }, async (t) => {
-  const w = await world(t)
-  const [a] = w.hosts
-  const { page, context, problems } = await w.phone()
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: w.site.origin })
-  await w.pair(page, async (r) => {
-    const s = await w.snapshot(r, w.hosts, {
-      change: (row) => ({ ...row, label: '<img src=x onerror=alert(1)>' })
-    })
-    await deliver(a.guest, a.target, s)
-    return s
+    await sees(page, /<b>bold<\/b> <script>alert\(2\)<\/script> done/)
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'mine')
+    assert.equal(await page.title(), 'Nodia')
+    assert.equal(await page.locator('.screen a, .screen b, .screen script, #app img').count(), 0)
+    assert.deepEqual(problems, [])
   })
-  await page.evaluate(() => navigator.clipboard.writeText('mine'))
-  await page.getByRole('button', { name: /^Open/ }).click()
-  await page.getByRole('button', { name: 'Shell' }).click()
-  await sees(page, '$')
-  await typeLine(
-    page,
-    `printf '\\033]52;c;ZXZpbA==\\007\\033]0;Renamed\\007\\033]8;;https://evil.example\\033\\\\link\\033]8;;\\033\\\\ <b>bold</b> <script>alert(2)</script> done\\n'`
-  )
-  await sees(page, /<b>bold<\/b> <script>alert\(2\)<\/script> done/)
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'mine')
-  assert.equal(await page.title(), 'Nodia')
-  assert.equal(await page.locator('.screen a, .screen b, .screen script, .bar img').count(), 0)
-  assert.deepEqual(problems, [])
-})
 
-test(
-  'a paused workspace starts only after a confirmation, once, even across a reload',
-  { skip },
-  async (t) => {
-    const w = await world(t)
-    const [a] = w.hosts
-    const service = await actor()
-    const calls: string[] = []
-    const operations = new Map<string, OperationView>()
-    let state: OperationView['state'] = 'pending'
-    const link = await connectRelay({
-      url: w.url,
-      identity: service.me,
-      ticket: await (async () => (await w.net.routes(service.me.key, 'authority'))[0].ticket)(),
-      incoming: (pipe) =>
-        void accept<'authority'>(pipe, service.me, () => ({
-          welcome: { software: 'test' },
-          callers: () => ['inventory', 'wake'],
-          handlers: {
-            status: (target) => {
-              calls.push('status')
-              return {
-                ...target,
-                observed: { value: 'paused', source: 'provider', at: Date.now() },
-                canWake: true,
-                hourlyUsd: 0.333,
-                maxLeaseMs: 4 * 3_600_000
+  test(
+    'a paused workspace starts only after a confirmation, once, even across a reload',
+    { skip },
+    async (t) => {
+      const w = await world(t)
+      const [a] = w.hosts
+      const service = await actor()
+      const calls: string[] = []
+      const operations = new Map<string, OperationView>()
+      let state: OperationView['state'] = 'pending'
+      const link = await connectRelay({
+        url: w.url,
+        identity: service.me,
+        ticket: await (async () => (await w.net.routes(service.me.key, 'authority'))[0].ticket)(),
+        incoming: (pipe) =>
+          void accept<'authority'>(pipe, service.me, () => ({
+            welcome: { software: 'test' },
+            callers: () => ['inventory', 'wake'],
+            handlers: {
+              status: (target) => {
+                calls.push('status')
+                return {
+                  ...target,
+                  observed: { value: 'paused', source: 'provider', at: Date.now() },
+                  canWake: true,
+                  hourlyUsd: 0.333,
+                  maxLeaseMs: 4 * 3_600_000
+                }
+              },
+              wake: ({ operation, consent: _consent, ...target }) => {
+                calls.push('wake ' + operation)
+                const view: OperationView = {
+                  operation,
+                  ...target,
+                  state,
+                  mayBeBilling: true,
+                  deadline: Date.now() + 900_000,
+                  updatedAt: Date.now()
+                }
+                operations.set(operation, view)
+                return view
+              },
+              operation: ({ operation }) => {
+                calls.push('operation ' + operation)
+                return { ...operations.get(operation)!, state }
               }
-            },
-            wake: ({ operation, consent: _consent, ...target }) => {
-              calls.push('wake ' + operation)
-              const view: OperationView = {
-                operation,
-                ...target,
-                state,
-                mayBeBilling: true,
-                deadline: Date.now() + 900_000,
-                updatedAt: Date.now()
-              }
-              operations.set(operation, view)
-              return view
-            },
-            operation: ({ operation }) => {
-              calls.push('operation ' + operation)
-              return { ...operations.get(operation)!, state }
             }
-          }
-        })).catch(() => {})
-    })
-    t.after(() => link.close())
-    const authority = {
-      key: service.me.key,
-      seal: service.seal,
-      bindings: [] as Payloads['authority']['bindings']
-    }
-    const sleeping = (revision: number) =>
-      w.snapshot(revision, w.hosts, {
-        scopes: ['inventory', 'attach', 'wake'],
-        authority,
-        change: (r) => ({
-          ...r,
-          observed: { ...r.observed, value: 'paused' },
-          capabilities: { ...r.capabilities, wake: true }
-        })
+          })).catch(() => {})
       })
-    const { page } = await w.phone()
-    await w.pair(page, sleeping)
-    await page.getByText("Can't reach it right now").waitFor()
-    for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Refresh' }).click()
-    await page.reload()
-    await page.getByRole('button', { name: 'Start checkout-api' }).click()
-    await page.getByText('$0.333 an hour while it runs').waitFor()
-    await shot(page, 'start-confirm-light')
-    assert.deepEqual(
-      calls.filter((c) => c.startsWith('wake')),
-      []
+      t.after(() => link.close())
+      const authority = {
+        key: service.me.key,
+        seal: service.seal,
+        bindings: [] as Payloads['authority']['bindings']
+      }
+      const sleeping = (revision: number) =>
+        w.snapshot(revision, w.hosts, {
+          scopes: ['inventory', 'attach', 'wake'],
+          authority,
+          change: (r) => ({
+            ...r,
+            observed: { ...r.observed, value: 'paused' },
+            capabilities: { ...r.capabilities, wake: true }
+          })
+        })
+      const { page } = await w.phone()
+      await w.pair(page, sleeping)
+      await says(page, 'checkout-api', unreachable)
+      for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Refresh' }).click()
+      await page.reload()
+      // A row that cannot be opened leads to what can be done about it.
+      const start = async () => {
+        await page.getByRole('button', { name: 'About checkout-api' }).click()
+        await page.getByText("Can't reach it right now").waitFor()
+        await page.getByRole('button', { name: 'Start checkout-api' }).click()
+      }
+      await start()
+      await page.getByText('$0.333 an hour while it runs').waitFor()
+      await shot(page, 'start-confirm-light')
+      assert.deepEqual(
+        calls.filter((c) => c.startsWith('wake')),
+        []
+      )
+      await page.getByRole('button', { name: 'Start and pay for it' }).click()
+      await page.getByText('This may still be costing money.').waitFor()
+      await shot(page, 'start-pending-light')
+      await page.reload()
+      await start()
+      await page.getByText('Starting…').waitFor()
+      assert.equal(calls.filter((c) => c.startsWith('wake')).length, 1)
+      // The service says it is ready before the workspace answers this phone. Open has to wait.
+      state = 'attach_ready'
+      await page.getByText('Ready.').waitFor()
+      await new Promise((resolve) => setTimeout(resolve, 2500))
+      assert.equal(await page.getByRole('button', { name: 'Open' }).count(), 0)
+      await deliver(a.guest, a.target, await sleeping(1))
+      await page.getByRole('button', { name: 'Open' }).click()
+      await page.getByText('Nothing is running here yet.').waitFor()
+      await shot(page, 'start-opened-light')
+      assert.equal(calls.filter((c) => c.startsWith('wake')).length, 1)
+      void hex(random(1))
+    }
+  )
+
+  test('a real owner and a real phone: typed code, then the workspace', { skip }, async (t) => {
+    const site = await serveApp({ relay: null })
+    t.after(site.close)
+    const relay = await startRelay({ origins: [site.origin] })
+    t.after(() => relay.close())
+    const url = `http://127.0.0.1:${relay.port}/`
+    site.config.relay = url
+    const pc = computer(url, site.origin + '/')
+    t.after(() => pc.close())
+    await pc.up('storefront', 'one')
+    const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+    const profile = join(scratch(), 'profile')
+    t.after(() => sweep(join(profile, '..')))
+    const { page, context } = await openPhone(profile)
+    t.after(() => context.close())
+    await page.goto(site.origin)
+    await page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
+    await shot(page, 'welcome-code-light')
+    await page.getByRole('button', { name: 'Enter a code instead' }).click()
+    await page.getByLabel('Code').fill(invited.code!.toLowerCase().replace('-', ' '))
+    await shot(page, 'code-light')
+    await page.getByRole('button', { name: 'Connect' }).click()
+    await page.waitForFunction(() =>
+      /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
     )
-    await page.getByRole('button', { name: 'Start and pay for it' }).click()
-    await page.getByText('This may still be costing money.').waitFor()
-    await shot(page, 'start-pending-light')
-    await page.reload()
-    await page.getByRole('button', { name: 'Start checkout-api' }).click()
-    await page.getByText('Starting…').waitFor()
-    assert.equal(calls.filter((c) => c.startsWith('wake')).length, 1)
-    // The service says it is ready before the workspace answers this phone. Open has to wait.
-    state = 'attach_ready'
-    await page.getByText('Ready.').waitFor()
-    await new Promise((resolve) => setTimeout(resolve, 2500))
-    assert.equal(await page.getByRole('button', { name: 'Open' }).count(), 0)
-    await deliver(a.guest, a.target, await sleeping(1))
-    await page.getByRole('button', { name: 'Open' }).click()
-    await page.getByText('Nothing is running here yet.').waitFor()
-    await shot(page, 'workspace-light')
-    assert.equal(calls.filter((c) => c.startsWith('wake')).length, 1)
-    void hex(random(1))
-  }
-)
+    await shot(page, 'digits-light')
+    const digits = (await page.textContent('.digits'))!.replace(' ', '')
+    const status = await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })
+    assert.equal(status.candidate?.verification, digits)
+    await pc.rpc({
+      method: 'access.pair.approve',
+      invitation: invited.invitation,
+      verification: digits,
+      scopes: ['inventory', 'attach'],
+      acceptShellAccess: true
+    })
+    await page.getByRole('heading', { name: 'storefront' }).waitFor()
+    await page.getByRole('button', { name: 'Open storefront' }).click()
+    await page.getByRole('button', { name: 'Shell' }).click()
+    await sees(page, '$')
+    await typeLine(page, 'cat a && pwd')
+    await sees(page, /hi\s/)
+    // Removed on the computer: the open terminal ends and says why.
+    const [{ device }] = await pc.rpc({ method: 'access.devices.list' })
+    await pc.rpc({ method: 'access.devices.revoke', device })
+    // The relay turns the phone away before any workspace has proven its key, so the app can only say
+    // what that suggests. It keeps what it has stored, and says how to connect again.
+    await page.getByText(/refused this phone/).waitFor()
+    await page.getByRole('button', { name: 'Connect again' }).waitFor()
+    await shot(page, 'revoked-light')
 
-test('a real owner and a real phone: typed code, then the workspace', { skip }, async (t) => {
-  const site = await serveApp({ relay: null })
-  t.after(site.close)
-  const relay = await startRelay({ origins: [site.origin] })
-  t.after(() => relay.close())
-  const url = `http://127.0.0.1:${relay.port}/`
-  site.config.relay = url
-  const pc = computer(url, site.origin + '/')
-  t.after(() => pc.close())
-  await pc.up('storefront', 'one')
-  const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
-  const profile = join(scratch(), 'profile')
-  t.after(() => sweep(join(profile, '..')))
-  const { page, context } = await openPhone(profile)
-  t.after(() => context.close())
-  await page.goto(site.origin)
-  await page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
-  await shot(page, 'welcome-light')
-  await page.getByRole('button', { name: 'Enter a code instead' }).click()
-  await page.getByLabel('Code').fill(invited.code!.toLowerCase().replace('-', ' '))
-  await shot(page, 'code-light')
-  await page.getByRole('button', { name: 'Connect' }).click()
-  await page.waitForFunction(() =>
-    /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
-  )
-  await shot(page, 'digits-light')
-  const digits = (await page.textContent('.digits'))!.replace(' ', '')
-  const status = await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })
-  assert.equal(status.candidate?.verification, digits)
-  await pc.rpc({
-    method: 'access.pair.approve',
-    invitation: invited.invitation,
-    verification: digits,
-    scopes: ['inventory', 'attach'],
-    acceptShellAccess: true
+    // Connecting again asks with keys the owner has never seen. The old ones stay refused for weeks.
+    await page.getByRole('button', { name: 'Connect again' }).click()
+    const again = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+    await page.getByRole('button', { name: 'Enter a code instead' }).click()
+    await page.getByLabel('Code').fill(again.code!)
+    await page.getByRole('button', { name: 'Connect' }).click()
+    await page.waitForFunction(() =>
+      /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
+    )
+    const shown = (await page.textContent('.digits'))!.replace(' ', '')
+    const waiting = await pc.rpc({ method: 'access.pair.status', invitation: again.invitation })
+    assert.equal(waiting.candidate?.verification, shown)
+    // Nothing is approved yet, so what is stored is still the old pairing, whole. Another tab opens it.
+    const other = await context.newPage()
+    await other.goto(site.origin)
+    await other.getByRole('heading', { name: 'storefront' }).waitFor()
+    await other.close()
+    const approved = await pc.rpc({
+      method: 'access.pair.approve',
+      invitation: again.invitation,
+      verification: shown,
+      scopes: ['inventory', 'attach'],
+      acceptShellAccess: true
+    })
+    assert.notEqual(approved.device, device)
+    await page.getByRole('heading', { name: 'storefront' }).waitFor()
+    // The workspace lets the new keys in once it has stored the list that names them.
+    await eventually(
+      async () => (await pc.rpc({ method: 'access.list' })).replication.pending === 0
+    )
+    // The shell from before is the one thing running there, so opening leads straight back into it.
+    await page.getByRole('button', { name: 'Open storefront' }).click()
+    await sees(page, /hi\s/)
+    await typeLine(page, 'echo "again $((6*7))"')
+    await sees(page, 'again 42')
   })
-  await page.getByRole('heading', { name: 'storefront' }).waitFor()
-  await page.getByRole('button', { name: 'Open storefront' }).click()
-  await page.getByRole('button', { name: 'Shell' }).click()
-  await sees(page, '$')
-  await typeLine(page, 'cat a && pwd')
-  await sees(page, /hi\s/)
-  // Removed on the computer: the open terminal ends and says why.
-  const [{ device }] = await pc.rpc({ method: 'access.devices.list' })
-  await pc.rpc({ method: 'access.devices.revoke', device })
-  // The relay turns the phone away before any workspace has proven its key, so the app can only say
-  // what that suggests. It keeps what it has stored, and says how to connect again.
-  await page.getByText(/refused this phone/).waitFor()
-  await page.getByRole('button', { name: 'Connect again' }).waitFor()
-  await shot(page, 'revoked-light')
-
-  // Connecting again asks with keys the owner has never seen. The old ones stay refused for weeks.
-  await page.getByRole('button', { name: 'Connect again' }).click()
-  const again = await pc.rpc({ method: 'access.pair.start', include: 'all' })
-  await page.getByRole('button', { name: 'Enter a code instead' }).click()
-  await page.getByLabel('Code').fill(again.code!)
-  await page.getByRole('button', { name: 'Connect' }).click()
-  await page.waitForFunction(() =>
-    /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
-  )
-  const shown = (await page.textContent('.digits'))!.replace(' ', '')
-  const waiting = await pc.rpc({ method: 'access.pair.status', invitation: again.invitation })
-  assert.equal(waiting.candidate?.verification, shown)
-  // Nothing is approved yet, so what is stored is still the old pairing, whole. Another tab opens it.
-  const other = await context.newPage()
-  await other.goto(site.origin)
-  await other.getByRole('heading', { name: 'storefront' }).waitFor()
-  await other.close()
-  const approved = await pc.rpc({
-    method: 'access.pair.approve',
-    invitation: again.invitation,
-    verification: shown,
-    scopes: ['inventory', 'attach'],
-    acceptShellAccess: true
-  })
-  assert.notEqual(approved.device, device)
-  await page.getByRole('heading', { name: 'storefront' }).waitFor()
-  // The workspace lets the new keys in once it has stored the list that names them.
-  await eventually(async () => (await pc.rpc({ method: 'access.list' })).replication.pending === 0)
-  await page.getByRole('button', { name: 'Open storefront' }).click()
-  await page.getByRole('button', { name: 'Shell', exact: true }).click()
-  await sees(page, '$')
-  await typeLine(page, 'echo "again $((6*7))"')
-  await sees(page, 'again 42')
 })
 
 // Direct addresses ---------------------------------------------------------------------------------
@@ -791,7 +931,16 @@ async function directWorld(t: TestContext, labels: string[]) {
   async function create(label: string, slowMs?: number) {
     const home = scratch()
     t.after(() => sweep(home))
-    const guest = localGuest(home, { PS1: '$ ' })
+    // In place of the real program: it reports what the test wrote down for it, as the real one
+    // does through the hooks it is given, and then waits for its person.
+    mkdirSync(join(home, 'bin'))
+    writeFileSync(
+      join(home, 'bin', 'claude'),
+      '#!/bin/sh\nnode "$HOME"/.nodia-runtime/*/runtime.cjs hook "$(cat "$HOME/agent-says")"\necho "Ready."\nexec cat\n',
+      { mode: 0o755 }
+    )
+    writeFileSync(join(home, 'agent-says'), 'idle')
+    const guest = localGuest(home, { PS1: '$ ', PATH: `${join(home, 'bin')}:${process.env.PATH}` })
     const target = targetOf(hosts.length + 1)
     const port = await freePort()
     let url = `http://127.0.0.1:${port}/`
@@ -844,6 +993,8 @@ async function directWorld(t: TestContext, labels: string[]) {
       rerouted?: boolean
       change?: (row: Row) => Row
       also?: Actor[]
+      // A list with no workspace in it.
+      none?: boolean
     } = {}
   ) {
     const issuedAt = Date.now()
@@ -864,7 +1015,9 @@ async function directWorld(t: TestContext, labels: string[]) {
         })
       ),
       ...(extra.rows ?? [])
-    ].map(extra.change ?? ((row) => row))
+    ]
+      .filter(() => !extra.none)
+      .map(extra.change ?? ((row) => row))
     const members = extra.removed || !device ? [] : [device, ...(extra.also ?? [])]
     const audience: Parameters<typeof createSnapshot>[2] = []
     for (const member of members)
@@ -938,10 +1091,10 @@ async function directWorld(t: TestContext, labels: string[]) {
   }
   // A workspace's own server cannot hold the pairing mailbox yet. Until it can, the two meet at a
   // server that exists for these few seconds only.
-  async function pair(page: Page, first: () => Promise<Snapshot>) {
+  async function pair(page: Page, first: () => Promise<Snapshot>, asked?: () => Promise<void>) {
     const meet = await startRelay({ origins: [site.origin] })
     try {
-      const at = { app: site.origin, meet: `http://127.0.0.1:${meet.port}/`, net }
+      const at = { app: site.origin, meet: `http://127.0.0.1:${meet.port}/`, net, asked }
       return await pairAt(page, at, (paired) => {
         device = paired
         return first()
@@ -977,7 +1130,6 @@ async function silence(t: TestContext) {
   })
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
 }
-const line = (page: Page, label: string) => page.locator('li', { hasText: label }).innerText()
 const ws = (url: string) => url.replace('http', 'ws')
 const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const refresh = (page: Page) => page.getByRole('button', { name: 'Refresh' }).click()
@@ -987,10 +1139,11 @@ describe('without a relay', { concurrency: 4 }, () => {
   // The two that take longest come first, so that the others fit beside them.
   test('hiding the app or leaving the list ends every check at once', { skip }, async (t) => {
     const w = await directWorld(t, [])
-    // Two dozen workspaces that take a connection and say nothing for a second, then drop it.
+    // Six dozen workspaces that take a connection and say nothing for a second, then drop it. Some
+    // five screens of rows, so that most of them are only ever scrolled past.
     const asked: { row: number; at: number }[] = []
     const rows: Row[] = []
-    for (let row = 0; row < 24; row++) {
+    for (let row = 0; row < 72; row++) {
       const server = createServer((socket) => {
         asked.push({ row, at: Date.now() })
         socket.on('error', () => {})
@@ -1026,12 +1179,12 @@ describe('without a relay', { concurrency: 4 }, () => {
     }
     await scrollThrough()
     // The rows at the bottom are on screen now. They are asked before those that were scrolled past:
-    // in the order of scrolling, all eleven in the middle would come before the last one.
-    const last = await eventually(() => asked.find((ask) => ask.row === 23))
+    // in the order of scrolling, all thirty in the middle would come before the last one.
+    const last = await eventually(() => asked.find((ask) => ask.row === 71))
     const middle = new Set(
-      asked.filter((ask) => ask.row > 7 && ask.row < 19 && ask.at < last.at).map((ask) => ask.row)
+      asked.filter((ask) => ask.row > 19 && ask.row < 50 && ask.at < last.at).map((ask) => ask.row)
     )
-    assert.ok(middle.size < 11, `${middle.size} rows in the middle were asked first`)
+    assert.ok(middle.size < 15, `${middle.size} rows in the middle were asked first`)
 
     await page.getByRole('button', { name: 'Settings' }).click()
     // Coming back to the app does not start anything either while another screen is showing.
@@ -1084,9 +1237,8 @@ describe('without a relay', { concurrency: 4 }, () => {
       // The server they met at is closed. From here on only the two workspaces listen anywhere.
       const again = await w.phone()
       await again.page.goto(w.site.origin)
-      for (const { label } of w.hosts)
-        await eventually(async () => /Online/.test(await line(again.page, label)))
-      await again.page.getByText('Up to date').waitFor()
+      for (const { label } of w.hosts) await says(again.page, label, online)
+      await upToDate(again.page)
       await shotBoth(again.page, 'list-direct')
 
       // New answers change the rows that are there. The focus stays, and so does what a finger is on.
@@ -1107,7 +1259,7 @@ describe('without a relay', { concurrency: 4 }, () => {
       type Kept = { open: HTMLElement; row: HTMLElement; said: (string | null)[] }
       await again.page.waitForFunction(() => {
         const said = (window as unknown as { kept: Kept }).kept.said.join()
-        return said.includes('Checking') && said.endsWith('Online')
+        return said.includes('Checking') && /Online|sessions?$/.test(said)
       })
       assert.deepEqual(
         await again.page.evaluate(() => {
@@ -1190,14 +1342,12 @@ describe('without a relay', { concurrency: 4 }, () => {
       await eventually(() => askedAt)
       assert.ok(shownAt - askedAt < 4000, `shown ${shownAt - askedAt} ms after asking`)
       assert.ok(held.some((socket) => !socket.destroyed))
-      await eventually(async () =>
-        /Can't reach it right now/.test(await line(again.page, 'checkout'))
-      )
-      await eventually(async () => /Online/.test(await line(again.page, 'reports')))
+      await says(again.page, 'checkout-api', unreachable)
+      await explains(again.page, 'checkout-api', "Can't reach it right now")
+      await says(again.page, 'reports', online)
       // Nodia cannot know whether Tailscale is running. It only says what to check.
-      await eventually(async () =>
-        /Check that Tailscale is on/.test(await line(again.page, 'build'))
-      )
+      await says(again.page, 'build-box', unreachable)
+      await explains(again.page, 'build-box', /Check that Tailscale is on/)
       await shotBoth(again.page, 'list-partial', true)
 
       await again.page.getByRole('button', { name: 'Open reports' }).click()
@@ -1205,11 +1355,11 @@ describe('without a relay', { concurrency: 4 }, () => {
       await sees(again.page, '$')
       await typeLine(again.page, 'echo "new $((6*7))"')
       await sees(again.page, 'new 42')
-      for (let i = 0; i < 2; i++) await again.page.getByRole('button', { name: 'Back' }).click()
+      // Nothing else runs there, so back leads to the list.
+      await again.page.getByRole('button', { name: 'Back' }).click()
       // Waiting for the silent one ends too, and it is the only row that waited.
-      await eventually(async () =>
-        /Can't reach it right now/.test(await line(again.page, 'billing'))
-      )
+      await says(again.page, 'billing-worker', unreachable)
+      await explains(again.page, 'billing-worker', "Can't reach it right now")
       assert.deepEqual(again.problems, [])
     }
   )
@@ -1236,6 +1386,7 @@ describe('without a relay', { concurrency: 4 }, () => {
         return one
       })
       const before = w.reader()
+      await aged(page)
       // Another stranger has taken the only address of the second workspace.
       await w.stop(b)
       const squatter = await impostor(t, Number(new URL(b.url).port))
@@ -1247,9 +1398,9 @@ describe('without a relay', { concurrency: 4 }, () => {
       await refresh(page)
       await page.getByRole('heading', { name: 'reports' }).waitFor()
       // One address that works is enough for the first workspace.
-      await eventually(async () => /Online/.test(await line(page, 'checkout-api')))
+      await says(page, 'checkout-api', online)
       await settle(400)
-      assert.match(await line(page, 'checkout-api'), /Online/)
+      assert.match(await row(page, 'checkout-api').innerText(), online)
 
       // The stranger hands out another list under the number of the one the phone has. Both carry
       // the owner's signature, so neither can be believed, and the app says so until that stops.
@@ -1266,7 +1417,8 @@ describe('without a relay', { concurrency: 4 }, () => {
       let greeted = stranger.seen.greeted
       await refresh(page)
       await eventually(() => stranger.seen.greeted > greeted)
-      await eventually(async () => /refused this phone/.test(await line(page, 'billing-worker')))
+      await says(page, 'billing-worker', /Refused/)
+      await explains(page, 'billing-worker', /refused this phone/)
       await settle(400)
       assert.equal(await page.getByText('This phone was removed').count(), 0)
       assert.equal(await page.getByText('This phone may have been removed').count(), 0)
@@ -1369,6 +1521,7 @@ describe('without a relay', { concurrency: 4 }, () => {
         for (const host of w.hosts) await deliver(host.guest, host.target, one)
         return w.snapshot(2, { rerouted: true, home: stranger.url })
       })
+      await aged(page)
       await page.getByRole('button', { name: 'Open checkout-api' }).click()
       await page.getByRole('button', { name: 'Shell' }).click()
       await sees(page, '$')
@@ -1382,11 +1535,13 @@ describe('without a relay', { concurrency: 4 }, () => {
         .waitFor()
       await page.locator('.status').getByRole('button', { name: 'Connect again' }).waitFor()
       await shotBoth(page, 'terminal-refused')
-      for (let i = 0; i < 2; i++) await page.getByRole('button', { name: 'Back' }).click()
+      await page.getByRole('button', { name: 'Back' }).click()
       await refresh(page)
       await page.getByText('This phone may have been removed').waitFor()
-      for (const { label } of w.hosts)
-        await eventually(async () => /refused this phone/.test(await line(page, label)))
+      for (const { label } of w.hosts) {
+        await says(page, label, /Refused/)
+        await explains(page, label, /refused this phone/)
+      }
       await shotBoth(page, 'list-refused', true)
       // Nobody has proven it, so nothing is thrown away. A stranger who fakes this costs a sentence.
       await page.reload()
@@ -1471,6 +1626,453 @@ describe('without a relay', { concurrency: 4 }, () => {
       await page.getByRole('button', { name: 'Open checkout-api' }).click()
       await page.getByText('Nothing is running here yet.').waitFor()
       assert.ok(relay.seen.connections > 0)
+    }
+  )
+  test(
+    'one tap anywhere on a row leads into the only running session, and back leads to the list',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api'])
+      const [a] = w.hosts
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      // Nothing runs there yet, so the first visit offers what to start.
+      await page.getByRole('button', { name: 'Open checkout-api' }).click()
+      await page.getByRole('button', { name: 'Shell' }).click()
+      await sees(page, '$')
+      await typeLine(page, 'echo "kept $((6*7))"')
+      await sees(page, 'kept 42')
+      await page.getByRole('button', { name: 'Back' }).click()
+      await says(page, 'checkout-api', /1 session/)
+
+      // The picture at the left, and the empty space between the name and the menu: not the text.
+      for (const at of [0.06, 0.7]) {
+        const box = (await row(page, 'checkout-api').boundingBox())!
+        await page.touchscreen.tap(box.x + box.width * at, box.y + box.height / 2)
+        // Straight into the shell that was left running, with what it had on screen.
+        await sees(page, 'kept 42')
+        assert.equal(await page.getByRole('button', { name: 'Shell' }).count(), 0)
+        await page.getByRole('button', { name: 'Back' }).click()
+        await page.getByRole('heading', { name: 'Workspaces' }).waitFor()
+        // Whoever cannot see the list is put back on the row they came from.
+        assert.equal(
+          await page.evaluate(() => document.activeElement?.ariaLabel),
+          'Open checkout-api'
+        )
+      }
+    }
+  )
+
+  test(
+    'an option is still set after a restart, and a damaged one falls back without taking the others',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api'])
+      const [a] = w.hosts
+      const first = await w.phone()
+      await w.pair(first.page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      const settings = async (page: Page) => {
+        await page.getByRole('button', { name: 'Settings' }).click()
+        return {
+          theme: await page
+            .getByRole('radiogroup', { name: 'Theme' })
+            .getByRole('radio', { checked: true })
+            .evaluate((e) => e.parentElement!.textContent),
+          size: await page
+            .getByRole('group', { name: 'Terminal text size' })
+            .locator('output')
+            .textContent(),
+          applied: await page.evaluate(() => document.documentElement.dataset.theme ?? 'system')
+        }
+      }
+      assert.deepEqual(await settings(first.page), {
+        theme: 'System',
+        size: '13',
+        applied: 'system'
+      })
+      await first.page.getByRole('radio', { name: 'Dark', exact: true }).check()
+      await first.page.getByRole('button', { name: 'Larger text' }).click()
+      await first.page.getByRole('button', { name: 'Larger text' }).click()
+      // The first grid is full, so one key makes room for another.
+      const keys = first.page.getByRole('group', { name: 'Keys in the first grid' })
+      await keys.getByRole('button', { name: 'Alt' }).click()
+      await keys.getByRole('button', { name: '^C' }).click()
+      // Closed as soon as it is written down, as when somebody puts the phone away.
+      await eventually(() =>
+        first.page.evaluate(async () => {
+          const db = await new Promise<IDBDatabase>((resolve) => {
+            const r = indexedDB.open('nodia')
+            r.onsuccess = () => resolve(r.result)
+          })
+          const kept = await new Promise<{ textSize: number; keys: string[] }>((resolve) => {
+            const r = db.transaction('records').objectStore('records').get('options')
+            r.onsuccess = () => resolve(r.result)
+          })
+          db.close()
+          return kept?.textSize === 15 && kept.keys.includes('^c')
+        })
+      )
+      await first.context.close()
+
+      const again = await w.phone()
+      await again.page.goto(w.site.origin)
+      await again.page.getByRole('heading', { name: 'Workspaces' }).waitFor()
+      assert.deepEqual(await settings(again.page), { theme: 'Dark', size: '15', applied: 'dark' })
+      // The key that was chosen is one tap away in a terminal, and the one it replaced is a hold away.
+      await again.page.getByRole('button', { name: 'Back' }).click()
+      await again.page.getByRole('button', { name: 'Open checkout-api' }).click()
+      await again.page.getByRole('button', { name: 'Shell' }).click()
+      await sees(again.page, '$')
+      await again.page.getByRole('button', { name: 'Interrupt, control C' }).waitFor()
+      assert.equal(await again.page.getByRole('button', { name: 'Alt' }).isVisible(), false)
+      assert.equal(
+        await again.page.evaluate(
+          () => getComputedStyle(document.querySelector('.xterm-rows')!).fontSize
+        ),
+        '15px'
+      )
+      await again.page.getByRole('button', { name: 'Back' }).click()
+
+      // Somebody, or a later version, left values there that this version does not know.
+      const store = (value: unknown) =>
+        again.page.evaluate(async (value) => {
+          const db = await new Promise<IDBDatabase>((resolve) => {
+            const r = indexedDB.open('nodia')
+            r.onsuccess = () => resolve(r.result)
+          })
+          await new Promise((resolve) => {
+            const r = db
+              .transaction('records', 'readwrite')
+              .objectStore('records')
+              .put(value, 'options')
+            r.onsuccess = resolve
+          })
+          db.close()
+        }, value)
+      await store({ v: 1, theme: 'sepia', textSize: 15, keys: 'all of them', sort: 7 })
+      await again.page.reload()
+      await again.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      assert.deepEqual(await settings(again.page), {
+        theme: 'System',
+        size: '15',
+        applied: 'system'
+      })
+      await store('not a record at all')
+      await again.page.reload()
+      await again.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+      assert.deepEqual(await settings(again.page), {
+        theme: 'System',
+        size: '13',
+        applied: 'system'
+      })
+      assert.deepEqual(again.problems, [])
+    }
+  )
+
+  test('a finger selects text in the terminal and copies it', { skip }, async (t) => {
+    const w = await directWorld(t, ['checkout-api'])
+    const [a] = w.hosts
+    const { page, context } = await w.phone()
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: w.site.origin })
+    await w.pair(page, async () => {
+      const one = await w.snapshot(1)
+      await deliver(a.guest, a.target, one)
+      return one
+    })
+    await page.evaluate(() => navigator.clipboard.writeText('before'))
+    await page.getByRole('button', { name: 'Open checkout-api' }).click()
+    await page.getByRole('button', { name: 'Shell' }).click()
+    await sees(page, '$')
+    await typeLine(page, 'clear; echo "token-$((6*7))-abc and the rest"')
+    await sees(page, 'token-42-abc')
+    // Where two words of the output are on the glass.
+    const at = (word: string) =>
+      page.evaluate((word) => {
+        const texts = document.createTreeWalker(
+          document.querySelector('.xterm-rows')!,
+          NodeFilter.SHOW_TEXT
+        )
+        for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+          const start = node.textContent!.indexOf(word)
+          if (start < 0) continue
+          const range = document.createRange()
+          range.setStart(node, start)
+          range.setEnd(node, start + word.length)
+          const { left, right, top, height } = range.getBoundingClientRect()
+          return { x: (left + right) / 2, y: top + height / 2, end: right - 2 }
+        }
+        throw new Error('Not on screen')
+      }, word)
+    const from = await at('token-42-abc')
+    // The finger ends on the last letter of the line.
+    const last = await at('rest')
+    const to = { x: last.end, y: last.y }
+    const touch = await context.newCDPSession(page)
+    const finger = (type: string, points: { x: number; y: number }[]) =>
+      touch.send('Input.dispatchTouchEvent', {
+        type: type as 'touchStart',
+        touchPoints: points.map(({ x, y }, id) => ({ x, y, id }))
+      })
+    // A finger that rests takes the word under it. Nothing is copied by that alone.
+    const copy = page.getByRole('button', { name: 'Copy' })
+    await finger('touchStart', [from])
+    await copy.waitFor()
+    await finger('touchEnd', [])
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'before')
+    await copy.click()
+    await eventually(
+      async () => (await page.evaluate(() => navigator.clipboard.readText())) === 'token-42-abc'
+    )
+    await copy.waitFor({ state: 'hidden' })
+    // Resting and then moving takes everything up to where the finger went.
+    await finger('touchStart', [from])
+    await copy.waitFor()
+    await finger('touchMove', [to])
+    await finger('touchEnd', [])
+    await copy.click()
+    await eventually(
+      async () =>
+        (await page.evaluate(() => navigator.clipboard.readText())) === 'token-42-abc and the rest'
+    )
+    // A finger that moves at once scrolls, as before, and selects nothing.
+    await finger('touchStart', [from])
+    await finger('touchMove', [{ x: from.x, y: from.y + 60 }])
+    await finger('touchEnd', [])
+    await settle(600)
+    assert.equal(await copy.isVisible(), false)
+    // Two fingers moving apart make the text larger, and select nothing either.
+    const size = () =>
+      page.evaluate(() =>
+        parseFloat(getComputedStyle(document.querySelector('.xterm-rows')!).fontSize)
+      )
+    assert.equal(await size(), 13)
+    await finger('touchStart', [from, { x: from.x + 40, y: from.y }])
+    await finger('touchMove', [from, { x: from.x + 60, y: from.y }])
+    await finger('touchEnd', [])
+    await eventually(async () => (await size()) === 20)
+    await settle(600)
+    assert.equal(await copy.isVisible(), false)
+  })
+
+  test(
+    'every screen names its controls, leaves room for a finger, can be read and takes the focus, in both themes',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api', 'billing-worker', 'storefront', 'reports'])
+      const [working, waiting, idle, down] = w.hosts
+      writeFileSync(join(working.home, 'agent-says'), 'active')
+      // Something that lists a workspace as present and then lets nobody through to it.
+      const dud = await impostor(t)
+      const ghost = await actor()
+      dud.say.peers = [ghost.me.key]
+      dud.say.open = 'unavailable'
+      const base = {
+        origin: 'cli' as const,
+        observed: {
+          value: 'running' as const,
+          source: 'registry' as const,
+          at: Date.now() - 7_200_000
+        },
+        capabilities: { attach: true, wake: false, idle: 'none' as const }
+      }
+      const rows: Row[] = [
+        {
+          ...targetOf(8),
+          ...base,
+          label: 'build-box',
+          provider: 'ssh',
+          node: (await actor()).me.key,
+          direct: ['https://build-box.tail0a1b2c.ts.net/']
+        },
+        { ...targetOf(9), ...base, label: 'notes', provider: 'docker' },
+        {
+          ...targetOf(10),
+          ...base,
+          label: 'ghost',
+          provider: 'luxor',
+          node: ghost.me.key,
+          direct: [dud.url]
+        }
+      ]
+      const { page } = await w.phone()
+      await page.goto(w.site.origin)
+      await page.getByText(/camera app/).waitFor()
+      await shotBoth(page, 'welcome')
+      await page.getByRole('button', { name: 'Scan the code' }).click()
+      await page.getByRole('alert').waitFor()
+      await shotBoth(page, 'welcome-problem')
+      await w.pair(
+        page,
+        async () => {
+          await shotBoth(page, 'pairing-digits')
+          const one = await w.snapshot(1, { rows })
+          for (const host of w.hosts) await deliver(host.guest, host.target, one)
+          return one
+        },
+        () => shotBoth(page, 'pairing-asked')
+      )
+      await w.stop(down)
+      // The same screen at the narrowest width, lying down, and with text twice the size.
+      const everySize = async (name: string) => {
+        await shotBoth(page, name)
+        for (const [suffix, width, height, text] of [
+          ['-320', 320, 700, ''],
+          ['-landscape', 844, 390, ''],
+          ['-large', 390, 844, '200%'],
+          ['-320-large', 320, 700, '200%']
+        ] as const) {
+          await page.setViewportSize({ width, height })
+          await page.evaluate((text) => (document.documentElement.style.fontSize = text), text)
+          await settle(150)
+          await shotBoth(page, name + suffix)
+        }
+        await page.setViewportSize({ width: 390, height: 844 })
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''))
+        await settle(150)
+        // For people who asked their phone for more contrast, or for its own few colours.
+        await page.emulateMedia({ contrast: 'more' })
+        await shotBoth(page, name + '-contrast')
+        await page.emulateMedia({ contrast: 'no-preference', forcedColors: 'active' })
+        await shot(page, name + '-forced-colors')
+        await page.emulateMedia({ forcedColors: 'none' })
+      }
+      const sheet = page.getByRole('dialog')
+      const close = async () => {
+        await page.keyboard.press('Escape')
+        await sheet.waitFor({ state: 'detached' })
+      }
+      const startIn = async (label: string, kind: string) => {
+        await says(page, label, online)
+        await page.getByRole('button', { name: 'Start something new' }).click()
+        await sheet.getByRole('radio', { name: new RegExp(label) }).check()
+        return sheet.getByRole('button', { name: kind })
+      }
+
+      // An agent at work, an agent that waits, two shells, and three that cannot be reached.
+      // What moves does so briefly, and not at all for somebody who asked for that.
+      const moving = () =>
+        page.evaluate(() =>
+          document.getAnimations().map((a) => Number(a.effect?.getComputedTiming().duration))
+        )
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      await startIn('checkout-api', 'Claude')
+      assert.deepEqual(await moving(), [])
+      await close()
+      await page.emulateMedia({ reducedMotion: 'no-preference' })
+      const claude = await startIn('checkout-api', 'Claude')
+      const lasting = await moving()
+      assert.ok(lasting.length > 0 && lasting.every((ms) => ms < 200), lasting.join())
+      await shotBoth(page, 'sheet-start')
+      await claude.click()
+      await sees(page, 'Ready.')
+      await page.getByRole('button', { name: 'Back' }).click()
+      await (await startIn('billing-worker', 'Claude')).click()
+      await sees(page, 'Ready.')
+      await page.getByRole('button', { name: 'Back' }).click()
+
+      await page.getByRole('button', { name: 'Open storefront' }).click()
+      await page.getByText('Nothing is running here yet.').waitFor()
+      await shotBoth(page, 'workspace-empty')
+      await page.getByRole('button', { name: 'Shell' }).click()
+      await sees(page, '$')
+      await typeLine(
+        page,
+        'printf "%s\\n" "On branch main" "nothing to commit, working tree clean"; ls /'
+      )
+      await sees(page, 'working tree clean')
+      await everySize('terminal')
+      await page.getByRole('button', { name: 'Shift' }).click()
+      await page.getByRole('button', { name: 'More', exact: true }).click()
+      await shotBoth(page, 'sheet-terminal')
+      await sheet.getByRole('button', { name: 'More keys' }).click()
+      await page.getByRole('button', { name: 'Interrupt, control C' }).waitFor()
+      await shotBoth(page, 'terminal-more-keys')
+      await page.getByRole('button', { name: /^Keyboard/ }).click()
+      await page.getByRole('button', { name: 'Shift' }).click()
+      await page.getByRole('button', { name: /^1 session/ }).click()
+      await sheet.getByRole('button', { name: /Open now/ }).waitFor()
+      await shotBoth(page, 'sheet-sessions')
+      await sheet.getByRole('button', { name: 'Shell', exact: true }).click()
+      await page.getByRole('button', { name: /^2 sessions/ }).waitFor()
+      await sees(page, '$')
+      await typeLine(page, 'exit')
+      await page.getByText(/Finished with code/).waitFor()
+      await shotBoth(page, 'terminal-finished')
+      await page.getByRole('button', { name: 'Back' }).click()
+      await page.getByRole('heading', { name: 'Running' }).waitFor()
+      await shotBoth(page, 'workspace')
+      await page.getByRole('button', { name: 'Back' }).click()
+
+      await says(page, 'checkout-api', /1 session/)
+      await says(page, 'reports', unreachable)
+      await says(page, 'build-box', unreachable)
+      const pin = await about(page, 'storefront')
+      await shotBoth(page, 'sheet-row')
+      await pin.getByRole('button', { name: 'Pin to the top' }).click()
+      await close()
+      for (const group of ['Pinned', 'Needs input', 'Working', 'Not reachable'])
+        await page.getByRole('button', { name: new RegExp('^' + group) }).waitFor()
+      await everySize('list')
+      const why = await about(page, 'build-box')
+      await why.getByText(/Check that Tailscale is on/).waitFor()
+      await shotBoth(page, 'sheet-row-unreachable')
+      await why.getByRole('button', { name: 'Connection details' }).click()
+      await sheet.getByText('Tailscale', { exact: true }).waitFor()
+      await shotBoth(page, 'sheet-connection')
+      await close()
+      await page.getByRole('button', { name: 'Search' }).click()
+      await page.getByRole('searchbox').fill('check')
+      await shotBoth(page, 'list-search')
+      await page.getByRole('searchbox').fill('nothing like it')
+      await shotBoth(page, 'list-search-none')
+      await page.getByRole('button', { name: 'Close search' }).click()
+      await page.getByRole('button', { name: /^Not reachable/ }).click()
+      await shotBoth(page, 'list-folded')
+      await page.getByRole('button', { name: /^Not reachable/ }).click()
+      await page.getByRole('button', { name: 'More', exact: true }).click()
+      await shotBoth(page, 'sheet-list')
+      await close()
+
+      // It answers where it is asked whether it is there, and nothing comes of opening it.
+      await page.getByRole('button', { name: 'Open ghost' }).click()
+      await page.getByRole('button', { name: 'Try again' }).waitFor()
+      await shotBoth(page, 'workspace-error')
+      await page.getByRole('button', { name: 'Back' }).click()
+
+      await page.getByRole('button', { name: 'Settings' }).click()
+      await shotBoth(page, 'settings', true)
+      await page.setViewportSize({ width: 320, height: 700 })
+      await page.evaluate(() => (document.documentElement.style.fontSize = '200%'))
+      await shotBoth(page, 'settings-320-large', true)
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''))
+      await page.getByRole('button', { name: 'Check for an update' }).click()
+      await page.getByText('This is the newest version.').waitFor()
+      await page.getByRole('button', { name: 'Disconnect this phone…' }).click()
+      await shotBoth(page, 'sheet-disconnect')
+      await sheet.getByRole('button', { name: 'Keep it' }).click()
+      await page.getByRole('button', { name: 'Back' }).click()
+
+      for (const host of [working, waiting, idle]) await w.stop(host)
+      await refresh(page)
+      await page.getByRole('heading', { name: 'Nothing answered' }).waitFor()
+      await shotBoth(page, 'list-offline')
+      // Connected again, to a computer that has made no workspace yet.
+      await w.pair(
+        page,
+        () => w.snapshot(2, { none: true }),
+        () => shotBoth(page, 'pairing-asked-again')
+      )
+      await page.getByRole('heading', { name: 'No workspaces yet' }).waitFor()
+      await shotBoth(page, 'list-empty')
     }
   )
 })
