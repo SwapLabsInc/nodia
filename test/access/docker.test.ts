@@ -1,136 +1,128 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import {
-  appendFileSync,
-  chmodSync,
-  copyFileSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync
-} from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { after, before, describe, test, type TestContext } from 'node:test'
+import {
+  engine,
+  imageOf,
+  leavesForeign,
+  local,
+  reservesPort,
+  scenario,
+  service,
+  serving,
+  stage,
+  up,
+  type Stage
+} from './container-host'
 import { eventually, Phone } from './guest'
 import { computer, pairPhone } from './owner-computer'
 import { actor } from './network'
 
-// Set NODIA_TEST_DOCKER to the command that reaches an engine, such as "docker" or "sudo -n docker".
-const engine = process.env.NODIA_TEST_DOCKER?.split(' ')
-const skip = engine ? false : 'Set NODIA_TEST_DOCKER to run against a real engine'
-const docker = (...args: string[]) =>
-  execFileSync(engine![0], [...engine!.slice(1), ...args], { encoding: 'utf8' }).trim()
+await serving(() => import('../../src/workspaces/service'))
 
-test(
-  'a phone keeps working in a real container after the computer that made it is gone',
-  { skip },
-  async (t) => {
-    const pc = computer()
-    // Undone in reverse, so that what a step needs is still there when it is undone.
+const skip = engine ? false : 'Set NODIA_TEST_DOCKER to run against a real engine'
+
+describe('Docker on this computer', { concurrency: true, skip }, () => {
+  let world: Stage
+  before(async () => {
+    world = await stage()
+  })
+  after(() => world.close())
+  // Undone in reverse, so that what a step needs is still there when it is undone.
+  function here(t: TestContext) {
+    const pc = computer(world.relay)
     const undo: (() => unknown)[] = [() => pc.close()]
     t.after(async () => {
       for (const step of undo.reverse()) await step()
     })
-    const tls = join(pc.root, 'tls')
-    mkdirSync(tls)
-    const subnet = docker(
-      'network',
-      'inspect',
-      'bridge',
-      '--format',
-      '{{(index .IPAM.Config 0).Gateway}}'
-    ).replace(/\d+$/, '')
-    const names = Array.from({ length: 40 }, (_, i) => `IP:${subnet}${i + 2}`).join()
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-x509',
-        '-newkey',
-        'ec',
-        '-pkeyopt',
-        'ec_paramgen_curve:prime256v1',
-        '-nodes',
-        '-days',
-        '2',
-        '-subj',
-        '/CN=nodia-test',
-        '-addext',
-        'subjectAltName=' + names,
-        '-keyout',
-        'key.pem',
-        '-out',
-        'cert.pem'
-      ],
-      { cwd: tls, stdio: 'ignore' }
-    )
-    copyFileSync(process.env.NODIA_TEST_RELAY!, join(tls, 'relay.cjs'))
-    // Ends TLS in front of the relay, as an operator's proxy would.
-    writeFileSync(
-      join(tls, 'front.cjs'),
-      `const { createServer } = require('node:tls'), { connect } = require('node:net'), { readFileSync } = require('node:fs')
-createServer({ key: readFileSync('/relay/key.pem'), cert: readFileSync('/relay/cert.pem') }, (a) => {
-  const b = connect(8790, '127.0.0.1')
-  a.pipe(b).pipe(a)
-  a.on('error', () => b.destroy())
-  b.on('error', () => a.destroy())
-}).listen(8443)\n`
-    )
-    // The test's own image: Node, Git and trust for the certificate above. Removed at the end.
-    const image = 'nodia-access-test:' + process.pid
-    writeFileSync(
-      join(tls, 'Dockerfile'),
-      'FROM node:24-bookworm-slim\nRUN apt-get update -qq && apt-get install -qqy --no-install-recommends git >/dev/null\nCOPY . /relay\nENV NODE_EXTRA_CA_CERTS=/relay/cert.pem\nWORKDIR /workspace\n'
-    )
-    docker('build', '-q', '-t', image, tls)
-    undo.push(() => spawnSync(engine![0], [...engine!.slice(1), 'image', 'rm', '-f', image]))
-    const relay = docker(
-      'run',
-      '-d',
-      '--init',
+    Object.assign(pc.env, world.env)
+    return { ...local(pc), undo }
+  }
+
+  test('runs a workspace in a container', async (t) => {
+    await scenario(here(t), world)
+  })
+
+  test('reserves one loopback port that stays the same', async (t) => {
+    await reservesPort(here(t), world)
+  })
+
+  test('never touches a container that says it is another workspace', async (t) => {
+    await leavesForeign(here(t), world)
+  })
+
+  test('keeps a container from before ports were reserved working', async (t) => {
+    const { pc, docker, undo } = here(t)
+    const workspaceId = 'ws-' + randomBytes(12).toString('hex')
+    // Made by hand, as `nodia up` made it at commit a0fb2d6.
+    const container = docker(
+      'create',
       '--label',
-      'io.swaplabs.nodia.test=relay',
-      image,
-      'sh',
+      'io.swaplabs.nodia.workspace=' + workspaceId,
+      '--name',
+      'nodia-' + workspaceId,
+      '--init',
+      '--workdir',
+      '/workspace',
+      '--entrypoint',
+      '/bin/sh',
+      world.image,
       '-c',
-      'node /relay/front.cjs & exec node /relay/relay.cjs --url https://$(hostname -i):8443/ --origin https://app.example'
+      'while :; do sleep 3600; done'
     )
-    undo.push(() => spawnSync(engine![0], [...engine!.slice(1), 'rm', '-f', relay]))
-    const url = `https://${docker('inspect', relay, '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')}:8443/`
+    undo.push(() => spawnSync(engine![0], [...engine!.slice(1), 'rm', '-f', container]))
+    docker('start', container)
+    const registry = join(pc.home, '.nodia', 'workspaces')
+    mkdirSync(registry, { recursive: true, mode: 0o700 })
+    writeFileSync(
+      join(registry, 'old.json'),
+      JSON.stringify({
+        version: 1,
+        name: 'old',
+        workspaceId,
+        project: pc.project('old'),
+        createdAt: 1_790_000_000_000,
+        state: 'running',
+        target: {
+          provider: 'docker',
+          socket: docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'),
+          container
+        }
+      }),
+      { mode: 0o600 }
+    )
+    const ran = await pc.nodia(['run', '--name', 'old', '--', 'pwd; exit 3'])
+    assert.deepEqual([ran.stdout, ran.code], ['/workspace\n', 3])
+    // It has no port, which is not the same as having a wrong one.
+    assert.equal(service(pc, 'accessPort', 'old', workspaceId), undefined)
+    assert.equal(service(pc, 'hostCommand', 'old', workspaceId, 'echo $HOME'), pc.home)
+    for (const [command, state] of [
+      ['pause', 'paused'],
+      ['resume', 'running']
+    ]) {
+      assert.equal((await pc.nodia([command, '--name', 'old'])).code, 0)
+      assert.equal(docker('inspect', '--format', '{{.State.Status}}', container), state)
+    }
+    assert.equal((await pc.nodia(['destroy', '--name', 'old', '--confirm'])).code, 0)
+    assert.equal(docker('ps', '-aq', '--filter', 'id=' + container), '')
+  })
 
-    const shim = join(pc.root, 'bin', 'docker')
-    writeFileSync(shim, `#!/bin/sh\nexec ${process.env.NODIA_TEST_DOCKER} "$@"\n`)
-    chmodSync(shim, 0o755)
-
-    const cwd = pc.project('shop')
-    writeFileSync(join(cwd, 'nodia.yaml'), `version: 1\nworkspace:\n  image: ${image}\n`)
+  test('a phone keeps working in a real container after the computer that made it is gone', async (t) => {
+    const place = here(t)
+    const { pc, docker, undo } = place
     // The runner holds output back until the end, which is no help when a step hangs.
     const step = (name: string) =>
       appendFileSync(
         process.env.NODIA_TEST_LOG ?? '/dev/null',
         `${name} at ${Math.round(performance.now() / 1000)} s\n`
       )
-    const env = {
-      NODIA_RELAY_URL: url,
-      NODIA_APP_URL: 'https://app.example/',
-      NODE_EXTRA_CA_CERTS: join(tls, 'cert.pem'),
-      DOCKER_HOST: 'unix:///var/run/docker.sock'
-    }
-    Object.assign(pc.env, env)
-    const up = await pc.nodia(['up', '--name', 'shop', '--trust', '--json'], { cwd })
+    const { container } = await up(place, 'shop', imageOf(world))
     undo.push(() => pc.nodia(['destroy', '--name', 'shop', '--confirm']))
-    assert.equal(up.code, 0, up.stderr)
-    const { workspaceId } = JSON.parse(up.stdout)
-    const label = `label=io.swaplabs.nodia.workspace=${workspaceId}`
-    const container = docker('ps', '-q', '--no-trunc', '--filter', label)
-    assert.match(container, /^[a-f0-9]{64}$/)
 
     step('container created')
-    // This test process plays the phone, so it needs to trust the same certificate.
-    const { setDefaultCACertificates, getCACertificates } = await import('node:tls')
-    setDefaultCACertificates([
-      ...getCACertificates('default'),
-      readFileSync(join(tls, 'cert.pem'), 'utf8')
-    ])
     const phone = await actor()
     const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
     const digits = Promise.withResolvers<string>()
@@ -168,7 +160,8 @@ createServer({ key: readFileSync('/relay/key.pem'), cert: readFileSync('/relay/c
       const p = new Phone(phone)
       undo.push(() => p.close())
       return eventually(
-        () => p.connect({ url, ticket: paired.view.routes[0].ticket }, row.node!, target),
+        () =>
+          p.connect({ url: world.relay, ticket: paired.view.routes[0].ticket }, row.node!, target),
         40_000
       )
     }
@@ -193,10 +186,9 @@ createServer({ key: readFileSync('/relay/key.pem'), cert: readFileSync('/relay/c
     second.close()
 
     step('back after a freeze')
-    // A restart ends every program. That is reported as cut off, and nothing pretends to continue it.
-    docker('stop', '-t', '1', container)
-    await pc.nodia(['resume', '--name', 'shop'])
-    await pc.rpc({ method: 'access.sync' })
+    // A restart ends every program. That is reported as cut off, and nothing pretends to continue
+    // it. The container starts its runtime by itself, so nothing here asks Nodia to.
+    docker('restart', '-t', '1', container)
     const third = await open()
     step('back after a restart')
     const after = await third.channel.call('terminal.list', {})
@@ -214,5 +206,5 @@ createServer({ key: readFileSync('/relay/key.pem'), cert: readFileSync('/relay/c
       'for p in /proc/[0-9]*; do c=$(tr "\\0" " " < $p/cmdline 2>/dev/null); case "$c" in *runtime.cjs*daemon*) case "$c" in node*|/usr*) grep VmRSS $p/status; cat $p/stat | cut -d" " -f14,15;; esac;; esac; done'
     )
     t.diagnostic('daemon in the container: ' + usage.replace(/\s+/g, ' '))
-  }
-)
+  })
+})
