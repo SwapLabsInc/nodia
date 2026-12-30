@@ -172,12 +172,12 @@ export class Network {
     const id = url + ' ' + ticket?.body
     let link = this.links.get(id)
     if (!link) {
-      link = connectRelay({ url, identity: this.device.me, ticket })
-      this.links.set(id, link)
-      link.then(
-        (l) => (l.onclose = () => this.links.delete(id)),
-        () => this.links.delete(id)
-      )
+      const made = connectRelay({ url, identity: this.device.me, ticket })
+      link = made
+      this.links.set(id, made)
+      // An old one can end after the next has taken its place.
+      const over = () => void (this.links.get(id) === made && this.links.delete(id))
+      made.then((l) => (l.onclose = over), over)
     }
     return link
   }

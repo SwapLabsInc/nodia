@@ -18,7 +18,7 @@ import type { Replica } from './replica'
 import { software } from './store'
 import { askHost, viewed, type Terminals } from './terminals'
 
-type Attachment = { peer: LocalPeer; stream: number }
+type Attachment = { peer: LocalPeer; stream: number; life: string }
 type Target = { terminal: string; life: string }
 // A terminal whose chat this phone follows. Its host says when there is something to read.
 type Following = { peer: LocalPeer; life: string; hinted: number; timer?: NodeJS.Timeout }
@@ -78,8 +78,13 @@ export class Session {
     return callers.includes('attach') || callers.includes('owner')
   }
   detachAll() {
-    for (const { peer } of this.attachments.values()) peer.close()
+    const ended = [...this.attachments]
     this.attachments.clear()
+    for (const [terminal, { peer, life }] of ended) {
+      peer.close()
+      // A phone that stays connected must not go on showing it as live.
+      this.channel?.emit({ event: 'terminal.detached', terminal, life, reason: 'access' })
+    }
     for (const terminal of [...this.chats.keys()]) this.unfollow(terminal)
   }
   private unfollow(terminal: string) {
@@ -87,10 +92,6 @@ export class Session {
     this.chats.delete(terminal)
     clearTimeout(open?.timer)
     open?.peer.close()
-  }
-  private mayStill() {
-    if (!this.channel?.open) throw new AccessFault('unavailable')
-    if (!this.mayAttach()) throw new AccessFault('unauthorized')
   }
 
   accept(hello: Hello): Accepted<'runtime'> {
@@ -117,12 +118,16 @@ export class Session {
   private async reach({ terminal, life }: { terminal: string; life: string }) {
     const peer = await this.terminals.open(terminal, life)
     try {
-      this.mayStill()
+      this.still()
       return peer
     } catch (error) {
       peer.close()
       throw error
     }
+  }
+  private still() {
+    if (!this.channel?.open) throw new AccessFault('unavailable')
+    if (!this.mayAttach()) throw new AccessFault('unauthorized')
   }
   private async withHost<T>(
     target: { terminal: string; life: string },
@@ -142,7 +147,7 @@ export class Session {
     const reply = await peer.ask<Record<string, unknown>>({ do: what, p }, hostMs).catch(() => {
       throw new AccessFault('not_found', 'This terminal is no longer running')
     })
-    this.mayStill()
+    this.still()
     if (reply.error === undefined) return reply as T
     const code = faults.safeParse(reply.error)
     throw new AccessFault(
@@ -201,14 +206,15 @@ export class Session {
   // Whether a terminal that no host answers for has ended or was cut off.
   private async over({ terminal, life }: Target) {
     const all = await this.terminals.list()
-    this.mayStill()
+    this.still()
     return all.some((t) => t.terminal === terminal && t.life === life && t.state !== 'running')
   }
   private handlers(): Handlers<'runtime'> {
     const { replica, terminals, key } = this
     return {
       'directory.version': () => replica.version,
-      'directory.fetch': ({ have }) => {
+      // Counts as work, by being a promise: its reply can be a hundred thousand times its question.
+      'directory.fetch': async ({ have }) => {
         if (have && !newer(replica.version, have)) return {}
         // Devices only ever receive their own envelope.
         const isDevice = this.callers().includes('inventory')
@@ -219,13 +225,14 @@ export class Session {
         return replica.version
       },
       'terminal.list': async () => (await terminals.list()).map((info) => viewed(info, key)),
-      'terminal.create': async (input) => viewed(await terminals.create(input), key),
+      'terminal.create': async (input) =>
+        viewed(await terminals.create(input, () => this.still()), key),
       'terminal.attach': async ({ terminal, life, stream, cursor }) => {
         this.attachments.get(terminal)?.peer.close()
         const peer = await this.reach({ terminal, life })
         // It may have asked for the same one again meanwhile.
         this.attachments.get(terminal)?.peer.close()
-        const attachment = { peer, stream }
+        const attachment = { peer, stream, life }
         this.attachments.set(terminal, attachment)
         const live = () => this.attachments.get(terminal) === attachment
         peer.ondata = (at, bytes) => {

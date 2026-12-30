@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { connect, type Channel } from '../protocol/channel'
 import type { RelayLink } from '../protocol/relay-client'
 import type { Pipe } from '../protocol/pipe'
-import type { Params } from '../protocol/schema'
+import { AccessFault, type Params } from '../protocol/schema'
 import type { HostInfo } from './host'
 import type { LocalPeer } from '../local/peer'
 import type { Replica } from './replica'
@@ -72,7 +72,10 @@ export class ActivityReporter {
       if (this.watched.has(terminal)) continue
       const peer = await this.terminals.open(terminal).catch(() => undefined)
       if (!peer) continue
-      const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' })
+      const { info } = await peer.ask<{ info: HostInfo }>({ do: 'info' }).catch((error) => {
+        peer.close()
+        throw error
+      })
       const watched: Watched = {
         peer,
         info: { ...info, activity: 'unknown' },
@@ -95,6 +98,7 @@ export class ActivityReporter {
     if (!this.pending.size) return
     const key = this.replica.mine?.authority
     if (!key) return
+    if (this.channel?.open && this.channel.remote !== key) this.channel.close()
     if (!this.channel?.open) {
       // The authority is not at every address this runtime is registered at, and never at its own.
       let pipe: Pipe | undefined
@@ -110,11 +114,16 @@ export class ActivityReporter {
     for (const [terminal, report] of [...this.pending]) {
       this.sequence = Math.max(this.sequence + 1, Date.now())
       durable(join(this.dir, 'sequence'), String(this.sequence))
-      await this.channel.call('activity', {
-        ...this.replica.saved.target,
-        ...report,
-        sequence: this.sequence
-      })
+      try {
+        await this.channel.call('activity', {
+          ...this.replica.saved.target,
+          ...report,
+          sequence: this.sequence
+        })
+      } catch (error) {
+        // An authority that does not keep this workspace refuses its reports, and always will.
+        if (!(error instanceof AccessFault) || error.code === 'unavailable') throw error
+      }
       if (this.pending.get(terminal) === report) this.pending.delete(terminal)
     }
   }
