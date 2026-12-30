@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { test } from 'node:test'
+import { describe, test, type TestContext } from 'node:test'
 import { connect } from '../../src/access/protocol/channel'
 import { hex, random } from '../../src/access/protocol/bytes'
 import { connectRelay } from '../../src/access/protocol/relay-client'
@@ -54,7 +54,7 @@ process.stdin.on('data', (text) => {
 })
 `
 
-test('create, pair once, turn the computer off, idle, wake one, work, recover, come back', async (t) => {
+async function withRelay(t: TestContext) {
   const relay = await startRelay({ origins: ['https://app.example'] })
   t.after(() => relay.close())
   const url = `http://127.0.0.1:${relay.port}/`
@@ -401,9 +401,9 @@ cd "$HOME" && exec /bin/sh -c "$(printf %s "$last" | sed "1s#/workspace#$HOME#")
       Math.round((await inspect('checkout')).ranMs / 1000) +
       ' s'
   )
-})
+}
 
-test('no relay anywhere: pair through one machine, switch the computer off, open both, learn of a third', async (t) => {
+async function alone(t: TestContext) {
   const pc = computer(undefined, defaultApp)
   const cloud = await luxorCloud()
   const machines = await luxorMachines(pc, cloud)
@@ -510,4 +510,16 @@ test('no relay anywhere: pair through one machine, switch the computer off, open
   await pc.rpc({ method: 'access.devices.revoke', device: phone.me.key })
   assert.deepEqual(cloud.addresses(), [])
   assert.deepEqual(stateOf(pc).leaving ?? [], [])
+}
+
+// Each has its own computer, machines and provider, so neither waits for the other.
+describe('the whole way', { concurrency: true }, () => {
+  test(
+    'create, pair once, turn the computer off, idle, wake one, work, recover, come back',
+    withRelay
+  )
+  test(
+    'no relay anywhere: pair through one machine, switch the computer off, open both, learn of a third',
+    alone
+  )
 })

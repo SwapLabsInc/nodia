@@ -1036,6 +1036,63 @@ describe('without a relay', { concurrency: true }, () => {
     await eventually(() => !two.served().length && !runtimes(pc, 'two').length, 30_000)
   })
 
+  test('an address that cannot be taken away now is kept on a list, and off or reset take all of them', async (t) => {
+    const paired = async () => {
+      const made = await ready(t)
+      await pairWith(made.pc, await actor())
+      await settled(made.pc, 1)
+      return { ...made, port: made.ts.served()[0] }
+    }
+    const later = async () => {
+      const { pc, ts, workspaceId, port } = await paired()
+      // Its machine is away when the workspace is left out.
+      writeFileSync(join(pc.root, 'offline-one'), '')
+      assert.equal((await pc.nodia(['access', 'exclude', workspaceId])).code, 0)
+      assert.deepEqual(stateOf(pc).leaving, [{ kind: 'machine', host: 'one', port }])
+      assert.deepEqual(stateOf(pc).addresses ?? {}, {})
+      const status = (await pc.nodia(['access', 'status'])).stdout
+      assert.match(status, /1 address\(es\) of workspaces that left are still to be taken away/)
+      assert.doesNotMatch(status, new RegExp(String(port)))
+      assert.deepEqual(ts.served(), [port])
+      // Back again, and the next pass does it, whichever command that is.
+      rmSync(join(pc.root, 'offline-one'))
+      await pc.rpc({ method: 'access.sync' })
+      assert.deepEqual([ts.served(), stateOf(pc).leaving ?? []], [[], []])
+    }
+    const off = async () => {
+      const { pc, ts, workspaceId, port } = await paired()
+      // An authority runs somewhere else, and a relay is the only place to find it. There is none.
+      const key = (await actor()).me.key
+      const refused = await pc.nodia([
+        'access',
+        'authority',
+        'set',
+        `--key=${key}`,
+        `--seal=${key}`,
+        workspaceId
+      ])
+      assert.notEqual(refused.code, 0)
+      assert.match(refused.stderr, /reached through a relay/)
+      const { removed, pending } = await pc.rpc({ method: 'access.disable', confirm: true })
+      assert.deepEqual([removed, pending], [[workspaceId], []])
+      assert.deepEqual([ts.served(), runtimes(pc, 'one')], [[], []])
+      assert.equal(await listening(port), false)
+      const { enabled, devices, nodes, addresses } = stateOf(pc)
+      assert.deepEqual([enabled, devices, nodes, addresses ?? {}], [false, [], [], {}])
+    }
+    const reset = async (reachable: boolean) => {
+      const { pc, ts, port } = await paired()
+      if (!reachable) writeFileSync(join(pc.root, 'offline-one'), '')
+      const { stdout, code: exit } = await pc.nodia(['access', 'reset', '--confirm'])
+      assert.equal(exit, 0)
+      // What it could not take away it says, because after this nothing remembers it.
+      assert.equal(/1 address\(es\) could not be taken away/.test(stdout), !reachable, stdout)
+      assert.deepEqual(ts.served(), reachable ? [] : [port])
+      assert.equal(existsSync(join(pc.home, '.nodia', 'access', 'state.json')), false)
+    }
+    await Promise.all([later(), off(), reset(true), reset(false)])
+  })
+
   test('a pairing that loses its process half way is undone by the next command that syncs', async (t) => {
     const { pc, ts, workspaceId } = await ready(t)
     // The address is made, and the command that made it never comes back.
