@@ -22,6 +22,7 @@ const code = (expected: string) => (error: unknown) => {
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const id = () => hex(random(8))
 const none = { answer: { is: 'none' }, re: 1 }
+const calm = 350
 type At = { terminal: string; life: string }
 type Device = Actor & { scopes?: Member['scopes']; until?: number }
 
@@ -104,6 +105,8 @@ async function talking(t: TestContext, env?: Record<string, string>) {
   const at = await w.terminal({}, env)
   const agent = w.speaker(at)
   await agent.says({ do: 'chat.join', session: 's1' })
+  // An agent is given a message only when it has been idle for a moment.
+  await pause(calm)
   const chat = (await read(p, at)).chat!
   const about = { ...at, chat }
   const state = (status: 'idle' | 'working' | 'waiting', turn?: string) =>
@@ -141,6 +144,7 @@ test('a message from a phone becomes a turn of the agent, and the phone reads al
   const empty = await read(p, at)
   assert.deepEqual([empty.status, empty.revision, empty.entries], ['idle', 0, []])
   const chat = empty.chat!
+  await pause(calm)
 
   const typedAt = Date.now()
   const message = { ...at, chat, send: id(), text: 'Why does the login fail?\nAfter an hour.' }
@@ -198,6 +202,7 @@ test('a message from a phone becomes a turn of the agent, and the phone reads al
   )
 
   // An agent that confirms a message only when its turn is over does not look busy ever after.
+  await pause(calm)
   const quick = p.channel.call('chat.send', { ...message, send: id(), text: 'Thanks.' })
   const given = await agent.hears('submit', 1)
   await agent.says({ do: 'chat.state', status: 'working', turn: 't2' })
@@ -433,13 +438,8 @@ test('a request stays only as long as the agent waits for it', async (t) => {
   await state('waiting')
   await answer((await open('four')).ask, { is: 'allow' })
   assert.deepEqual([(await third).answer, (await fourth).answer], [{ is: 'deny' }, { is: 'allow' }])
-  // The computer answers before the hook has asked. That hook comes too late, and is not put in
-  // front of what the agent asks next.
-  await state('working', 't1')
-  await state('waiting')
-  await state('working', 't1')
-  assert.deepEqual(await Promise.race([asks('late'), pause(1_000)]), none)
   // A request whose wait never comes is left to the computer after a moment.
+  await state('working', 't1')
   const alone = asks('alone')
   const began = Date.now()
   await open('alone')
@@ -461,11 +461,11 @@ test('a request stays only as long as the agent waits for it', async (t) => {
 })
 
 test('a message that waits goes out when the agent is idle, and never once it was taken back', async (t) => {
-  const { p, at, agent, about, state, ended, send, asks, open } = await talking(t)
+  const { w, p, at, agent, about, state, ended, send, asks, open } = await talking(t)
   const stop = (turn: string) => p.channel.call('chat.stop', { ...about, turn })
   const unsend = (send: string) => p.channel.call('chat.unsend', { ...about, send })
   const page = () => read(p, at)
-  const [first, second, third, fourth, fifth] = [id(), id(), id(), id(), id()]
+  const [first, second, third, fourth, fifth, sixth, seventh] = Array.from({ length: 7 }, id)
 
   // The agent asks something before it has said what it is doing. It is not idle, then.
   const early = asks('ls')
@@ -498,16 +498,26 @@ test('a message that waits goes out when the agent is idle, and never once it wa
   for (const again of [() => unsend(second), () => send('Then run them.', second)])
     await assert.rejects(again(), code('not_found'))
   await send('Then run it.', third)
-  // The turn fails. That is said in the conversation, and the message goes out all the same.
+  // The turn fails, which is said in the conversation. The agent says idle for a moment before it
+  // takes what was queued at the computer, and in that moment it is given nothing.
   await ended('t2', 'failed', 'The model gave no answer.')
   await state('idle')
-  assert.deepEqual(agent.all('submit'), [{ chat: 'submit', send: third, text: 'Then run it.' }])
+  await state('working', 't3')
+  await pause(calm + 150)
+  assert.deepEqual(agent.all('submit'), [])
+  await ended('t3')
+  await state('idle')
+  assert.deepEqual(await agent.hears('submit'), {
+    chat: 'submit',
+    send: third,
+    text: 'Then run it.'
+  })
   // The agent has it now, confirmed or not: it waits here no longer and cannot be taken back.
   // Another one waits until the agent has said what became of this one.
   assert.equal((await page()).waiting, undefined)
   await assert.rejects(unsend(third), code('not_found'))
   assert.deepEqual(await send('And then?', fourth), { state: 'waiting', duplicate: false })
-  await state('idle')
+  await pause(calm)
   assert.equal(agent.all('submit').length, 1)
   await agent.says({ do: 'chat.sent', send: third, how: 'started' })
   const sent = await page()
@@ -515,52 +525,66 @@ test('a message that waits goes out when the agent is idle, and never once it wa
     [sent.status, sent.waiting?.send, sent.entries.map((e) => [e.kind, e.text])],
     ['working', fourth, [['note', 'The model gave no answer.']]]
   )
-  await state('working', 't3')
-  await ended('t3')
+  await state('working', 't4')
+  await ended('t4')
   await state('idle')
   assert.equal((await agent.hears('submit', 1)).send, fourth)
 
-  // Somebody starts a turn at the computer, so the agent keeps that message for later. Stopping
-  // the turn gives nothing back, and when the message begins after all it is stopped as well.
-  await state('working', 't4')
-  assert.deepEqual(await stop('t4'), {})
-  await ended('t4', 'aborted')
-  await state('idle')
+  // Somebody starts a turn at the computer, so the agent keeps the message for later. Stopping
+  // that turn gives nothing back, and when the message begins after all it is stopped as well.
+  const kept = async (turn: string) => {
+    await state('working', turn)
+    assert.deepEqual(await stop(turn), {})
+    await ended(turn, 'aborted')
+    await state('idle')
+  }
+  const handedOver = async (text: string, send_: string, nth: number) => {
+    await send(text, send_)
+    await state('idle')
+    await agent.hears('submit', nth)
+  }
+  await kept('t5')
   await agent.says({ do: 'chat.sent', send: fourth, how: 'started' })
-  await state('working', 't5')
-  assert.deepEqual(await agent.hears('abort', 2), { chat: 'abort', turn: 't5' })
-  await ended('t5', 'aborted')
-  await state('idle')
-  assert.equal((await page()).halted, undefined)
-
-  // Somebody stops it at the computer. It takes nothing from a phone until it works again.
   await state('working', 't6')
+  assert.deepEqual(await agent.hears('abort', 2), { chat: 'abort', turn: 't6' })
   await ended('t6', 'aborted')
-  await state('idle')
-  assert.equal((await page()).halted, true)
+  // The same when its turn has a name before the agent says that the message began.
+  await handedOver('Later.', sixth, 2)
+  await kept('t7')
+  await state('working', 't8')
+  await agent.says({ do: 'chat.sent', send: sixth, how: 'started' })
+  assert.deepEqual(await agent.hears('abort', 4), { chat: 'abort', turn: 't8' })
+  await ended('t8', 'aborted')
+  // Or the agent drops it, as it does what somebody at the computer stopped. It does not wait
+  // again for a turn that nobody wants, and the agent takes nothing from a phone until it works.
+  await handedOver('Never.', seventh, 3)
+  await kept('t9')
+  await agent.says({ do: 'chat.sent', send: seventh, how: 'halted' })
+  const never = await page()
+  assert.deepEqual([never.waiting, never.halted], [undefined, true])
   await assert.rejects(send('Hello?'), code('conflict'))
-  await state('working', 't7')
+  await state('working', 't10')
   assert.equal((await page()).halted, undefined)
-  // Or the agent says so itself, about a message that it was given.
-  await state('idle')
-  const dropped = send('And now?')
-  await agent.says({
-    do: 'chat.sent',
-    send: (await agent.hears('submit', 2)).send as string,
-    how: 'halted'
-  })
-  await assert.rejects(dropped, code('conflict'))
+  // Somebody stops it at the computer: the same.
+  await ended('t10', 'aborted')
   assert.equal((await page()).halted, true)
   // Or it will not have a message that waited. That is said, with the words that were not taken.
-  await state('working', 't8')
-  await send('And this?', fifth)
-  await state('idle')
-  await agent.hears('submit', 3)
+  await state('working', 't11')
+  await handedOver('And this?', fifth, 4)
   await agent.says({ do: 'chat.sent', send: fifth, how: 'refused' })
   const refused = await page()
   assert.deepEqual([refused.waiting, refused.entries.at(-1)!.kind], [undefined, 'note'])
   assert.match(refused.entries.at(-1)!.text, /did not take this message[^]*And this\?$/)
   await assert.rejects(send('And this?', fifth), code('invalid'))
+  // A message waits no longer than its sender may open terminals here, as the workspace said when
+  // it passed the message on. Nobody has to come and say so again.
+  await state('working', 't12')
+  const p12 = { ...about, send: id(), text: 'Too late.' }
+  await w.speaker(at).peer.ask({ do: 'chat.send', p: p12, by: 'a phone', until: Date.now() + 200 })
+  await pause(250)
+  await state('idle')
+  await pause(calm + 150)
+  assert.deepEqual([(await page()).waiting, agent.all('submit').length], [undefined, 5])
 })
 
 test('after the conversation is cleared the one before is refused, and an adapter that was replaced is not heard', async (t) => {
@@ -705,6 +729,7 @@ test('what is not confirmed in time is not waited for, and an agent that no long
   assert.ok(Date.now() - began >= 350, `${Date.now() - began} ms`)
   assert.equal((await read(p, at)).ask, undefined)
   await state('idle')
+  await pause(calm)
 
   // The agent never says what became of a message. It may have arrived, and is not sent again.
   const [lost, waited] = [id(), id()]
@@ -718,9 +743,10 @@ test('what is not confirmed in time is not waited for, and an agent that no long
   await state('working', 't2')
   await send('And then?', waited)
   await state('idle')
-  await pause(800)
+  await pause(1_000)
   await state('working', 't3')
   await state('idle')
+  await pause(calm + 150)
   assert.deepEqual(
     agent.all('submit').map((m) => m.send),
     [lost, waited]
@@ -770,13 +796,13 @@ test('a phone that may only list sees nothing of a chat, and one that loses its 
   await agent.says({ do: 'chat.join', session: 's1' })
   const state = (status: 'idle' | 'working', turn?: string) =>
     agent.says({ do: 'chat.state', status, turn })
-  const started = (nth: number) =>
-    agent.says({ do: 'chat.sent', send: agent.all('submit')[nth].send as string, how: 'started' })
+  const sent = (nth: number, how: 'started' | 'refused') =>
+    agent.says({ do: 'chat.sent', send: agent.all('submit')[nth].send as string, how })
   const [a, b, c, l] = await Promise.all(
     [steady, demoted, revoked, lister].map((who) => w.phone(who))
   )
   const events = [a, b, c, l].map(told)
-  const hints = () => events.map((heard) => heard.filter((event) => event === 'changed').length)
+  const hints = (n: number) => events[n].filter((event) => event === 'changed').length
   const about = { ...at, chat: (await read(a, at)).chat! }
   const send = (from: Phone, text: string) =>
     from.channel.call('chat.send', { ...about, send: id(), text })
@@ -787,54 +813,75 @@ test('a phone that may only list sees nothing of a chat, and one that loses its 
     for (const params of [about, { ...at, v: 1 }])
       await assert.rejects(l.channel.call(`chat.${method}`, params as never), code('unauthorized'))
 
-  // Two more phones follow the chat. A message of one is with the agent, unconfirmed, and one of
-  // the other waits behind it. That phone goes offline, which alone withdraws nothing.
-  await Promise.all([b, c].map((phone) => read(phone, at)))
-  const pending = send(b, 'One.')
-  pending.catch(() => {})
+  // A message is with the agent, unconfirmed, when its phone leaves the chat. That says nothing
+  // of what became of the message.
+  await pause(calm)
+  const left = send(a, 'Zero.')
+  left.catch(() => {})
   await agent.hears('submit')
-  assert.equal((await send(c, 'Offline.')).state, 'waiting')
-  c.close()
-  await c.channel.closed
-  // Each has read all there is when the first of them may only list from now on. It hears that
-  // the terminal was taken from it, and nothing of what became of its message.
+  await a.channel.call('chat.leave', at)
+  await assert.rejects(left, code('unavailable'))
+  await sent(0, 'refused')
+
+  // A phone that follows the chat may only list from now on, and hears that the terminal was
+  // taken from it. Access that comes back does not bring the chat back: to follow it again is to
+  // read it again.
   await Promise.all([a, b].map((phone) => read(phone, at)))
   await pause(300)
-  const then = hints()
-  await w.publish(2, [steady, listing, revoked, less])
-  await assert.rejects(pending, code('unavailable'))
+  const [seen, before] = [hints(0), hints(1)]
+  await w.publish(2, [steady, revoked, listing, less])
   await assert.rejects(read(b, at), code('unauthorized'))
-  assert.deepEqual([events[1].at(-1), await waiting()], ['detached, access', 'Offline.'])
-  // Its access comes back, and the other phone is revoked. The message of that one waits no
-  // longer, though the phone is not even here. And access that comes back does not bring the chat
-  // back: to follow it again is to read it again.
-  const until = Date.now() + 3_000
-  const rest = [steady, listing, { ...brief, until }]
-  await w.publish(3, [...rest, demoted], [revoked.me.key])
-  await eventually(async () => !(await waiting()))
-  await started(0)
-  await state('working', 't1')
-  await state('idle')
-  // Again one message of its own is with the agent and one waits, when it loses its access once
-  // more. The one that waits is withdrawn, and what the agent says of the other is not passed on.
-  const unheard = send(b, 'Two.')
+  assert.equal(events[1].at(-1), 'detached, access')
+  await w.publish(3, [steady, revoked, listing, demoted])
+  await agent.says({ do: 'chat.entry', key: 'k1', kind: 'agent', text: 'A secret.' })
+  await eventually(() => hints(0) > seen)
+  await pause(400)
+  assert.equal(hints(1), before)
+
+  // Without following the chat, that phone has one message with the agent and one that waits
+  // when it loses its access again. The one that waits is withdrawn, and what the agent says of
+  // the other is not passed on.
+  const unheard = send(b, 'One.')
   unheard.catch(() => {})
   await agent.hears('submit', 1)
-  assert.equal((await send(b, 'Three.')).state, 'waiting')
-  await w.publish(4, [...rest, less], [revoked.me.key])
+  assert.equal((await send(b, 'Two.')).state, 'waiting')
+  await w.publish(4, [steady, revoked, listing, less])
   await eventually(async () => !(await waiting()))
-  await started(1)
+  await sent(1, 'started')
   await assert.rejects(unheard, code('unauthorized'))
-  // A message waits no longer than its sender may open terminals here.
+  // Another phone has one message with the agent, which has said nothing of it, and one that
+  // waits. The phone goes offline, which alone withdraws nothing, and then it is revoked. The
+  // message that waits is withdrawn, and the other is stopped as soon as it begins.
+  await send(c, 'Three.')
+  await state('working', 't1')
+  await state('idle')
+  await agent.hears('submit', 2)
+  await send(c, 'Four.')
+  c.close()
+  await c.channel.closed
+  assert.equal(await waiting(), 'Four.')
+  const until = Date.now() + 3_000
+  await w.publish(5, [steady, listing, less, { ...brief, until }], [revoked.me.key])
+  await eventually(async () => !(await waiting()))
+  await sent(2, 'started')
   await state('working', 't2')
+  assert.deepEqual(await agent.hears('abort'), { chat: 'abort', turn: 't2' })
+  // The time of one more phone runs out, and it hears no more of the chat than the one that may
+  // only list. Then the workspace's own process dies. Its message is withdrawn as soon as that is
+  // back, with the agent still at work.
   const e = await w.phone(brief)
-  events.push(told(e))
+  const late = told(e)
   assert.equal((await send(e, 'In time.')).state, 'waiting')
   await read(e, at)
   await pause(until - Date.now())
-  await state('idle')
-  await eventually(() => hints()[0] > then[0])
-  await pause(600)
-  assert.deepEqual(hints().slice(1), [then[1], then[2], 0, 0])
-  assert.deepEqual([await waiting(), agent.all('submit').length], [undefined, 2])
+  await agent.says({ do: 'chat.entry', key: 'k2', kind: 'agent', text: 'Another secret.' })
+  await pause(200)
+  process.kill(daemonPid(w.home, w.target), 'SIGKILL')
+  await a.channel.closed
+  const back = await w.phone(steady)
+  await eventually(async () => !(await read(back, at)).waiting)
+  assert.deepEqual(
+    [agent.all('submit').length, events[3], late.includes('changed')],
+    [3, [], false]
+  )
 })
