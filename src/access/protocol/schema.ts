@@ -314,8 +314,15 @@ export const methods = {
         stream: z.number().int().positive().max(0xffffffff),
         cursor: count.optional()
       }),
-      // `gap` is true when output before `cursor` was dropped from the bounded scrollback.
-      z.strictObject({ cursor: count, gap: z.boolean(), info: terminalInfo, leaseUntil: time })
+      // `gap` is true when output before `cursor` was dropped from the bounded scrollback. Up to `shown`
+      // somebody's terminal has drawn it before, and has answered what programs asked it there.
+      z.strictObject({
+        cursor: count,
+        gap: z.boolean(),
+        shown: count,
+        info: terminalInfo,
+        leaseUntil: time
+      })
     ),
     'terminal.ack': method(
       ['attach', 'owner'],

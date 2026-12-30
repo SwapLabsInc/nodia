@@ -8,7 +8,7 @@ import type { Command } from '../../workspaces/provider'
 import { inventory, type Entry } from '../../workspaces/registry'
 import { accessPort, guestCommand, hostCommand, machineCommand } from '../../workspaces/service'
 import type { Guest } from '../enroll'
-import type { Row, Target } from '../protocol/schema'
+import { label, type Row, type Target } from '../protocol/schema'
 import type { State } from './state'
 
 type Fleet = Awaited<ReturnType<typeof monitor>>
@@ -113,6 +113,13 @@ function place({ name, workspaceId, target }: Entry): Place {
   }
 }
 
+// A name as a phone may show it. One that it could not would hold up the list for every workspace.
+function shown({ workspace, label: name }: Pick<Candidate, 'workspace' | 'label'>) {
+  const plain = name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]+/gu, ' ').trim()
+  const short = plain.length > 80 ? plain.slice(0, 80).replace(/[\ud800-\udbff]$/, '') : plain
+  return label.safeParse(short).data ?? 'Workspace ' + workspace.slice(-6)
+}
+
 // Joins what this computer can prove it owns. A cloud listing alone never adds a workspace.
 export async function discover(
   state: Pick<State, 'labels'>,
@@ -200,6 +207,7 @@ export async function discover(
       })
     }
   }
+  for (const found of [...candidates.values(), ...excluded]) found.label = shown(found)
   return { candidates: [...candidates.values()], excluded, partial, at }
 }
 

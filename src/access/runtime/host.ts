@@ -60,6 +60,8 @@ export async function hostTerminal(dir: string, spec: Launch) {
   const chunks: Bytes[] = []
   let first = 0
   let end = 0
+  // How far anybody's terminal has drawn it.
+  let shown = 0
   let exitCode: number | undefined
   let exited = false
   let writer: string | undefined
@@ -197,10 +199,11 @@ export async function hostTerminal(dir: string, spec: Launch) {
         }
         queueMicrotask(() => pump(viewer))
         queueMicrotask(announce)
-        return { cursor, gap: wanted !== cursor, info: info() }
+        return { cursor, gap: wanted !== cursor, shown, info: info() }
       }
       case 'ack':
         viewer.acked = Math.min(viewer.sent, Math.max(viewer.acked, Number(message.cursor)))
+        shown = Math.max(shown, viewer.acked)
         pump(viewer)
         return
       case 'claim':

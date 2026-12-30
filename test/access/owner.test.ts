@@ -11,6 +11,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs'
+import { once } from 'node:events'
 import { connect as dial, createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
@@ -459,6 +460,55 @@ async function relayed9(t: TestContext) {
   assert.equal((await pairing).view.kind, 'device')
 }
 
+// In a terminal of its own, with a relay and so with a code to type.
+async function relayed12(t: TestContext) {
+  const { pc, url } = await setup(t)
+  const run = () => {
+    const child = spawn(
+      'script',
+      ['-qec', `${process.execPath} ${process.env.NODIA_TEST_CLI} pair`, '/dev/null'],
+      { cwd: pc.home, env: pc.env, stdio: ['pipe', 'pipe', 'ignore'] }
+    )
+    t.after(() => child.kill('SIGKILL'))
+    const at = { screen: '', child, closed: once(child, 'close') }
+    child.stdout.on('data', (chunk) => (at.screen += chunk))
+    return at
+  }
+  const seen = (at: { screen: string }, text: RegExp) =>
+    eventually(() => text.exec(at.screen)?.[1], 20_000)
+  const enter = async (at: { screen: string }) => {
+    const code = await seen(at, /No camera\? Enter ([A-Z0-9 -]+)\./)
+    const digits = Promise.withResolvers<string>()
+    const pairing = pairPhone(await actor(), { relay: url, code: code! }, digits.resolve)
+    pairing.catch(() => {})
+    return { pairing, digits: digits.promise }
+  }
+  // Typed while nobody has anything to compare: neither a yes nor a no.
+  const first = run()
+  await seen(first, /(No camera)/)
+  first.child.stdin.write('y\r\r')
+  const one = await enter(first)
+  await one.digits
+  await seen(first, /(Same number on the phone)/)
+  await new Promise((resolve) => setTimeout(resolve, 700))
+  assert.deepEqual(await pc.rpc({ method: 'access.devices.list' }), [])
+  assert.doesNotMatch(first.screen, /Paired\.|cancelled/)
+  first.child.stdin.write('y\r')
+  await one.pairing
+  await first.closed
+  assert.match(first.screen, /Paired\./)
+
+  // Ctrl-C at the question ends the invitation, and the phone hears of it.
+  const second = run()
+  const two = await enter(second)
+  await two.digits
+  await seen(second, /(Same number on the phone)/)
+  second.child.stdin.write('\x03')
+  await second.closed
+  await assert.rejects(two.pairing)
+  assert.equal((await pc.rpc({ method: 'access.devices.list' })).length, 1)
+}
+
 async function relayed10(t: TestContext) {
   const pc = computer()
   t.after(() => pc.close())
@@ -534,6 +584,10 @@ describe('through a relay', { concurrency: 4 }, () => {
   test('members cannot see a pairing in progress, and a failed approval lets nobody in', relayed9)
   test('without phone access nothing is written, started or asked for', relayed10)
   test('secrets stay out of output, files that outlive pairing, and process lists', relayed11)
+  test(
+    'the number is only compared by an answer to the question, and Ctrl-C there cancels',
+    relayed12
+  )
 })
 
 // From here on nobody runs a relay. A phone knows the addresses in its directory and nothing else.

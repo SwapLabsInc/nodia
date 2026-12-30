@@ -116,7 +116,8 @@ const removed = {
 const refusedLine = new Refused().message
 
 // One thing in the middle of the screen: what happened, and what to do about it.
-function message(title: string, text: Part, ...actions: Node[]) {
+function message(title: string, text: Part, ...rest: Node[]) {
+  const actions = rest.filter((node) => node instanceof HTMLButtonElement)
   screen(() =>
     show(
       h(
@@ -124,6 +125,7 @@ function message(title: string, text: Part, ...actions: Node[]) {
         { class: 'page center' },
         heading(title),
         h('p', {}, text),
+        ...rest.filter((node) => !actions.includes(node as HTMLButtonElement)),
         h('div', { class: 'actions' }, ...actions)
       )
     )
@@ -135,6 +137,13 @@ function message(title: string, text: Part, ...actions: Node[]) {
 // The relay named by this copy of the app, once that is known. Null means it names none.
 let codeRelay: string | null | undefined
 
+// What is connected in Safari stays in Safari.
+const homeScreen = () =>
+  h(
+    'p',
+    { class: 'note' },
+    'First add Nodia to your Home Screen from the Share menu, then open it from there. What you connect in Safari may not carry over.'
+  )
 function welcome(problem?: string) {
   screen((signal) => {
     const iphone = /^iP/.test(platform())
@@ -154,12 +163,7 @@ function welcome(problem?: string) {
             ' or choose Pair phone in Orca.'
           ),
           problem && h('p', { class: 'problem', attrs: { role: 'alert' } }, problem),
-          safari &&
-            h(
-              'p',
-              { class: 'note' },
-              'First add Nodia to your Home Screen from the Share menu, then open it from there. What you connect in Safari may not carry over.'
-            ),
+          safari && homeScreen(),
           h(
             'div',
             { class: 'actions' },
@@ -296,6 +300,7 @@ function asked(invitation: Invitation, already: boolean) {
     already
       ? 'This phone is already connected. Going on replaces that connection. Only do this if you just started pairing on your own computer.'
       : 'Only go on if you just started pairing on your own computer.',
+    ...(/^iP/.test(platform()) && !installed() ? [homeScreen()] : []),
     button('Connect', () => void pairing({ invitation }), 'primary'),
     button('Not now', () => location.reload(), 'quiet')
   )
@@ -353,7 +358,14 @@ async function pairing(way: Way) {
     attempt().then(
       async (result) => {
         const { snapshot } = result.directory.verified
-        await adopt(who, result.paired, { value: snapshot, checkedAt: Date.now() })
+        try {
+          await adopt(who, result.paired, { value: snapshot, checkedAt: Date.now() })
+        } catch {
+          if (signal.aborted) return
+          return welcome(
+            'Your computer approved this phone, but this browser could not store the connection. Make room or leave private browsing, then connect again. The one that was approved can be removed on the computer with nodia devices.'
+          )
+        }
         device = who
         candidate = undefined
         void navigator.storage?.persist?.()
@@ -549,7 +561,8 @@ function refresh(): Promise<void> {
         freshness = 'fresh'
         const { verified, checkedAt } = directory
         const list = { value: verified.snapshot, checkedAt }
-        saving = saving.then(() => keep((store) => store.put(list, 'snapshot')))
+        // Not being able to store it says nothing about who answered. The next answer tries again.
+        saving = saving.then(() => keep((store) => store.put(list, 'snapshot'))).catch(() => {})
         current?.()
       })
       watch()
@@ -1627,9 +1640,9 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
         )
       }
       const session = new TerminalSession(row, info, () => network.runtime(row), {
-        output: (bytes) => {
+        output: (bytes, again) => {
           const { cursor } = session
-          view.write(bytes, () => session.drawn(cursor))
+          view.write(bytes, again, () => session.drawn(cursor))
         },
         skipped: () => view.note('[some earlier output is no longer available]'),
         info: render,
@@ -1969,6 +1982,12 @@ export async function start(invited: Invitation | AccessFault | undefined) {
   // the one asked about, or arrives to an app that has started and asks then.
   started = true
   invited = arrived ?? invited
+  // An old link changes nothing for a phone that is connected: there is a way back to its list.
+  if (invited instanceof AccessFault && known && typeof known !== 'string' && found) {
+    enter(known, found)
+    if (wasRemoved) removal()
+    return welcome(invited.message)
+  }
   if (invited instanceof AccessFault) return welcome(invited.message)
   // Opening a link is not a decision. Somebody else may have sent it.
   if (invited) return asked(invited, known !== undefined)

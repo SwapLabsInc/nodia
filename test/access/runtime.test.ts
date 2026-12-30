@@ -1100,6 +1100,68 @@ test('Claude starts with its settings from a login shell that is not like the ot
   assert.deepEqual([code, said.trim()], [0, 'told of its turns'])
 })
 
+test('what a program asked a terminal once is not answered again when it is shown again', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const program = join(node.home, '.nodia-runtime', workspace, 'runtime.cjs')
+  // This test is the terminal at the computer, and answers as one does.
+  const answers: [string, string][] = [
+    ['\x1b[6n', '\x1b[7;3R'],
+    ['\x1b[c', '\x1b[?62;22c'],
+    ['\x1b[5n', '\x1b[0n']
+  ]
+  const open = () => {
+    const desk = spawn(
+      'script',
+      ['-qec', `${process.execPath} ${program} agent ${workspace} shell`, '/dev/null'],
+      { env: envs.get(node.home), stdio: ['pipe', 'pipe', 'ignore'] }
+    )
+    t.after(() => desk.kill('SIGKILL'))
+    let read = 0
+    const at = {
+      screen: '',
+      asked: 0,
+      type: (text: string) => void desk.stdin.write(text),
+      closed: once(desk, 'close')
+    }
+    desk.stdout.on('data', (chunk) => {
+      at.screen += chunk
+      for (;;) {
+        const [next] = answers
+          .map(([question, answer]) => ({ question, answer, i: at.screen.indexOf(question, read) }))
+          .filter(({ i }) => i >= 0)
+          .sort((a, b) => a.i - b.i)
+        if (!next) return
+        read = next.i + next.question.length
+        at.asked++
+        desk.stdin.write(next.answer)
+      }
+    })
+    return at
+  }
+  const first = open()
+  await eventually(() => first.screen.includes('$ '))
+  const ask = `stty raw -echo min 0 time 20; printf '\\033[c\\033[6n'; sleep 0.3; x=$(dd bs=64 count=1 2>/dev/null | tr -d '\\033'); stty sane; echo "live $x"`
+  first.type(ask + '\n')
+  // The first time it is asked the program gets its answer.
+  await eventually(() => first.screen.includes('live [?62;22c[7;3R'))
+  first.type('\x1c')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  first.type('\x1c')
+  await first.closed
+
+  const again = open()
+  await eventually(() => again.screen.includes('live ') && again.asked >= 3)
+  again.type('echo "clean $((40+2))"\n')
+  await eventually(() => again.screen.includes('clean 42'))
+  const since = again.screen.slice(again.screen.lastIndexOf('live '))
+  assert.doesNotMatch(since.replace(/^live .*/, ''), /62;22c|7;3R|0n|not found/)
+  // And a new question is answered again.
+  again.type(ask.replace('live', 'later') + '\n')
+  await eventually(() => again.screen.includes('later [?62;22c[7;3R'))
+})
+
 test('typing at the computer takes a terminal back with its first word, and removing leaves nothing', async (t) => {
   const w = await alone(t)
   const [node] = w.nodes

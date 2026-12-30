@@ -37,13 +37,32 @@ const database = () =>
     const request = indexedDB.open('nodia', 1)
     request.onupgradeneeded = () => request.result.createObjectStore('records')
     request.onsuccess = () => {
-      request.result.onversionchange = () => request.result.close()
-      resolve(request.result)
+      const { result } = request
+      // Another tab disconnects this phone. The keys that this one still holds go with it.
+      result.onversionchange = () => {
+        result.close()
+        location.reload()
+      }
+      // Safari takes it away from an app that was in the background for long.
+      result.onclose = () => (opened = undefined)
+      resolve(result)
     }
-    request.onerror = () => reject(request.error)
+    request.onerror = () => {
+      opened = undefined
+      reject(request.error)
+    }
   }))
+async function begin(mode: IDBTransactionMode) {
+  const start = async () =>
+    (await database()).transaction('records', mode, { durability: 'strict' })
+  return start().catch((error: unknown) => {
+    if (!(error instanceof DOMException && error.name === 'InvalidStateError')) throw error
+    opened = undefined
+    return start()
+  })
+}
 async function run<T>(mode: IDBTransactionMode, task: (store: IDBObjectStore) => IDBRequest<T>) {
-  const transaction = (await database()).transaction('records', mode, { durability: 'strict' })
+  const transaction = await begin(mode)
   const request = task(transaction.objectStore('records'))
   return new Promise<T>((resolve, reject) => {
     transaction.oncomplete = () => resolve(request.result)
