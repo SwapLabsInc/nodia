@@ -607,13 +607,271 @@ describe('without a relay', { concurrency: true }, () => {
     await Promise.all([cancelled(), expired()])
   })
 
+  const runtime = (pc: Computer, name: string, id: string, command: string) =>
+    pc.nodia([
+      'run',
+      '--name',
+      name,
+      '--',
+      `node "$HOME/.nodia-runtime/${id}/runtime.cjs" ${command} ${id}`
+    ])
+
+  test('a revoked phone is refused where the news arrives, and the last one takes our addresses with it', async (t) => {
+    const { pc, undo } = alone(t)
+    const [one, two, three] = ['one', 'two', 'three'].map((host) => pc.tailscale(host))
+    // The owner of machine one serves something of their own there, which is none of ours.
+    const theirs = {
+      TCP: { 443: { HTTPS: true } },
+      Web: { '127.0.0.1:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } }
+    }
+    one.set({ serve: theirs })
+    await pc.up('first', 'one')
+    const second = await pc.up('second', 'two')
+    const third = await pc.up('third', 'three')
+    const [lost, kept] = await Promise.all([actor(), actor()])
+    const { paired } = await pairWith(pc, lost)
+    await pairWith(pc, kept)
+    // And the third workspace has an address that a person set by hand.
+    const manual = await freePort()
+    const set = await pc.nodia([
+      'access',
+      'direct',
+      third.workspaceId,
+      '--url',
+      `http://127.0.0.1:${manual}/`,
+      '--listen',
+      `127.0.0.1:${manual}`
+    ])
+    assert.equal(set.code, 0, set.stderr)
+    await settled(pc, 3)
+    assert.deepEqual(three.served(), [])
+    const before = await eventually(async () => {
+      const next = await ask(lost, paired)
+      return next.view.rows.filter((r) => r.node && r.direct).length === 3 && next
+    }, 25_000)
+    const row = (label: string) => before.view.rows.find((r) => r.label === label)!
+    assert.deepEqual(row('third').direct, [`http://127.0.0.1:${manual}/`])
+    const live = await openAt(undo, lost, before, row('first'))
+
+    // Machine two is gone when the phone is revoked: neither its shell nor its address answers.
+    await runtime(pc, 'second', second.workspaceId, 'stop')
+    writeFileSync(join(pc.root, 'offline-two'), '')
+    const { device } = await pc.rpc({ method: 'access.devices.revoke', device: lost.me.key })
+    assert.equal(device.revocation, 'pending')
+    await live.channel.closed
+    await assert.rejects(openAt(undo, lost, before, row('first')), code('revoked'))
+    // It comes back with the directory it had, and hears the news from a sibling: nobody on the
+    // owner's computer does anything for that.
+    rmSync(join(pc.root, 'offline-two'))
+    await runtime(pc, 'second', second.workspaceId, 'start')
+    await eventually(async () => {
+      const refused = await openAt(undo, lost, before, row('second')).then(
+        (p) => void p.close(),
+        (error: { code?: string }) => error.code
+      )
+      return refused === 'revoked'
+    }, 30_000)
+    await pc.rpc({ method: 'access.sync' })
+    const listed = await pc.rpc({ method: 'access.devices.list' })
+    assert.equal(listed.find((d) => d.device === lost.me.key)?.revocation, 'acknowledged')
+    const ours = [...one.served(), ...two.served()].filter((port) => port !== 443)
+    assert.equal(ours.length, 2)
+    for (const port of ours) assert.equal(await listening(port), true)
+
+    // The last phone goes. Every address Nodia made goes with it, and nothing else does.
+    await pc.rpc({ method: 'access.devices.revoke', device: kept.me.key })
+    assert.deepEqual(one.state().serve, theirs)
+    assert.deepEqual(two.served(), [])
+    for (const port of ours) assert.equal(await listening(port), false)
+    const after = stateOf(pc)
+    assert.deepEqual([after.addresses ?? {}, after.leaving ?? []], [{}, []])
+    assert.deepEqual(Object.keys(after.direct), [third.workspaceId])
+    assert.equal(await listening(manual), true)
+  })
+
+  test('addresses that do not appear, and runtimes that do not answer, hold nobody else up', async (t) => {
+    const { pc } = alone(t)
+    const hosts = ['one', 'two', 'three', 'four']
+    // Only the last machine can serve anything yet, so the phone is paired through that one.
+    const [a, b, c, good] = hosts.map((host, i) => pc.tailscale(host, { down: i < 3 }))
+    const made: { workspaceId: string }[] = []
+    for (const [i, host] of hosts.entries()) made.push(await pc.up(`w${i}`, host))
+    const phone = await actor()
+    const { paired } = await pairWith(pc, phone)
+    await eventually(() => stateOf(pc).nodes.length === 4, 30_000)
+    await eventually(() => !existsSync(join(pc.home, '.nodia', 'access', 'sync.lock')))
+    const reasons = async () =>
+      (await pc.rpc({ method: 'access.list' })).enrollment.map((e) => [e.state, e.reason])
+    assert.match((await reasons())[0][1]!, /not running/)
+
+    // Three machines whose Tailscale takes the request and never answers it. Each costs a little
+    // more than five seconds, and all three together cost no more than one.
+    for (const ts of [a, b, c]) ts.set({ down: false, hang: 'before' })
+    const began = Date.now()
+    await pc.rpc({ method: 'access.sync' })
+    const took = Date.now() - began
+    assert.ok(took < 12_000, `one pass took ${took} ms`)
+    const seen = await reasons()
+    assert.deepEqual(
+      seen.map(([state]) => state),
+      ['failed', 'failed', 'failed', 'enrolled']
+    )
+    for (const [, reason] of seen.slice(0, 3)) assert.match(reason!, /did not answer in time/)
+    assert.equal(good.served().length, 1)
+    // Nothing was left waiting on those machines, and the next pass gives them their addresses.
+    for (const ts of [a, b, c]) ts.set({ hang: '' })
+    await pc.rpc({ method: 'access.sync' })
+    assert.deepEqual(
+      (await reasons()).map(([state]) => state),
+      ['enrolled', 'enrolled', 'enrolled', 'enrolled']
+    )
+
+    // Now three runtimes stop answering at their addresses, and the one that is told last in turn
+    // still has a new directory at once.
+    await pc.nodia(['access', 'enroll', made[3].workspaceId])
+    assert.equal(stateOf(pc).nodes.at(-1).workspace, made[3].workspaceId)
+    const known = await ask(phone, paired)
+    const frozen = made
+      .slice(0, 3)
+      .map((w, i) =>
+        daemonPid(join(pc.hosts, hosts[i]), { ...w, workspace: w.workspaceId } as never)
+      )
+    for (const pid of frozen) process.kill(pid, 'SIGSTOP')
+    const changing = pc.nodia(['devices', 'allow', phone.me.key, 'see'])
+    const last = known.view.rows.find((r) => r.workspace === made[3].workspaceId)!
+    const started = Date.now()
+    await eventually(async () => {
+      const next = await ask(phone, {
+        ...known,
+        view: { ...known.view, rows: [last] }
+      })
+      return next.view.revision > known.view.revision && !next.view.scopes.includes('attach')
+    }, 20_000)
+    const waited = Date.now() - started
+    for (const pid of frozen)
+      try {
+        process.kill(pid, 'SIGCONT')
+      } catch {
+        /* Replaced by a runtime that answers. */
+      }
+    assert.equal((await changing).code, 0)
+    assert.ok(waited < 4500, `the one that answers waited ${waited} ms`)
+  })
+
+  test('while a phone is being let in, a cancel is refused and the phone ends up a member', async (t) => {
+    const { pc, ts, workspaceId } = await ready(t)
+    const phone = await actor()
+    const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+    const digits = Promise.withResolvers<string>()
+    const pairing = pairPhone(phone, invited, digits.resolve)
+    pairing.catch(digits.reject)
+    const shown = await digits.promise
+    await eventually(
+      async () =>
+        (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).state ===
+        'verify'
+    )
+    // The workspace they meet in stops answering, so letting the phone in takes its five seconds.
+    const pid = daemonPid(join(pc.hosts, 'one'), { workspace: workspaceId } as never)
+    process.kill(pid, 'SIGSTOP')
+    const approving = approve(pc, invited.invitation, shown)
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    await assert.rejects(
+      pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation }),
+      code('busy')
+    )
+    process.kill(pid, 'SIGCONT')
+    const { device } = await approving
+    assert.equal(device, phone.me.key)
+    // Told so, a member, and on the list: all three or none.
+    assert.equal((await pairing).view.kind, 'device')
+    assert.deepEqual(
+      (await pc.rpc({ method: 'access.devices.list' })).map((d) => d.device),
+      [phone.me.key]
+    )
+    assert.equal(
+      (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).state,
+      'paired'
+    )
+    void ts
+  })
+
+  test('records written before addresses existed are read, kept and built on', async (t) => {
+    const { pc, undo } = alone(t)
+    const ts = pc.tailscale('one')
+    const { workspaceId } = await pc.up('first', 'one')
+    // Exactly what commit a0fb2d6 wrote after `nodia access direct` on a network without phones.
+    const [owner, routing] = await Promise.all([generateKeys(true), generateKeys(true)])
+    const dir = join(pc.home, '.nodia', 'access')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileSync(
+      join(dir, 'secrets.json'),
+      JSON.stringify({
+        version: 1,
+        owner: await exportKeys(owner),
+        routing: [{ keys: await exportKeys(routing) }]
+      }),
+      { mode: 0o600 }
+    )
+    const manual = await freePort()
+    const old = {
+      version: 1,
+      network: await networkId((await identity(owner.sign)).key),
+      epoch: 1,
+      revision: 0,
+      published: 0,
+      publishedAt: 0,
+      digest: '',
+      enabled: false,
+      app: defaultApp,
+      include: 'selected',
+      selected: [],
+      excluded: [],
+      labels: {},
+      devices: [],
+      revoked: [],
+      denials: 0,
+      nodes: [],
+      bindings: [],
+      rows: [],
+      tombstones: [],
+      failures: {},
+      direct: {
+        [workspaceId]: {
+          listen: { host: '127.0.0.1', port: manual },
+          url: `http://127.0.0.1:${manual}/`
+        }
+      },
+      retiring: []
+    }
+    writeFileSync(join(dir, 'state.json'), JSON.stringify(old), { mode: 0o600 })
+    assert.equal((await pc.rpc({ method: 'access.capabilities' })).pairing, 'ready')
+    assert.equal((await pc.nodia(['access', 'sync'])).code, 0)
+    // Nothing was added to a file that has no use for it, so the older program still reads it.
+    assert.deepEqual(Object.keys(stateOf(pc)).sort(), Object.keys(old).sort())
+    // A phone pairs on top of it, through the address that was set by hand, which stays as it is.
+    const phone = await actor()
+    const { invited, paired } = await pairWith(pc, phone)
+    const { readInvitation } = await import('../../src/access/protocol/pairing')
+    assert.equal(readInvitation(invited.link, defaultApp).meet, old.direct[workspaceId].url)
+    await typed(await openAt(undo, phone, paired, paired.view.rows[0]), 'pwd\n', /\/workspace/)
+    assert.deepEqual(ts.served(), [])
+    assert.deepEqual(stateOf(pc).direct, old.direct)
+    // A file from a newer Nodia is an error, and is not replaced by an empty one.
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...stateOf(pc), version: 2 }))
+    const refused = await pc.nodia(['access', 'sync'])
+    assert.notEqual(refused.code, 0)
+    assert.match(refused.stderr, /damaged or from a newer Nodia/)
+    assert.equal(stateOf(pc).version, 2)
+  })
+
   test('a pairing that loses its process half way is undone by the next command that syncs', async (t) => {
     const { pc, ts, workspaceId } = await ready(t)
     // The address is made, and the command that made it never comes back.
     ts.set({ hang: 'after' })
     const starting = pc.rpc({ method: 'access.pair.start', include: 'all' })
     starting.catch(() => {})
-    const [port] = await eventually(() => ts.served().length && ts.served())
+    const [port] = await eventually(() => (ts.served().length ? ts.served() : undefined))
     pc.cut()
     assert.deepEqual(runtimes(pc, 'one'), [workspaceId])
     assert.deepEqual(await pc.rpc({ method: 'access.devices.list' }), [])

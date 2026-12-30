@@ -43,6 +43,8 @@ export class Missing extends Error {}
 const noPort = 'Create it again to open it from your phone.'
 const failed = 'Could not give this workspace an address. Run nodia access sync to try again.'
 const slow = 'Its address did not appear in time. Run nodia access sync to try again.'
+const unasked =
+  'Could not ask this workspace for its address. Check that it can be reached, then run nodia access sync.'
 type Where = 'machine' | 'here'
 const waiting: Record<Exclude<Tailscale['state'], 'ready'>, Record<Where, string>> = {
   missing: {
@@ -152,8 +154,11 @@ async function reserved(port: (limit?: number) => Promise<number | undefined>) {
   try {
     found = await patiently(() => port(portMs))
   } catch (error) {
-    // Docker lost what it published, and says what brings it back.
-    throw new Missing(error instanceof Error ? error.message.slice(0, 200) : failed)
+    // Docker lost what it published, and says what brings it back. Anything else is a machine
+    // that could not be asked, which says nothing about an address that was there.
+    if (error instanceof Error && /nodia resume/.test(error.message))
+      throw new Missing(error.message.slice(0, 200))
+    throw new AccessFault('unavailable', unasked)
   }
   if (found === undefined) throw new Missing(noPort)
   return found
