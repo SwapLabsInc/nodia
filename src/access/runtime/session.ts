@@ -1,7 +1,16 @@
 import { fromBase64 } from '../protocol/bytes'
 import type { Accepted, Channel, Handlers } from '../protocol/channel'
+import { chatLimits, type ChatPage } from '../protocol/chat'
 import { limits } from '../protocol/limits'
-import { AccessFault, type Caller, type Hello, type Version } from '../protocol/schema'
+import {
+  AccessFault,
+  faults,
+  type Caller,
+  type Hello,
+  type Params,
+  type Reply,
+  type Version
+} from '../protocol/schema'
 import { memberOf } from '../protocol/snapshot'
 import type { HostInfo } from './host'
 import type { LocalPeer } from '../local/peer'
@@ -10,6 +19,12 @@ import { software } from './store'
 import { askHost, viewed, type Terminals } from './terminals'
 
 type Attachment = { peer: LocalPeer; stream: number }
+type Target = { terminal: string; life: string }
+// A terminal whose chat this phone follows. Its host says when there is something to read.
+type Following = { peer: LocalPeer; life: string; hinted: number; timer?: NodeJS.Timeout }
+type Chat = Extract<keyof Handlers<'runtime'>, `chat.${string}`>
+// A host may wait for its agent before it answers.
+const hostMs = chatLimits.confirmMs + 5_000
 const newer = (a: Version, b: Version) =>
   a.epoch > b.epoch || (a.epoch === b.epoch && a.revision > b.revision)
 
@@ -17,6 +32,7 @@ const newer = (a: Version, b: Version) =>
 export class Session {
   channel?: Channel<'runtime'>
   private attachments = new Map<string, Attachment>()
+  private chats = new Map<string, Following>()
   constructor(
     private replica: Replica,
     private terminals: Terminals,
@@ -61,6 +77,17 @@ export class Session {
   detachAll() {
     for (const { peer } of this.attachments.values()) peer.close()
     this.attachments.clear()
+    for (const terminal of [...this.chats.keys()]) this.unfollow(terminal)
+  }
+  private unfollow(terminal: string) {
+    const open = this.chats.get(terminal)
+    this.chats.delete(terminal)
+    clearTimeout(open?.timer)
+    open?.peer.close()
+  }
+  private mayStill() {
+    if (!this.channel?.open) throw new AccessFault('unavailable')
+    if (!this.mayAttach()) throw new AccessFault('unauthorized')
   }
 
   accept(hello: Hello): Accepted<'runtime'> {
@@ -87,8 +114,7 @@ export class Session {
   private async reach({ terminal, life }: { terminal: string; life: string }) {
     const peer = await this.terminals.open(terminal, life)
     try {
-      if (!this.channel?.open) throw new AccessFault('unavailable')
-      if (!this.mayAttach()) throw new AccessFault('unauthorized')
+      this.mayStill()
       return peer
     } catch (error) {
       peer.close()
@@ -107,6 +133,72 @@ export class Session {
     } finally {
       peer.close()
     }
+  }
+  // What a host says about its chat leaves only while this phone may still have it.
+  private async ask<T>(peer: LocalPeer, what: Chat, p: Target): Promise<T> {
+    const reply = await peer.ask<Record<string, unknown>>({ do: what, p }, hostMs).catch(() => {
+      throw new AccessFault('not_found', 'This terminal is no longer running')
+    })
+    this.mayStill()
+    if (reply.error === undefined) return reply as T
+    const code = faults.safeParse(reply.error)
+    throw new AccessFault(
+      code.success ? code.data : 'unavailable',
+      String(reply.reason ?? 'refused')
+    )
+  }
+  private async chat<M extends Chat>(what: M, p: Target): Promise<Reply<'runtime', M>> {
+    const open = this.chats.get(p.terminal)
+    if (open?.life === p.life) return this.ask(open.peer, what, p)
+    const peer = await this.reach(p)
+    try {
+      return await this.ask(peer, what, p)
+    } finally {
+      peer.close()
+    }
+  }
+  // Reads over one connection that stays, on which the host says when to read again.
+  private async follow(p: Params<'runtime', 'chat.read'>) {
+    const { terminal, life } = p
+    let open = this.chats.get(terminal)
+    if (open?.life !== life) {
+      const peer = await this.reach(p)
+      // It may have asked for the same one again meanwhile.
+      this.unfollow(terminal)
+      const mine: Following = (open = { peer, life, hinted: 0 })
+      this.chats.set(terminal, mine)
+      const live = () => this.chats.get(terminal) === mine
+      const hint = () => {
+        mine.timer = undefined
+        mine.hinted = Date.now()
+        this.channel?.emit({ event: 'chat.changed', terminal, life })
+      }
+      peer.onmessage = (message) => {
+        // A hint that would come too soon waits, and stands for all that follow it.
+        if (message.chat !== 'changed' || !live() || mine.timer) return
+        const early = mine.hinted + chatLimits.changedMs - Date.now()
+        if (early > 0) mine.timer = setTimeout(hint, early)
+        else hint()
+      }
+      peer.onclose = () => {
+        if (!live()) return
+        this.unfollow(terminal)
+        // Reading once more says what became of the terminal.
+        hint()
+      }
+    }
+    try {
+      return await this.ask<Omit<ChatPage, 'leaseUntil'>>(open.peer, 'chat.read', p)
+    } catch (error) {
+      if (this.chats.get(terminal) === open) this.unfollow(terminal)
+      throw error
+    }
+  }
+  // Whether a terminal that no host answers for has ended or was cut off.
+  private async over({ terminal, life }: Target) {
+    const all = await this.terminals.list()
+    this.mayStill()
+    return all.some((t) => t.terminal === terminal && t.life === life && t.state !== 'running')
   }
   private handlers(): Handlers<'runtime'> {
     const { replica, terminals, key } = this
@@ -191,6 +283,37 @@ export class Session {
         const open = this.attachments.get(terminal)
         this.attachments.delete(terminal)
         open?.peer.close()
+        return {}
+      },
+      'chat.read': async (p) => {
+        const leaseUntil = this.leaseUntil()
+        const without = (status: 'none' | 'ended', why?: 'before_update') => ({
+          v: 1 as const,
+          revision: 0,
+          status,
+          why,
+          entries: [],
+          earlier: false,
+          lost: false,
+          leaseUntil
+        })
+        try {
+          return { ...(await this.follow(p)), leaseUntil }
+        } catch (error) {
+          if (!(error instanceof AccessFault)) throw error
+          // A host from before the chat does not know the question.
+          if (error.code === 'invalid') return without('none', 'before_update')
+          if (error.code === 'not_found' && (await this.over(p))) return without('ended')
+          throw error
+        }
+      },
+      'chat.detail': (p) => this.chat('chat.detail', p),
+      'chat.send': (p) => this.chat('chat.send', p),
+      'chat.unsend': (p) => this.chat('chat.unsend', p),
+      'chat.answer': (p) => this.chat('chat.answer', p),
+      'chat.stop': (p) => this.chat('chat.stop', p),
+      'chat.leave': ({ terminal }) => {
+        this.unfollow(terminal)
         return {}
       }
     }
