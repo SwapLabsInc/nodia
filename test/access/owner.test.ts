@@ -858,7 +858,9 @@ describe('without a relay', { concurrency: true }, () => {
     await typed(await openAt(undo, phone, paired, paired.view.rows[0]), 'pwd\n', /\/workspace/)
     assert.deepEqual(ts.served(), [])
     assert.deepEqual(stateOf(pc).direct, old.direct)
-    // A file from a newer Nodia is an error, and is not replaced by an empty one.
+    // A file from a newer Nodia is an error, and is not replaced by an empty one. Nothing of the
+    // pairing is still running that could write the file it knew over this one.
+    pc.cut()
     writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...stateOf(pc), version: 2 }))
     const refused = await pc.nodia(['access', 'sync'])
     assert.notEqual(refused.code, 0)
