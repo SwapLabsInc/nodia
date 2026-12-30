@@ -1362,11 +1362,12 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
     }
     counted(running)
     let menu = () => {}
+    const out = () => (running > 1 ? workspace(row, { choose: true }) : list(row))
     show(
       top(
         info.title,
         `${row.label} · ${providers[row.provider]}`,
-        back(() => (running > 1 ? workspace(row, { choose: true }) : list(row))),
+        back(() => out()),
         others,
         press('More', icon('more'), () => menu())
       ),
@@ -1405,6 +1406,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
     void import('./terminal-view').then(({ terminalView }) => {
       if (signal.aborted) return
       let state: Status = { kind: 'connecting' }
+      let lined = ''
       // Floats over the terminal. A line of its own would change the terminal's size, and a
       // terminal that changes size lets go of what is selected in it.
       const copy = button(
@@ -1422,6 +1424,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
               ? 'This program is no longer there.'
               : state.reason
         if (running === 'exited') return `Finished with code ${exitCode ?? 'unknown'}.`
+        if (running === 'lost') return 'Cut off when its machine stopped.'
         if (state.kind === 'connecting') return 'Connecting…'
         if (state.kind === 'refused') return refusedLine
         if (state.kind === 'waiting') return 'Connection lost. Trying again…'
@@ -1431,15 +1434,22 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
         const text = describeState()
         const mine = session.info.writer === 'you'
         const live = state.kind === 'live' && session.info.state === 'running'
-        line.replaceChildren(
-          text,
-          ...(live && !mine
-            ? [button('Take over', () => void session.claim().catch(() => {}), 'quiet')]
-            : []),
-          ...(state.kind === 'refused' || (state.kind === 'ended' && state.code === 'revoked')
-            ? [button('Connect again', () => welcome(), 'quiet')]
-            : [])
-        )
+        const again =
+          state.kind === 'refused' || (state.kind === 'ended' && state.code === 'revoked')
+        const over = !again && (state.kind === 'ended' || session.info.state !== 'running')
+        // Drawn again only when it says something else, so a button in it keeps the focus.
+        const now = JSON.stringify([text, live && !mine, again, over])
+        if (now !== lined) {
+          lined = now
+          line.replaceChildren(
+            text,
+            ...(live && !mine
+              ? [button('Take over', () => void session.claim().catch(() => {}), 'quiet')]
+              : []),
+            ...(again ? [button('Connect again', () => welcome(), 'quiet')] : []),
+            ...(over ? [button('Close', out, 'quiet')] : [])
+          )
+        }
         line.toggleAttribute('hidden', !text)
         view.editable(live && mine)
       }

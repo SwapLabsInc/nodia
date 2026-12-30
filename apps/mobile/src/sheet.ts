@@ -49,7 +49,6 @@ export function sheet(title: string, ...parts: Part[]) {
     }
   }
 }
-export type Sheet = ReturnType<typeof sheet>
 
 // One row of a sheet: a thing to do, with what it currently is at the right when that helps.
 export function item(label: string, run: () => void, picture?: Node, value?: string) {

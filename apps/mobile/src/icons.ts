@@ -46,8 +46,8 @@ export const icon = (name: IconName, kind = '') =>
   draw(24, { class: ('icon ' + kind).trim() }, part('path', { d: paths[name] }))
 
 // Nodia's mark: an N of two rounded strokes, in the gradient of the SwapLabs logo.
-export const colors = { from: '#FC466B', to: '#3F5EFB' }
-export const strokes = [
+const colors = { from: '#FC466B', to: '#3F5EFB' }
+const strokes = [
   [
     [8, 24],
     [8, 9],
