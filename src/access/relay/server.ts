@@ -36,17 +36,23 @@ export async function startRelay(options: ServerOptions) {
   const core = new RelayCore(options)
   const sessions = new Map<string, Session>()
   const starts = new Map<string, { tokens: number; at: number }>()
+  // Sessions that have ended, oldest first.
+  const ended: string[] = []
 
+  // An embedded server has somebody's proxy in front of it. What that says about a visitor is only
+  // ever used to share the room for strangers fairly, never to refuse anyone.
   function address(request: IncomingMessage) {
-    const forwarded = options.trustProxy && request.headers['x-forwarded-for']
+    const forwarded = (options.trustProxy || options.only) && request.headers['x-forwarded-for']
     return (
-      (typeof forwarded === 'string' && forwarded.split(',').at(-1)?.trim()) ||
+      (typeof forwarded === 'string' && forwarded.split(',').at(-1)?.trim().slice(0, 64)) ||
       request.socket.remoteAddress ||
       'unknown'
     )
   }
-  // One bucket per address for new connections, before any signature is checked.
+  // One bucket per address for new connections, before any signature is checked. Where every
+  // visitor may share one address that would lock the owner out, so the core's own pool decides.
   function admitted(from: string) {
+    if (options.only) return true
     const now = core.now()
     const bucket = starts.get(from) ?? { tokens: 60, at: now }
     bucket.tokens = Math.min(60, bucket.tokens + (now - bucket.at) / 1000)
@@ -98,8 +104,10 @@ export async function startRelay(options: ServerOptions) {
       close: () => {
         live.resume?.()
         live.wake?.()
-        // Leave the last frames readable for one more poll.
+        // Leave the last frames readable for one more poll. Where nothing limits how fast strangers
+        // come and go, only the latest of them get that.
         setTimeout(() => sessions.delete(id), 5000).unref()
+        if (options.only && ended.push(id) > 256) sessions.delete(ended.shift()!)
       },
       buffered: () => live.queued,
       pause: (paused) => {
@@ -226,8 +234,9 @@ export async function startRelay(options: ServerOptions) {
       send: (frame) => ws.send(frame),
       close: (reason) => {
         ws.close(4000, reason)
-        // A peer that ignores the close handshake does not keep its socket.
-        setTimeout(() => ws.terminate(), 2000).unref()
+        // A peer that ignores the close handshake does not keep its socket. A stranger who had to
+        // make room at an embedded server is not waited for at all.
+        setTimeout(() => ws.terminate(), options.only && reason === 'busy' ? 0 : 2000).unref()
       },
       buffered: () => ws.bufferedAmount,
       pause: (paused) => (paused ? ws.pause() : ws.resume()),

@@ -18,6 +18,7 @@ export type Link = {
   buffered: () => number
   // Stops or restarts reading from this peer.
   pause: (paused: boolean) => void
+  // Who is connecting, as far as that can be known. Behind a proxy it is only a hint.
   address: string
   // A page sent this connection. Pages may only ever act as devices.
   browser: boolean
@@ -29,12 +30,19 @@ type Mailbox = { host: Connection; opened: number }
 const budget = {
   connections: 4096,
   perAddress: 64,
+  // An embedded server sits behind somebody's proxy, where every visitor may share one address. There
+  // the connections that have proven nothing wait in a small pool of their own, and not for long.
+  unproven: 32,
+  proveMs: 3000,
   circuits: 128,
   // One phone cannot use up what a workspace can carry.
   deviceCircuits: 16,
   devicePerKey: 4,
   mailboxes: 256,
+  // Held at an embedded server for the owner's computer while it pairs a phone.
+  lodged: 2,
   mailboxCircuits: 12,
+  mailboxCandidates: 8,
   high: 1024 * 1024,
   low: 256 * 1024,
   // Closing here protects every other peer on this process from one that stopped reading.
@@ -60,15 +68,19 @@ export type CoreOptions = {
   now?: () => number
   // How long a congested peer may go without reading before it is dropped.
   wedgeMs?: number
-  // An embedded relay serves one route and one host, so it can never proxy for a sibling.
-  only?: { route: () => string | undefined; host: string }
+  // An embedded relay serves one route and one host, so it can never proxy for a sibling. `owner` is
+  // the network's owner key, whose pass lets a pairing mailbox in on a route of its own.
+  only?: { route: () => string | undefined; host: string; owner: string }
 }
 
 export class Connection {
   role?: Role
   key?: string
+  // Unset for a candidate and for a mailbox that came with a pass. Neither is on a route here.
   route?: string
   mailbox?: string
+  // Registered among the hosts of its route, where others can find it and open a circuit to it.
+  hosting = false
   circuits = new Map<number, Circuit>()
   expiresAt = Infinity
   heard: number
@@ -157,6 +169,8 @@ export class RelayCore {
   readonly now: () => number
   readonly stats: RelayStats = { connections: 0, circuits: 0, forwardedBytes: 0, closed: {} }
   private connections = new Set<Connection>()
+  // Oldest first. Only an embedded relay keeps these apart.
+  private unproven = new Set<Connection>()
   private addresses = new Map<string, number>()
   private routes = new Map<string, Map<string, Connection>>()
   private denials = new Map<string, { revision: number; peers: Set<string> }>()
@@ -174,23 +188,43 @@ export class RelayCore {
 
   accept(link: Link): Connection | undefined {
     const used = this.addresses.get(link.address) ?? 0
-    if (this.connections.size >= budget.connections || used >= budget.perAddress) {
+    const embedded = this.options.only !== undefined
+    // Strangers who all look like one address must not use up what admitted peers need, so an
+    // embedded relay counts its admitted peers alone and limits nobody by address.
+    const full = embedded
+      ? this.connections.size - this.unproven.size >= budget.connections
+      : this.connections.size >= budget.connections || used >= budget.perAddress
+    if (full) {
       this.count('busy')
       link.close('busy')
       return
     }
+    if (this.unproven.size >= budget.unproven) this.crowding().end('busy')
     this.addresses.set(link.address, used + 1)
     const connection = new Connection(this, link)
     this.connections.add(connection)
+    if (embedded) this.unproven.add(connection)
     this.stats.connections = this.connections.size
-    const timer = setTimeout(() => {
-      if (!connection.role) connection.end('silent')
-    }, budget.helloMs)
+    const timer = setTimeout(
+      () => {
+        if (!connection.role) connection.end('silent')
+      },
+      embedded ? budget.proveMs : budget.helloMs
+    )
     timer.unref?.()
     return connection
   }
+  // Who makes room in a full pool: the oldest connection of whichever address holds most of it. When
+  // nothing tells visitors apart, that is simply the oldest.
+  private crowding(): Connection {
+    const held = new Map<string, number>()
+    for (const { link } of this.unproven) held.set(link.address, (held.get(link.address) ?? 0) + 1)
+    const most = Math.max(...held.values())
+    return [...this.unproven].find((c) => held.get(c.link.address) === most)!
+  }
 
-  private async ticket(connection: Connection, value: Signed) {
+  // `lodging` is a ticket that came with the owner's pass. Only that may name a foreign route.
+  private async ticket(connection: Connection, value: Signed, lodging = false) {
     const ticket = await open('route-ticket', value)
     if ((await routeId(ticket.signer)) !== ticket.route) throw new AccessFault('unauthorized')
     if (ticket.expiresAt <= this.now()) throw new AccessFault('expired')
@@ -198,11 +232,40 @@ export class RelayCore {
     const only = this.options.only
     if (
       only &&
-      (ticket.route !== only.route() ||
-        (ticket.role !== 'device' && ticket.role !== 'owner' && ticket.peer !== only.host))
+      !lodging &&
+      (ticket.route !== only.route() || (ticket.role === 'authority' && ticket.peer !== only.host))
     )
       throw new AccessFault('unauthorized')
     return ticket
+  }
+  // The owner's computer holds a pairing mailbox here, on a route that no member of the network can
+  // list. It is on no route of this relay, so it can be reached through its mailbox and nothing else.
+  private lodge(
+    connection: Connection,
+    ticket: Bodies['route-ticket'],
+    pass: Bodies['mailbox-pass'],
+    mailbox?: string
+  ) {
+    if (
+      ticket.role !== 'owner' ||
+      pass.route !== ticket.route ||
+      pass.peer !== ticket.peer ||
+      pass.mailbox !== mailbox
+    )
+      throw new AccessFault('unauthorized')
+    if (pass.expiresAt <= this.now()) throw new AccessFault('expired')
+    const before = this.mailboxes.get(pass.mailbox)
+    if (before && (before.host.route !== undefined || before.host.key !== ticket.peer))
+      throw new AccessFault('limit')
+    // The same computer coming back replaces the socket it left behind, and gets no new attempts.
+    before?.host.end('replaced')
+    const lodged = [...this.mailboxes.values()].filter((m) => m.host.route === undefined)
+    if (lodged.length >= budget.lodged) throw new AccessFault('limit')
+    connection.role = 'owner'
+    connection.key = ticket.peer
+    connection.mailbox = pass.mailbox
+    connection.expiresAt = Math.min(ticket.expiresAt, pass.expiresAt)
+    this.mailboxes.set(pass.mailbox, { host: connection, opened: before?.opened ?? 0 })
   }
   private async deny(route: string, value: Signed | undefined) {
     if (value) {
@@ -220,17 +283,26 @@ export class RelayCore {
   }
   async admit(
     connection: Connection,
-    hello: { ticket?: Signed; denials?: Signed; mailbox?: string; proof?: Signed }
+    hello: { ticket?: Signed; denials?: Signed; mailbox?: string; pass?: Signed; proof?: Signed }
   ) {
+    const only = this.options.only
     if (!hello.ticket) {
       const mailbox = hello.mailbox && this.mailboxes.get(hello.mailbox)
       // The same answer for an unknown, used up and expired mailbox gives a guesser nothing.
       if (!mailbox || hello.proof || hello.denials) throw new AccessFault('unavailable')
       connection.role = 'candidate'
       connection.mailbox = hello.mailbox
-      connection.expiresAt = this.now() + limits.invitationMs
+      // A candidate has nobody to talk to once its host has gone.
+      connection.expiresAt = Math.min(this.now() + limits.invitationMs, mailbox.host.expiresAt)
+      const same = [...this.connections].filter(
+        (c) => c.role === 'candidate' && c.mailbox === hello.mailbox
+      )
+      if (same.length > budget.mailboxCandidates) same[0].end('replaced')
     } else {
-      const ticket = await this.ticket(connection, hello.ticket)
+      // A standalone relay serves any route, so a pass means nothing to it.
+      const pass =
+        only && hello.pass ? await open('mailbox-pass', hello.pass, only.owner) : undefined
+      const ticket = await this.ticket(connection, hello.ticket, pass !== undefined)
       const proof = await open('relay-proof', hello.proof, ticket.peer)
       if (
         proof.nonce !== connection.nonce ||
@@ -238,6 +310,12 @@ export class RelayCore {
         !this.names.includes(proof.relay)
       )
         throw new AccessFault('unauthorized')
+      if (pass) {
+        if (connection.gone) return
+        this.lodge(connection, ticket, pass, hello.mailbox)
+        this.unproven.delete(connection)
+        return connection.tell({ t: 'welcome', expiresAt: connection.expiresAt })
+      }
       await this.deny(ticket.route, ticket.role === 'device' ? undefined : hello.denials)
       if (this.denials.get(ticket.route)?.peers.has(ticket.peer)) throw new AccessFault('revoked')
       if (connection.gone) return
@@ -245,9 +323,12 @@ export class RelayCore {
       connection.key = ticket.peer
       connection.route = ticket.route
       connection.expiresAt = ticket.expiresAt
-      if (ticket.role === 'device') {
+      // A sibling may call the one runtime that an embedded relay serves. It is never a host there.
+      connection.hosting =
+        ticket.role !== 'device' && !(only && ticket.role === 'node' && ticket.peer !== only.host)
+      if (!connection.hosting) {
         const same = [...this.connections].filter(
-          (c) => c.role === 'device' && c.key === ticket.peer
+          (c) => !c.hosting && c.role === ticket.role && c.key === ticket.peer
         )
         // A phone that lost its signal leaves dead sockets behind. The newest ones are the real ones.
         if (same.length > budget.devicePerKey) same[0].end('replaced')
@@ -273,6 +354,7 @@ export class RelayCore {
         this.mailboxes.set(hello.mailbox, { host: connection, opened: 0 })
       }
     }
+    this.unproven.delete(connection)
     connection.tell({ t: 'welcome', expiresAt: connection.expiresAt })
   }
   async renew(connection: Connection, value: Signed, denials?: Signed) {
@@ -302,11 +384,11 @@ export class RelayCore {
       if (peer !== undefined || !mailbox) return refuse('unavailable')
       if (++mailbox.opened > budget.mailboxCircuits) return refuse('limit')
       to = mailbox.host
-    } else {
-      to = peer === undefined ? undefined : this.routes.get(from.route!)?.get(peer)
+    } else if (peer !== undefined && from.route !== undefined) {
+      to = this.routes.get(from.route)?.get(peer)
     }
     if (!to || to.gone || to === from) return refuse('offline')
-    const own = from.role === 'device' ? budget.deviceCircuits : budget.circuits
+    const own = from.hosting ? budget.circuits : budget.deviceCircuits
     if (from.circuits.size >= own || to.circuits.size >= budget.circuits) return refuse('limit')
     const near = from.attach(to)
     const far = to.attach(from)
@@ -360,6 +442,7 @@ export class RelayCore {
     connection.gone = true
     this.count(reason)
     this.connections.delete(connection)
+    this.unproven.delete(connection)
     this.stats.connections = this.connections.size
     const { address } = connection.link
     const used = (this.addresses.get(address) ?? 1) - 1

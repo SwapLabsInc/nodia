@@ -204,6 +204,7 @@ export async function runDaemon(workspace: string, program: string) {
       names: [new URL(url).host, `127.0.0.1:${listen.port}`],
       only: {
         host: replica.me.key,
+        owner: saved.owner,
         route: () => replica.mine?.routes[0] && routeOf(replica.mine.routes[0])
       }
     })

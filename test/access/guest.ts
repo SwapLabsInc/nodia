@@ -1,13 +1,27 @@
 import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer, type AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { WebSocket as Socket } from 'ws'
 import type { Guest } from '../../src/access/enroll'
 import { connect, type Channel } from '../../src/access/protocol/channel'
 import { hex, random, toBase64, utf8 } from '../../src/access/protocol/bytes'
+import type { Identity } from '../../src/access/protocol/keys'
 import { connectRelay, type RelayOptions } from '../../src/access/protocol/relay-client'
-import { AccessFault, type TerminalInfo, type Target } from '../../src/access/protocol/schema'
-import type { Actor } from './network'
+import {
+  AccessFault,
+  type Payloads,
+  type Row,
+  type Signed,
+  type Snapshot,
+  type TerminalInfo,
+  type Target
+} from '../../src/access/protocol/schema'
+import { sign } from '../../src/access/protocol/signed'
+import { createSnapshot } from '../../src/access/protocol/snapshot'
+import { day, type Actor, type network } from './network'
 
 export function bundle() {
   const program = readFileSync(process.env.NODIA_TEST_RUNTIME!, 'utf8')
@@ -96,7 +110,7 @@ export async function eventually<T>(
 }
 
 // Waits for something to come up, but takes a definite refusal for an answer.
-export async function reached<T>(task: () => Promise<T | undefined>) {
+export async function reached<T>(task: () => Promise<T | undefined>, ms?: number) {
   let refusal: { error: unknown } | undefined
   const value = await eventually(async () => {
     try {
@@ -107,7 +121,7 @@ export async function reached<T>(task: () => Promise<T | undefined>) {
       refusal = { error }
       return { found: undefined }
     }
-  })
+  }, ms)
   if (refusal) throw refusal.error
   return value.found as T
 }
@@ -164,4 +178,111 @@ export class Phone {
   async sees(pattern: RegExp, ms?: number) {
     return eventually(() => pattern.exec(this.output) ?? undefined, ms)
   }
+}
+
+export async function freePort() {
+  const probe = createServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as AddressInfo
+  probe.close()
+  await once(probe, 'close')
+  return port
+}
+
+export type Placed = { me: { key: string }; seal: string; target: Target; url?: string }
+// A directory for a network that has no relay: tickets alone, and where each runtime answers.
+export async function directSnapshot(
+  net: Awaited<ReturnType<typeof network>>,
+  revision: number,
+  input: {
+    devices?: Actor[]
+    nodes: Placed[]
+    // Listed like any sibling, though nothing there will answer.
+    absent?: Payloads['node']['siblings']
+  }
+): Promise<Snapshot> {
+  const { devices = [], nodes, absent = [] } = input
+  const issuedAt = Date.now()
+  const expiresAt = issuedAt + day
+  const common = { network: net.id, epoch: 1, revision, issuedAt }
+  const scopes: Payloads['device']['scopes'] = ['inventory', 'attach']
+  const rows = nodes.map(
+    (n): Row => ({
+      ...n.target,
+      label: 'demo',
+      provider: 'docker',
+      origin: 'cli',
+      node: n.me.key,
+      direct: n.url ? [n.url] : undefined,
+      observed: { value: 'running', source: 'registry', at: issuedAt },
+      capabilities: { attach: true, wake: false, idle: 'none' }
+    })
+  )
+  const placed = [
+    ...nodes.flatMap((n) => (n.url ? [{ key: n.me.key, direct: [n.url] }] : [])),
+    ...absent
+  ]
+  const audience: { to: string; seal: string; payload: Payloads[keyof Payloads] }[] = []
+  for (const d of devices)
+    audience.push({
+      to: d.me.key,
+      seal: d.seal,
+      payload: {
+        kind: 'device',
+        ...common,
+        complete: true,
+        scopes,
+        until: expiresAt,
+        rows,
+        tombstones: [],
+        routes: [{ ticket: await net.ticket(d.me.key, 'device') }]
+      }
+    })
+  for (const n of nodes)
+    audience.push({
+      to: n.me.key,
+      seal: n.seal,
+      payload: {
+        kind: 'node',
+        ...common,
+        target: n.target,
+        routes: [{ ticket: await net.ticket(n.me.key, 'node') }],
+        siblings: placed.filter((s) => s.key !== n.me.key)
+      }
+    })
+  return createSnapshot(
+    net.owner.me,
+    {
+      ...common,
+      expiresAt,
+      devices: devices.map((d) => ({ key: d.me.key, scopes, until: expiresAt })),
+      nodes: nodes.map((n) => n.me.key),
+      revoked: []
+    },
+    audience
+  )
+}
+
+export const socketTo = (url: string, headers: Record<string, string> = {}) =>
+  new Socket(url.replace(/^http/, 'ws') + 'v1/connect', 'nodia.relay.1', { headers })
+
+// Registers by hand, calling the server whatever name the caller likes. Resolves to its answer.
+export function knock(url: string, who: Identity, ticket: Signed, name: string) {
+  const ws = socketTo(url)
+  return new Promise<string>((resolve, reject) => {
+    ws.on('error', reject)
+    ws.on('close', () => reject(new Error('closed')))
+    ws.on('message', async (data) => {
+      const message = JSON.parse(String(data))
+      if (message.t !== 'challenge')
+        return resolve(message.t === 'welcome' ? 'welcome' : message.reason)
+      const { route } = JSON.parse(ticket.body)
+      const proof = await sign(
+        'relay-proof',
+        { nonce: message.nonce, relay: name, binding: route },
+        who
+      )
+      ws.send(JSON.stringify({ t: 'hello', ticket, proof }))
+    })
+  }).finally(() => ws.terminate())
 }

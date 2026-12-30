@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { accept, connect } from '../../src/access/protocol/channel'
 import { random, text, toBase64, utf8 } from '../../src/access/protocol/bytes'
+import { routeId } from '../../src/access/protocol/keys'
 import type { Pipe } from '../../src/access/protocol/pipe'
 import { connectRelay, type RelayOptions } from '../../src/access/protocol/relay-client'
 import { AccessFault } from '../../src/access/protocol/schema'
+import { sign } from '../../src/access/protocol/signed'
 import { startRelay } from '../../src/access/relay/server'
+import { socketTo } from './guest'
 import { actor, network } from './network'
 
 const app = 'https://app.example'
@@ -362,4 +365,116 @@ test('a host that reconnects does not make the relay forget who was revoked', as
   await join(host, 'node', { denials })
   await join(host, 'node', { denials: await net.denials(2, []) })
   await assert.rejects(join(phone, 'device'), code('revoked'))
+})
+
+// The relay inside one workspace: one route, one host, and the owner whose passes it takes.
+async function embedded(t: { after: (f: () => unknown) => void }) {
+  const net = await network([])
+  const host = await actor()
+  const relay = await startRelay({
+    origins: [app],
+    only: { host: host.me.key, owner: net.owner.me.key, route: () => net.route }
+  })
+  t.after(() => relay.close())
+  return { net, relay }
+}
+
+test("a workspace's own relay holds two pairing mailboxes on the owner's word, and only while it lasts", async (t) => {
+  const { net, relay } = await embedded(t)
+  const links: { close: () => void }[] = []
+  t.after(() => links.forEach((l) => l.close()))
+  const join = async (options: RelayOptions) => {
+    const link = await connectRelay(options)
+    links.push(link)
+    return link
+  }
+  // Whoever pairs brings a key and a route of its own making, and a pass from `by`.
+  async function lodging(lifeMs = 60_000, by = net.owner) {
+    const [who, signer] = await Promise.all([actor(), actor()])
+    const mailbox = 'mb-' + toBase64(random(16))
+    const issued = {
+      route: await routeId(signer.me.key),
+      peer: who.me.key,
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 60_000
+    }
+    return {
+      url: url(relay),
+      identity: who.me,
+      mailbox,
+      ticket: await sign('route-ticket', { ...issued, role: 'owner' }, signer.me),
+      pass: await sign(
+        'mailbox-pass',
+        { ...issued, mailbox, expiresAt: Date.now() + lifeMs },
+        by.me
+      )
+    }
+  }
+  const closing = (link: { onclose?: (reason: string) => void }) =>
+    new Promise<string>((resolve) => (link.onclose = resolve))
+  const short = await lodging(1500)
+  const brief = closing(await join(short))
+  const steady = await lodging()
+  const first = await join(steady)
+  await assert.rejects(connectRelay(await lodging()), code('unavailable'))
+  // The same computer coming back takes the place of the socket it left behind.
+  const left = closing(first)
+  await join(steady)
+  assert.equal(await left, 'replaced')
+  await assert.rejects(connectRelay(await lodging()), code('unavailable'))
+
+  // A phone that keeps trying leaves its oldest attempt behind, not a growing pile.
+  const candidate = await actor()
+  const waiting = { url: url(relay), identity: candidate.me, mailbox: steady.mailbox }
+  const oldest = closing(await join(waiting))
+  for (let i = 0; i < 8; i++) await join(waiting)
+  assert.equal(await oldest, 'replaced')
+
+  // The mailbox goes when the pass ends, although its ticket would have lasted, and makes room.
+  assert.equal(await brief, 'expired')
+  await assert.rejects(connectRelay({ ...waiting, mailbox: short.mailbox }), code('unavailable'))
+  await join(await lodging())
+
+  // A relay that serves any route has no use for a pass and does not read it.
+  const anywhere = await startRelay({ origins: [app] })
+  t.after(() => anywhere.close())
+  const stranger = await actor()
+  for (let i = 0; i < 3; i++)
+    await join({ ...(await lodging(60_000, stranger)), url: url(anywhere) })
+})
+
+test("a crowd at a workspace's own relay makes room among itself, not by pushing out a visitor from elsewhere", async (t) => {
+  const sockets: ReturnType<typeof socketTo>[] = []
+  t.after(() => sockets.forEach((ws) => ws.terminate()))
+  // Resolves once the relay has taken the connection in, so that arrivals keep their order.
+  const visit = (relay: { port: number }, from?: string) =>
+    new Promise<ReturnType<typeof socketTo>>((resolve) => {
+      const ws = socketTo(url(relay), from ? { 'x-forwarded-for': from } : {})
+      sockets.push(ws)
+      ws.on('error', () => {})
+      ws.on('message', () => resolve(ws))
+    })
+  const still = (list: ReturnType<typeof socketTo>[]) => list.map((ws) => ws.readyState === ws.OPEN)
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 100))
+
+  // Told nothing about its visitors, it lets the one that has waited longest go.
+  const { relay: bare } = await embedded(t)
+  const unknown: ReturnType<typeof socketTo>[] = []
+  for (let i = 0; i < 33; i++) unknown.push(await visit(bare))
+  await settled()
+  assert.deepEqual(
+    still(unknown),
+    unknown.map((_, i) => i > 0)
+  )
+  // What a proxy says about them is enough to keep the one who came first, and alone.
+  const { relay } = await embedded(t)
+  const lone = await visit(relay, '203.0.113.7')
+  const crowd: ReturnType<typeof socketTo>[] = []
+  for (let i = 0; i < 40; i++) crowd.push(await visit(relay, '198.51.100.9'))
+  await settled()
+  assert.deepEqual(still([lone]), [true])
+  assert.deepEqual(
+    still(crowd),
+    crowd.map((_, i) => i >= 9)
+  )
 })
