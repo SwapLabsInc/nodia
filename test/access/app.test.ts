@@ -557,6 +557,7 @@ describe('through a relay', { concurrency: 3 }, () => {
         })
       const mine = await pairedAt()
       await first.page.addInitScript(() => {
+        sessionStorage.setItem('loads', String(Number(sessionStorage.getItem('loads') ?? 0) + 1))
         const transaction = IDBDatabase.prototype.transaction
         IDBDatabase.prototype.transaction = function (this: IDBDatabase, names, mode, options) {
           const other = sessionStorage.getItem('other tab')
@@ -577,6 +578,9 @@ describe('through a relay', { concurrency: 3 }, () => {
         { ...mine, pairedAt: mine.pairedAt + 1 }
       )
       await first.page.reload()
+      // This tab started with the old pairing. The first time it has something to store it finds
+      // the other one there and loads that, which is the second load from here.
+      await eventually(() => first.page.evaluate(() => sessionStorage.getItem('loads') === '2'))
       await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
       assert.equal(await first.page.evaluate(() => sessionStorage.getItem('other tab')), null)
       assert.deepEqual(await pairedAt(), { ...mine, pairedAt: mine.pairedAt + 1 })
