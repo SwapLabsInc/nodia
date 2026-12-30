@@ -54,7 +54,7 @@ async function world(t: TestContext, options: { old?: boolean } = {}) {
   const script: Record<string, (params: never) => unknown> = {
     'directory.fetch': () => ({}),
     'terminal.list': () => [info],
-    'terminal.attach': () => ({ cursor: 0, gap: false, info, leaseUntil: Date.now() + 300_000 }),
+    'terminal.attach': () => ({ cursor: 0, gap: false, shown: 0, info, leaseUntil: Date.now() + 300_000 }),
     'terminal.ack': () => ({}),
     'terminal.resize': () => ({}),
     'terminal.write': () => ({ duplicate: false }),
