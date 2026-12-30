@@ -38,7 +38,11 @@ const bare = ({ door, uuid, origin, agentId, message }) => ({
 function stop($) {
   const was = token
   token = undefined
-  if (was) Promise.resolve($.process.close({ token: was })).catch(() => {})
+  try {
+    if (was) $.process.close({ token: was }).catch(() => {})
+  } catch {
+    // Closed already, or never open.
+  }
 }
 
 function say($, message) {

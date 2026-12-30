@@ -111,7 +111,12 @@ export function entries(input: unknown, queued: string[] = []): Upsert[] {
   // a shell reads on where a terminal sees an order.
   const said = (text: string, max: number) => shown(uncoloured(text), max)
   if (handed) {
-    const at = queued.findLastIndex((typed) => plain.includes(typed))
+    // The one that it holds whole. A shorter one may be in the words around it by chance.
+    const at = queued.reduce(
+      (best, typed, index) =>
+        plain.includes(typed) && typed.length >= (queued[best]?.length ?? 0) ? index : best,
+      -1
+    )
     if (at < 0) return [note(uuid)]
     const [typed] = queued.splice(at, 1)
     return [{ do: 'chat.entry', key: uuid, kind: 'person', ...said(typed, chatLimits.text) }]

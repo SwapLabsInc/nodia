@@ -326,6 +326,12 @@ test('the bridge tells the host of turns, swaps and what became of a message', (
   assert.partialDeepStrictEqual(handed('Then stop.')[0], { kind: 'person', text: 'Then stop.' })
   // What was never seen queued cannot be told from the words around it.
   assert.partialDeepStrictEqual(handed('Who wrote this?')[0], { kind: 'note' })
+  // Two that wait, one of them a word of the machine's own: each is shown where it is handed over.
+  assert.deepEqual([typed('Now run them all.'), typed('new')], [[], []])
+  assert.deepEqual(
+    [handed('Now run them all.'), handed('new')].map(([entry]) => (entry as any).text),
+    ['Now run them all.', 'new']
+  )
 })
 
 const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
@@ -455,8 +461,8 @@ test('only the session whose terminal it is asks a phone, and has a chat', async
     [unknown, false, []]
   ] as const) {
     const apart = await bridged(env, behind)
-    await apart.ended
-    await eventually(() => apart.joined.length === says.length)
+    await Promise.race([apart.ended, pause(5_000)])
+    await eventually(() => apart.joined.length >= says.length)
     await pause(100)
     assert.deepEqual(apart.joined, says)
   }

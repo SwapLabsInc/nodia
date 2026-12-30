@@ -142,10 +142,10 @@ function chatOf(spec: Launch, typed: () => void) {
   // What became of each message, for whoever sends it again after a lost reply.
   const sends = new Map<string, Promise<Sent>>()
 
-  // Says only that there is something to read, and not again before it was read.
   // The request that is shown. None while the agent does not wait: then nobody is asked, whatever
   // its hook asks here, and a phone must not allow what the agent's settings are about to refuse.
-  const open = () => (status === 'waiting' && !away ? asks[0] : undefined)
+  const open = () => (status === 'waiting' ? asks[0] : undefined)
+  // Says only that there is something to read, and not again before it was read.
   function changed() {
     journal.ask = open()?.ask
     for (const reader of readers) {

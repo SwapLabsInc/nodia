@@ -564,6 +564,9 @@ test('another conversation in the same terminal is another chat', async (t) => {
   }
   await c.until(() => joins().length === 3)
   assert.equal(new Set(joins()).size, 3)
+  // Only the one that was resumed has a beginning that was never told.
+  const lost = c.told.flatMap((said) => (said.do === 'chat.join' ? [said.lost] : []))
+  assert.deepEqual(lost, [undefined, undefined, true])
   await c.say('third')
   assert.equal(spoken(await c.turned()), 'person third,agent You said: third')
 })
