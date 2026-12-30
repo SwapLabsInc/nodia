@@ -2962,6 +2962,60 @@ test('a long paste arrives whole, or stops where it was refused and says so', as
   assert.ok(taken === command && uncertain === 1)
 })
 
+test('a terminal whose process is gone is not shown as live, and leaves no connection behind', async () => {
+  const { TerminalSession } = await import('../../apps/mobile/src/session')
+  const terminal = { terminal: 'tm-0123456789abcdef', life: 'lf-0123456789abcdef' }
+  const run = async (state: 'running' | 'exited') => {
+    const info = { ...terminal, writer: 'you', state } as never
+    const open = new Set<{ onevent?: (event: object) => void }>()
+    const seen: string[] = []
+    let gone = false
+    const connect = async () => {
+      const closed = Promise.withResolvers<void>()
+      const channel = {
+        open: true,
+        closed: closed.promise,
+        onevent: undefined as ((event: object) => void) | undefined,
+        close() {
+          open.delete(channel)
+          closed.resolve()
+        },
+        async call() {
+          if (gone) throw new AccessFault('not_found', 'This terminal is no longer running')
+          return { cursor: 0, gap: false, info }
+        }
+      }
+      open.add(channel)
+      return channel as never
+    }
+    const session = new TerminalSession({} as never, info, connect, {
+      output() {},
+      skipped() {},
+      info() {},
+      uncertain() {},
+      status: (status) => void seen.push(status.kind === 'ended' ? status.code! : status.kind)
+    })
+    const running = session.run()
+    await eventually(() => seen.includes('live'))
+    gone = true
+    const [channel] = open
+    channel.onevent!({ event: 'terminal.detached', ...terminal, reason: 'ended' })
+    return { session, running, open, seen }
+  }
+  const cut = await run('running')
+  await cut.running
+  assert.equal(cut.seen.at(-1), 'not_found')
+  assert.equal(cut.open.size, 0)
+
+  // One that had finished keeps its last screen. Nothing says that it is lost.
+  const finished = await run('exited')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(finished.seen.at(-1), 'live')
+  finished.session.close()
+  await finished.running
+  assert.equal(finished.open.size, 0)
+})
+
 test('the publishing build refuses an origin that the app would have to share', async (t) => {
   const dir = scratch()
   t.after(() => sweep(dir))

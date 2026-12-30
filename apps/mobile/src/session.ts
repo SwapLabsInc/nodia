@@ -49,7 +49,11 @@ export class TerminalSession {
       this.listener.status({ kind: 'connecting' })
       try {
         const channel = await this.open()
-        await this.attach(channel)
+        await this.attach(channel).catch((error: unknown) => {
+          // Nobody else knows of this connection, and a relay allows each phone only so many.
+          channel.close()
+          throw error
+        })
         attempt = 0
         this.listener.status({ kind: 'live' })
         await channel.closed
@@ -97,6 +101,14 @@ export class TerminalSession {
     channel.onevent = (event) => {
       if (event.event === 'terminal.info' && event.info.life === this.info.life)
         this.learn(event.info)
+      // Its process is gone and the workspace is not. Asking again tells what became of it. One that
+      // had finished has nothing more to say, and what it said stays.
+      if (
+        event.event === 'terminal.detached' &&
+        event.life === this.info.life &&
+        this.info.state === 'running'
+      )
+        channel.close()
     }
     const { cursor, gap, info } = await channel.call('terminal.attach', {
       ...this.target,
