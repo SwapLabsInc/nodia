@@ -8,8 +8,9 @@ import { refreshLocal } from './authority'
 import { runInteractive } from '../../workspaces/service'
 import type { AccessRequest, AccessResult } from '../contract'
 import { runBroker } from './broker'
-import { access } from './index'
+import { access, capabilities, startPairing } from './index'
 import { latest, sync } from './publish'
+import { forget, kindOf, serving } from './reach'
 import {
   change,
   configured,
@@ -18,10 +19,12 @@ import {
   ownerKeys,
   read,
   readSecrets,
-  saveSecrets
+  saveSecrets,
+  unsettled
 } from './state'
+import { tailscaleSteps } from './steps'
 
-export const accessUsage = `nodia pair [--relay URL --app URL] [--selected ID…]
+export const accessUsage = `nodia pair [--via NAME] [--relay URL] [--app URL] [--selected ID…] [--list-only]
 nodia devices [revoke DEVICE | allow DEVICE see|open|start]
 nodia access status [--json] | enroll [ID…] | sync | include ID… | exclude ID…
 nodia access cold --url URL (write token on stdin) | cold --off
@@ -41,24 +44,38 @@ const call = <M extends AccessRequest['method']>(request: { method: M } & Input<
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const date = (time: number) => new Date(time).toLocaleString()
 
+const shell =
+  'Opening a workspace gives this phone its shell: it can run commands and use every login already in there.'
+
 async function pair(args: string[]) {
   const { values } = parseArgs({
     args,
     options: {
       relay: { type: 'string' },
       app: { type: 'string' },
-      selected: { type: 'string', multiple: true }
+      via: { type: 'string' },
+      selected: { type: 'string', multiple: true },
+      'list-only': { type: 'boolean' }
     }
   })
   const ids = values.selected?.map((id) => target.shape.workspace.parse(id))
   const { stdout, stderr } = process
-  const started = await call({
-    method: 'access.pair.start',
-    relay: values.relay === undefined ? undefined : relayUrl.parse(values.relay),
-    app: values.app === undefined ? undefined : relayUrl.parse(values.app),
-    include: ids ? 'selected' : 'all',
-    workspaces: ids
-  })
+  const relay = values.relay === undefined ? undefined : relayUrl.parse(values.relay)
+  const started = await startPairing(
+    {
+      method: 'access.pair.start',
+      relay,
+      app: values.app === undefined ? undefined : relayUrl.parse(values.app),
+      include: ids ? 'selected' : 'all',
+      workspaces: ids
+    },
+    {
+      via: values.via,
+      say: (text) => void stderr.write(text + '\n'),
+      // A relay reaches every workspace by itself. Without one, each machine needs a way in.
+      attend: relay || capabilities().relay ? undefined : tailscaleSteps
+    }
+  )
   const { invitation } = started
   let finished = false
   const cancel = () => {
@@ -67,47 +84,46 @@ async function pair(args: string[]) {
   }
   process.once('SIGINT', cancel)
   process.once('SIGTERM', cancel)
+  // What this means is said before anybody compares anything, because it is not asked again.
+  const which = ids ? 'the workspaces you selected' : 'all your current and future workspaces'
   stdout.write(
-    (ids
-      ? 'This phone will see the workspaces you selected.\n'
-      : 'This phone will see all your current and future workspaces.\n') +
+    (values['list-only']
+      ? `This phone will see ${which}. It may only look at the list.\n`
+      : `This phone will see ${which}, and may open them.\n${shell}\nPass --list-only for a phone that may only look at the list.\n`) +
       started.preview
         .map(
           (p) =>
             `  ${p.state === 'excluded' ? 'not included' : 'included'}  ${p.label}${p.reason ? '  (' + p.reason + ')' : ''}\n`
         )
-        .join('')
+        .join('') +
+      (started.preview.some((p) => p.state === 'enrolled' || p.state === 'deferred')
+        ? ''
+        : 'Nothing is there for it to open yet. Start a workspace, and it appears on the phone by itself.\n')
   )
   stdout.write(
     '\n' +
       (await toString(started.link, { type: 'terminal', small: true, errorCorrectionLevel: 'L' }))
   )
   stdout.write(
-    `\nInstall the app from ${new URL(started.link).origin}, open it, then scan this code inside the app.\nNo camera? Enter ${started.code}. Expires ${date(started.expiresAt)}.\n`
+    `\nInstall the app from ${new URL(started.link).origin}, open it, then scan this code inside the app.\n${started.code ? `No camera? Enter ${started.code}. ` : ''}Expires ${date(started.expiresAt)}.\n`
   )
   for (;;) {
     const status = await call({ method: 'access.pair.status', invitation })
     if (status.state === 'verify' && status.candidate) {
-      const { label, platform, verification } = status.candidate
+      const { label, platform, verification, account } = status.candidate
       const prompt = createInterface({ input: process.stdin, output: stderr })
+      // The account is a hint from the network. The number is what proves who is on the other side.
       stdout.write(
-        `\n${label} (${platform}) wants to connect. Its screen must show this number:\n\n    ${verification.slice(0, 3)} ${verification.slice(3)}\n\n`
+        `\n${label} (${platform}) wants to connect. Its screen must show this number:\n\n    ${verification.slice(0, 3)} ${verification.slice(3)}\n\n${account ? `It is signed in to Tailscale as ${account}, like this computer.\n` : ''}`
       )
       const same = await prompt.question('Same number on the phone? [y/N] ')
+      prompt.close()
       if (!/^y(es)?$/i.test(same.trim())) {
-        prompt.close()
         finished = true
         await call({ method: 'access.pair.cancel', invitation })
         throw new Error('Pairing cancelled.')
       }
-      stdout.write(
-        'Opening a workspace gives this phone its shell: it can run commands and use every login already in there.\n'
-      )
-      const open = await prompt.question(
-        'Allow it to open workspaces? Otherwise it only sees the list. [y/N] '
-      )
-      prompt.close()
-      const attach = /^y(es)?$/i.test(open.trim())
+      const attach = !values['list-only']
       const { replication } = await call({
         method: 'access.pair.approve',
         invitation,
@@ -145,7 +161,9 @@ async function manage(args: string[]) {
     case 'broker':
       return runBroker()
     case 'sync':
-      if (rest[0] === '--background') return void (configured() && read().enabled && (await sync()))
+      // Also with phone access off, while something is left to take away or to undo.
+      if (rest[0] === '--background')
+        return void (configured() && unsettled(read()) && (await sync()))
       return report((await call({ method: 'access.sync' })).replication)
     case 'enroll': {
       const { enrollment, replication } = await call({
@@ -213,22 +231,49 @@ async function manage(args: string[]) {
         throw new Error(
           'This forgets every phone and creates a new network. Pass --confirm, then pair again.'
         )
+      if (configured()) {
+        // A reset forgets what there is to take away, so this is the last chance to do it.
+        const left = await forget()
+        if (left.length)
+          console.log(
+            `${left.length} address(es) could not be taken away, because where they are did not answer. They are forgotten now.`
+          )
+      }
       await erase()
       return console.log('Phone access was reset. Run nodia pair.')
     case undefined:
     case 'status': {
       const capabilities = await call({ method: 'access.capabilities' })
+      const state = configured() ? read() : undefined
+      const leaving = state?.leaving?.length ?? 0
       if (rest[0] === '--json') {
         const owner = capabilities.network && (await ownerKeys()).owner.key
-        return console.log(JSON.stringify({ ...capabilities, owner }))
+        // Addresses are shown here and nowhere else: whoever knows one can knock at it.
+        const workspaces = (state?.rows ?? []).map((row) => ({
+          workspace: row.workspace,
+          kind: kindOf(state!, row),
+          url: serving(state!, row.workspace)?.url,
+          missing: state!.failures[row.workspace]
+        }))
+        return console.log(JSON.stringify({ ...capabilities, owner, workspaces, leaving }))
       }
-      if (!capabilities.enabled) return console.log('Phone access is off. Run nodia pair.')
+      if (!capabilities.enabled && !leaving)
+        return console.log('Phone access is off. Run nodia pair.')
       console.log(
         `Relay ${capabilities.relay ?? 'none'}, app ${capabilities.app ?? 'none'}, keys in ${keyStorage() === 'system' ? 'the system credential store' : 'a private file'}.`
       )
-      const { enrollment, replication } = await call({ method: 'access.list' })
-      for (const e of enrollment)
-        console.log([e.workspace, e.state, e.label, e.reason ?? ''].join('\t'))
+      const { enrollment, rows, replication } = await call({ method: 'access.list' })
+      const now = read()
+      for (const e of enrollment) {
+        const row = rows.find((r) => r.workspace === e.workspace)
+        const kind = row ? kindOf(now, row) : ''
+        console.log([e.workspace, e.state, e.label, kind, e.reason ?? ''].join('\t'))
+      }
+      const left = now.leaving?.length ?? 0
+      if (left)
+        console.log(
+          `${left} address(es) of workspaces that left are still to be taken away. Nodia tries again every time it syncs.`
+        )
       return report(replication)
     }
   }
@@ -282,6 +327,11 @@ async function authority([action, ...args]: string[]) {
   const maxLeaseMs = hours(values['lease-hours'], 4)
   const workspaces = positionals.map((id) => target.shape.workspace.parse(id))
   if (!workspaces.length) throw new Error('Name each workspace it may manage.')
+  // It runs somewhere else, and a relay is the only place where this computer and phones find it.
+  if (!capabilities().relay)
+    throw new Error(
+      'A lifecycle authority is reached through a relay, and none is configured. Run nodia pair --relay URL first.'
+    )
   await change((s) => {
     const key = keySchema.parse(values.key)
     if (s.authority && s.authority.key !== key)
