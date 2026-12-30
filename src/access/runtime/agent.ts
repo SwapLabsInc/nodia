@@ -13,7 +13,9 @@ export async function runAgent(workspace: string, program: string, args: string[
   const options = split < 0 ? args : args.slice(0, split)
   const fresh = options.includes('--new')
   const word = options.find((o) => !o.startsWith('--'))
-  const kind = terminalInfo.shape.kind.parse(argv ? 'task' : (word ?? 'shell')) as TerminalInfo['kind']
+  const kind = terminalInfo.shape.kind.parse(
+    argv ? 'task' : (word ?? 'shell')
+  ) as TerminalInfo['kind']
   if (kind === 'task' && !argv?.length) throw new Error('Pass a command after --')
   const saved = load(workspace)
   const dir = directory(workspace)

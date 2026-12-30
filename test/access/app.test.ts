@@ -2839,6 +2839,47 @@ test(
   }
 )
 
+test('a terminal that this phone already types in gets its size with every connection', async () => {
+  const { TerminalSession } = await import('../../apps/mobile/src/session')
+  const info = {
+    terminal: 'tm-0123456789abcdef',
+    life: 'lf-0123456789abcdef',
+    kind: 'shell',
+    title: 'Shell',
+    state: 'running',
+    createdAt: 1,
+    cols: 80,
+    rows: 24,
+    writer: 'you',
+    activity: 'unknown'
+  } as const
+  const sent: unknown[] = []
+  let closed = () => {}
+  const open = async () =>
+    ({
+      open: true,
+      closed: new Promise<void>((resolve) => (closed = resolve)),
+      close: () => closed(),
+      call: async (method: string, params: object) => {
+        if (method === 'terminal.resize') sent.push(params)
+        return { cursor: 0, gap: false, info }
+      }
+    }) as never
+  const quiet = () => {}
+  const listener = { output: quiet, skipped: quiet, info: quiet, uncertain: quiet, status: quiet }
+  const session = new TerminalSession({} as never, info, open, listener)
+  // The screen is there before the connection is.
+  session.resize({ cols: 40, rows: 30 })
+  const running = session.run()
+  await eventually(() => sent.length === 1)
+  session.reconnect()
+  await eventually(() => sent.length === 2)
+  session.close()
+  await running
+  const { terminal, life } = info
+  assert.deepEqual(sent[1], { terminal, life, cols: 40, rows: 30 })
+})
+
 test('the publishing build refuses an origin that the app would have to share', async (t) => {
   const dir = scratch()
   t.after(() => sweep(dir))

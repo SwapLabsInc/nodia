@@ -103,6 +103,9 @@ export class TerminalSession {
     this.channel = channel
     for (const [at, bytes] of early) receive(at, bytes)
     this.learn(info)
+    // The screen may have been turned, or its keyboard opened, while nobody was connected.
+    const { size } = this
+    if (size && (size.cols !== info.cols || size.rows !== info.rows)) this.resize(size)
   }
   private learn(info: TerminalInfo) {
     const mine = this.info.writer !== 'you' && info.writer === 'you'
