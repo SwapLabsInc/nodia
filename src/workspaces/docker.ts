@@ -1,111 +1,328 @@
-import { checkout, execute, type Command, type Provider, type Handle } from './provider'
+import { randomInt } from 'node:crypto'
+import { z } from 'zod'
+import {
+  attempt,
+  attempted,
+  checkout,
+  settled,
+  ssh,
+  word,
+  type Command,
+  type Options,
+  type Outcome,
+  type Provider
+} from './provider'
 
-function docker(args: string[]): Command {
-  return { program: 'docker', args }
+// A session over SSH that is not a terminal often has a shorter PATH than a terminal there, on a
+// Mac above all. These places are looked in after the session's own.
+const places = ['/usr/local/bin', '/opt/homebrew/bin', '$HOME/.docker/bin', '/usr/bin']
+const usual = `PATH="$PATH:${places.join(':')}"\n`
+
+// Where `docker` runs: on this computer, or on a machine reached over SSH.
+export type Engine = {
+  host?: string
+  // Goes in front of a script, so that it finds `docker` where the session's PATH does not reach.
+  path: string
+  docker: (args: string[], terminal?: boolean) => Command
+  // A script on the machine that has the engine, outside every container.
+  shell: (script: string, terminal?: boolean) => Command
+}
+export const here: Engine = {
+  path: '',
+  docker: (args) => ({ program: 'docker', args }),
+  shell: (script) => ({ program: '/bin/sh', args: ['-c', script] })
+}
+// `docker --host ssh://` would connect with options of its own. Ours have to apply.
+export const there = (host: string): Engine => ({
+  host,
+  path: usual,
+  docker: (args, terminal) =>
+    ssh(host, usual + 'exec docker ' + args.map(word).join(' '), terminal),
+  shell: (script, terminal) => ssh(host, script, terminal)
+})
+
+export type Place = { socket: string; container?: string }
+export const contained = <T extends { socket?: string }>(target: T): target is T & Place =>
+  target.socket !== undefined
+
+// Answers with one word, or with the socket, so that every way of being unusable has its own name.
+function probe(engine: Engine) {
+  const context = engine.host ? undefined : process.env.DOCKER_CONTEXT
+  const chosen = engine.host || context ? undefined : process.env.DOCKER_HOST
+  const find = chosen
+    ? `at=${word(chosen)}`
+    : `at=$(docker context inspect --format '{{.Endpoints.docker.Host}}'${
+        context ? ' -- ' + word(context) : ''
+      } 2>/dev/null) || at=`
+  // Something called docker that cannot be run is not the same as no Docker at all.
+  const broken = engine.path
+    ? `  for place in ${places.map((p) => `"${p}"`).join(' ')}; do
+    if [ -e "$place/docker" ] || [ -L "$place/docker" ]; then echo broken; exit 0; fi
+  done
+`
+    : ''
+  return `${engine.path}if ! command -v docker >/dev/null 2>&1; then
+${broken}  echo missing
+  exit 0
+fi
+${find}
+line='
+'
+case "$at" in
+  ''|*"$line"*) echo unclear; exit 0;;
+  unix:///*) ;;
+  *) echo elsewhere; exit 0;;
+esac
+if docker --host "$at" version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+  printf 'ready %s\\n' "$at"
+  exit 0
+fi
+at=\${at#unix://}
+if [ -S "$at" ] && ! { [ -r "$at" ] && [ -w "$at" ]; }; then echo denied; else echo stopped; fi`
 }
 
-export function dockerTarget(): Handle<'docker'> {
-  const context = process.env.DOCKER_CONTEXT
-  const socket =
-    (!context && process.env.DOCKER_HOST) ||
-    execute(
-      docker([
-        'context',
-        'inspect',
-        '--format',
-        '{{.Endpoints.docker.Host}}',
-        ...(context ? ['--', context] : [])
-      ])
-    ).text
-  if (!/^unix:\/\/\/[^\r\n\0]+$/.test(socket))
-    throw new Error('Docker requires a local Unix socket. Select a local context.')
-  execute(docker(['--host', socket, 'version', '--format', '{{.Server.Version}}']), {
-    timeout: 15000
-  })
-  return { provider: 'docker', socket }
+export const control = (host: string) =>
+  `Whoever may use Docker on ${host} has full control of that machine.`
+
+function refusal(problem: string, host?: string) {
+  const machine = host ?? 'this computer'
+  const again = ', then run nodia up again.'
+  switch (problem) {
+    case 'missing':
+      return `No docker command on ${machine}: install Docker (https://docs.docker.com/engine/install/)${again}`
+    case 'broken':
+      return `The docker on ${machine} is outside the PATH of an SSH session and cannot be run: repair Docker there${again}`
+    case 'denied':
+      return `Your account on ${machine} may not use Docker: ask its administrator for access${again} Whoever may use Docker on a machine has full control of it.`
+    case 'stopped':
+      return `Docker on ${machine} is not running: start it${again}`
+    case 'unreachable':
+      return `Cannot reach ${machine} over SSH: check that "ssh ${machine}" connects without a prompt${again}`
+    case 'elsewhere':
+      return `Docker on ${machine} uses an engine on another machine: select a context with a local Unix socket${again}`
+    default:
+      return `Docker on ${machine} gave no clear answer: check that "${
+        host ? `ssh ${host} ` : ''
+      }docker version" prints its versions and nothing else${again}`
+  }
 }
 
-export function container(target: Handle<'docker'>, id: string): Provider {
-  const name = 'nodia-' + id
-  const label = 'io.swaplabs.nodia.workspace'
-  const cmd = (...args: string[]) => docker(['--host', target.socket, ...args])
-  const run = (...args: string[]) => execute(cmd(...args)).text
-  function inspect() {
-    const value = run(
-      'container',
-      'inspect',
-      '--format',
-      `{{.Id}} {{index .Config.Labels "${label}"}} {{.State.Status}}`,
-      target.container ?? name
+export function dockerTarget(engine: Engine = here): { socket: string } {
+  const r = attempt(engine.shell(probe(engine)), { timeout: 45000 })
+  // Only 255 is SSH itself failing. With any other outcome the machine was reached.
+  const lost = r.status === 255 || (r.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+  const answer =
+    engine.host && lost ? 'unreachable' : r.error || r.status !== 0 ? 'unclear' : r.stdout.trim()
+  const socket = /^ready (unix:\/\/\/[^\r\n\0]+)$/.exec(answer)?.[1]
+  if (!socket) throw new Error(refusal(answer, engine.host))
+  return { socket }
+}
+
+const label = 'io.swaplabs.nodia.workspace'
+const reserved = 'io.swaplabs.nodia.access-port'
+const format = `{"id":{{json .Id}},"state":{{json .State.Status}},"labels":{{json .Config.Labels}},"ports":{{json .HostConfig.PortBindings}},"live":{{json .NetworkSettings.Ports}},"network":{{json .HostConfig.NetworkMode}}}`
+// The identity on one line, for a script that has to check it without a parser.
+const brief = `{{.Id}} {{.State.Status}} {{index .Config.Labels "${label}"}}`
+const bindings = z
+  .record(z.string(), z.array(z.object({ HostIp: z.string(), HostPort: z.string() })).nullable())
+  .nullable()
+const facts = z.object({
+  id: z.string().regex(/^[a-f0-9]{64}$/),
+  state: z.string(),
+  labels: z.record(z.string(), z.string()).nullable(),
+  ports: bindings,
+  live: bindings,
+  network: z.string()
+})
+type Facts = z.infer<typeof facts>
+// Docker names the address it could not bind, and finds that out only when a container starts.
+const taken = (start: Outcome, port: number | string) =>
+  start.status !== 0 && new RegExp(`127\\.0\\.0\\.1:${port}(?!\\d)`).test(start.stderr ?? '')
+// Whether something the container is set to publish is not out at the moment.
+const unpublished = ({ ports, live }: Facts) =>
+  Object.entries(ports ?? {}).some(([port, wanted]) =>
+    (wanted ?? []).some(
+      (w) => !live?.[port]?.some((l) => l.HostIp === w.HostIp && l.HostPort === w.HostPort)
     )
-    const [key, owner, state] = value.split(' ')
+  )
+
+// After a restart nobody may be there to start phone access again, so the container does it itself.
+const main = `for dir in "$HOME"/.nodia-runtime/ws-*; do
+  [ -f "$dir/runtime.cjs" ] && node "$dir/runtime.cjs" start "\${dir##*/}" >/dev/null 2>&1
+done
+while :; do sleep 3600; done`
+
+export function container(engine: Engine, target: Place, id: string): Provider {
+  const name = 'nodia-' + id
+  const at = ['--host', target.socket]
+  const cmd = (...args: string[]) => engine.docker([...at, ...args])
+  // Over SSH only 255 is the connection failing. Any other code is Docker's own.
+  const blamed = (command: Command, r: Outcome): Command =>
+    engine.host && !r.error && r.status !== 255 ? { ...command, program: 'docker' } : command
+  function call(command: Command, options?: Options) {
+    const r = attempt(command, options)
+    return settled(blamed(command, r), r).text
+  }
+  const run = (...args: string[]) => call(cmd(...args))
+  const reading = () => cmd('container', 'inspect', '--format', format, target.container ?? name)
+  function read(text: string) {
+    let found
+    try {
+      found = facts.parse(JSON.parse(text))
+    } catch {
+      /* Not an answer we can check. */
+    }
     if (
-      !/^[a-f0-9]{64}$/.test(key) ||
-      owner !== id ||
-      (target.container && target.container !== key)
+      !found ||
+      found.labels?.[label] !== id ||
+      (target.container && target.container !== found.id)
     )
       throw new Error('Docker workspace identity mismatch.')
-    return { key, state }
+    return found
   }
+  const inspect = () => read(call(reading()))
+  const refuse = (message: string) => `{ echo ${word('Nodia: ' + message)} >&2; exit 1; }`
+  // The start of a script that makes sure of the container itself: one round trip for the check
+  // and the command, with nothing able to change in between. `$key` is the container from there.
+  function verified(running: boolean) {
+    const known = target.container
+      ? `[ "$key" = ${word(target.container)} ]`
+      : `[ \${#key} -eq 64 ] && case "$key" in *[!0-9a-f]*) false;; esac`
+    return `${engine.path}found=$(docker ${at.map(word).join(' ')} container inspect --format ${word(brief)} ${word(
+      target.container ?? name
+    )} 2>/dev/null) || ${refuse('docker failed. Check connectivity, permissions and workspace ownership.')}
+key=\${found%% *}
+rest=\${found#* }
+[ "\${rest#* }" = ${word(id)} ] && ${known} || ${refuse('Docker workspace identity mismatch.')}
+${running ? `[ "\${rest%% *}" = running ] || ${refuse('Run nodia resume first.')}\n` : ''}`
+  }
+  const occupied = (port: string) =>
+    `Port ${port}${engine.host ? ' on ' + engine.host : ''} belongs to this workspace and another program is using it. Stop that program, then run nodia resume again.`
+  // Only a machine that may come back while its owner is away restarts containers by itself.
+  const policy = engine.host ? 'unless-stopped' : undefined
   return {
     seed: 'git',
-    async create({ workspace, ports }, seed) {
+    async create({ workspace, ports = [] }, seed) {
       const image = workspace?.image ?? 'node:24-bookworm'
-      const key = execute(
-        cmd(
-          'create',
-          '--label',
-          label + '=' + id,
-          '--name',
-          name,
-          '--init',
-          '--workdir',
-          '/workspace',
-          '--security-opt',
-          'no-new-privileges',
-          '--cap-drop',
-          'ALL',
-          '--pids-limit',
-          '512',
-          '--cpus',
-          String(workspace?.cpu ?? 2),
-          '--memory',
-          (workspace?.memory ?? '4GB').slice(0, -1).toLowerCase(),
-          ...(ports ?? []).flatMap((p) => ['--publish', `127.0.0.1:${p}:${p}`]),
-          '--entrypoint',
-          '/bin/sh',
-          image,
-          '-c',
-          'while :; do sleep 3600; done'
-        ),
-        { timeout: 600000 }
-      ).text
-      if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Cannot verify Docker container ID.')
-      target.container = key
-      inspect()
-      run('start', key)
-      execute(cmd('exec', '-i', key, '/bin/sh', '-c', checkout), { input: seed })
+      const tried = new Set(ports)
+      for (let left = 5; ; left--) {
+        // A phone's address contains this number, so Docker may not pick another after a restart.
+        let access = 20000 + randomInt(10000)
+        while (tried.has(access)) access = 20000 + randomInt(10000)
+        tried.add(access)
+        const key = call(
+          cmd(
+            'create',
+            '--label',
+            label + '=' + id,
+            '--label',
+            reserved + '=' + access,
+            '--name',
+            name,
+            '--init',
+            '--workdir',
+            '/workspace',
+            '--security-opt',
+            'no-new-privileges',
+            '--cap-drop',
+            'ALL',
+            '--pids-limit',
+            '512',
+            '--cpus',
+            String(workspace?.cpu ?? 2),
+            '--memory',
+            (workspace?.memory ?? '4GB').slice(0, -1).toLowerCase(),
+            ...[...ports, access].flatMap((p) => ['--publish', `127.0.0.1:${p}:${p}`]),
+            ...(policy ? ['--restart', policy] : []),
+            '--entrypoint',
+            '/bin/sh',
+            image,
+            '-c',
+            main
+          ),
+          { timeout: 600000 }
+        )
+        if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Cannot verify Docker container ID.')
+        target.container = key
+        inspect()
+        const start = cmd('start', key)
+        const started = attempt(start)
+        if (!taken(started, access)) {
+          settled(blamed(start, started), started)
+          break
+        }
+        run('rm', '--force', '--volumes', key)
+        delete target.container
+        if (left === 1)
+          throw new Error(
+            'Five ports in a row were taken. Run nodia destroy --confirm, then nodia up again.'
+          )
+      }
+      call(cmd('exec', '-i', target.container, '/bin/sh', '-c', checkout), { input: seed })
     },
     async command(script, tty = script === undefined) {
-      const { key, state } = inspect()
-      if (state !== 'running') throw new Error('Run nodia resume first.')
-      return cmd(
-        'exec',
-        '-i',
-        ...(tty && process.stdin.isTTY ? ['-t'] : []),
-        key,
-        '/bin/sh',
-        ...(script === undefined ? [] : ['-c', script])
+      const terminal = tty && process.stdin.isTTY
+      const exec = ['docker', ...at, 'exec', '-i', ...(terminal ? ['-t'] : [])].map(word).join(' ')
+      return engine.shell(
+        `${verified(true)}exec ${exec} "$key" /bin/sh${script === undefined ? '' : ' -c ' + word(script)}`,
+        terminal
       )
     },
+    async host(script) {
+      return engine.shell(`(\n${verified(false)}) || exit 1\n${script}`)
+    },
+    async port(limit = 10000) {
+      // One machine that does not answer must not hold up whoever is asking about the others.
+      const asked = reading()
+      const r = await attempted(asked, Math.min(limit, 10000))
+      const found = read(settled(blamed(asked, r), r).text)
+      const port = found.labels?.[reserved]
+      if (port === undefined) return undefined
+      // A stopped container publishes nothing. Then only what it will publish can be checked.
+      const running = found.state === 'running' || found.state === 'paused'
+      const out = (where: Facts['ports']) => {
+        const there = where?.[port + '/tcp']
+        return there?.length === 1 && there[0].HostIp === '127.0.0.1' && there[0].HostPort === port
+      }
+      if (!/^[1-9]\d{3,4}$/.test(port) || !out(found.ports) || (running && !out(found.live)))
+        throw new Error(
+          'The port this workspace reserved for phone access is not published. Run nodia resume to publish it again.'
+        )
+      return Number(port)
+    },
     async pause() {
-      const { key, state } = inspect()
+      const { id: key, state } = inspect()
+      // A machine that restarts must not start what was paused. Resume puts the policy back, and
+      // either of the two repairs what the other left half done.
+      if (policy) run('update', '--restart', 'no', key)
       if (state !== 'paused') run('pause', key)
     },
     async resume() {
-      const { key, state } = inspect()
+      const { id: key, state, labels } = inspect()
       if (state === 'paused') run('unpause', key)
-      else if (state !== 'running') run('start', key)
+      else if (state !== 'running') {
+        const start = cmd('start', key)
+        const started = attempt(start)
+        const port = labels?.[reserved] ?? ''
+        if (/^\d+$/.test(port) && taken(started, port)) throw new Error(occupied(port))
+        settled(blamed(start, started), started)
+      }
+      if (policy) run('update', '--restart', policy, key)
+    },
+    async published() {
+      const found = inspect()
+      if (found.state !== 'running' || !unpublished(found)) return
+      // Docker 29 publishes nothing for a container any more once a start failed on a taken port,
+      // though its settings still list every port. Joining its network again brings them back.
+      const network = found.network === 'default' ? 'bridge' : found.network
+      attempt(cmd('network', 'disconnect', network, found.id))
+      const joined = attempt(cmd('network', 'connect', network, found.id))
+      const port = found.labels?.[reserved] ?? ''
+      if (/^\d+$/.test(port) && taken(joined, port)) throw new Error(occupied(port))
+      if (joined.status !== 0 || unpublished(inspect()))
+        throw new Error(
+          'This workspace runs, but Docker did not publish its ports again. Your work is still there: reach it with nodia shell, and run nodia resume to try once more.'
+        )
     },
     async destroy() {
       if (
@@ -118,7 +335,7 @@ export function container(target: Handle<'docker'>, id: string): Provider {
         )
       )
         return
-      const { key } = inspect()
+      const { id: key } = inspect()
       run('rm', '--force', '--volumes', key)
     }
   }

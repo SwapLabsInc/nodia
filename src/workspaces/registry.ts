@@ -6,16 +6,17 @@ import { atomic } from '../acceleration'
 import { exclusive } from '../policy'
 
 import { host, state, workspaceName } from './schema'
+const socket = z.string().regex(/^unix:\/\/\/[^\r\n\0]+$/)
+const container = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/)
+  .optional()
 const target = z.discriminatedUnion('provider', [
-  z.strictObject({
-    provider: z.literal('docker'),
-    socket: z.string().regex(/^unix:\/\/\/[^\r\n\0]+$/),
-    container: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/)
-      .optional()
-  }),
-  z.strictObject({ provider: z.literal('ssh'), host }),
+  z.strictObject({ provider: z.literal('docker'), socket, container }),
+  // Without a socket it is a directory in the account's home, from before SSH machines ran containers.
+  z
+    .strictObject({ provider: z.literal('ssh'), host, socket: socket.optional(), container })
+    .refine((t) => t.socket !== undefined || t.container === undefined),
   z.strictObject({
     provider: z.literal('luxor'),
     instance: z

@@ -13,6 +13,7 @@ import {
 import { connectRelay } from '../../src/access/protocol/relay-client'
 import type { Payloads } from '../../src/access/protocol/schema'
 import { openEnvelope, verifySnapshot, type Verified } from '../../src/access/protocol/snapshot'
+import { standIn } from './container-host'
 import { scratch, sweep } from './guest'
 import type { Actor } from './network'
 
@@ -38,6 +39,8 @@ HOME="${hosts}/$2" SHELL=/bin/sh NODIA_TEST_INTERVAL_MS=100 PATH="${hosts}/$2/bi
 `
   )
   chmodSync(join(bin, 'ssh'), 0o755)
+  // A machine over SSH needs Docker. The pretend hosts inherit this PATH and so find this one.
+  standIn(bin)
   const env: NodeJS.ProcessEnv = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: home,

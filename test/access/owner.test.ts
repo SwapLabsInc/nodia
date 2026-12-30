@@ -122,7 +122,7 @@ test('one pairing before any workspace exists also covers the ones created later
   const shell = await p.channel.call('terminal.create', { kind: 'shell', cols: 80, rows: 24 })
   await p.attach(shell)
   await p.write(shell, 'cat a; pwd\n')
-  await p.sees(/hi\s+.*\/repo/)
+  await p.sees(/hi\s+.*\/workspace/)
   const listed = await pc.rpc({ method: 'access.list' })
   assert.deepEqual(
     listed.enrollment.map((e) => e.state),
