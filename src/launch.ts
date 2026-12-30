@@ -287,12 +287,19 @@ export async function workspaceOf(key: string, limitMs = 15000) {
   }
 }
 
-export async function configureAcceleration(revision: string, enabled: boolean) {
+// `said` hears which workspace Luxor names for the key, or that it names none, whether or not
+// the choice is then saved: whoever remembered something else has to know.
+export async function configureAcceleration(
+  revision: string,
+  enabled: boolean,
+  said?: (key: string, workspace: string | undefined) => void
+) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   return exclusive(join(root, 'setup'), async () => {
     const { key } = readCredential()
     if (!key) throw new Fault('key')
     const workspaceId = await workspaceOf(key)
+    said?.(key, workspaceId || undefined)
     if (
       !workspaceId ||
       readCredential().key !== key ||
@@ -300,8 +307,6 @@ export async function configureAcceleration(revision: string, enabled: boolean) 
     )
       throw new Fault('plan_changed')
     setChoice(workspaceId, enabled)
-    // For whoever shows the choice next: Luxor has just said whose key this is.
-    return { key, workspaceId }
   })
 }
 

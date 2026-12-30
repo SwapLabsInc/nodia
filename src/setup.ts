@@ -11,6 +11,7 @@ import { agentHome, promptKey, readCredential, removeCredential, saveCredential 
 import { localHub } from './hub'
 import { browserKey, browserLogin } from './luxor'
 import { hubState, ensureRuntime, snapshotId, startHub, stopManagedHub } from './runtime'
+import { forgetWorkspace } from './settings'
 
 type Account = ReturnType<typeof readCredential>
 
@@ -224,6 +225,8 @@ export async function onboard(mode: string, args: string[], rpc?: { token?: stri
         'Stop the hub first. To disconnect its users and sign out, run nodia logout tenki --stop-hub.'
       )
     removeCredential()
+    // What was remembered about that key's account goes with it.
+    forgetWorkspace()
     account = readCredential()
   }
   if (rpc && setup && !account.key && !rpc.token) throw new Fault('key')

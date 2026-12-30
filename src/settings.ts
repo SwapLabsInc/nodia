@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -95,6 +95,11 @@ function recall(key: string) {
   }
 }
 
+// At sign-out, and when Luxor names no workspace for the key any more.
+export function forgetWorkspace() {
+  rmSync(memory, { force: true })
+}
+
 function remember(key: string, workspace: string) {
   try {
     const kept = z
@@ -109,7 +114,8 @@ function remember(key: string, workspace: string) {
     mkdirSync(root, { recursive: true, mode: 0o700 })
     durable(memory, JSON.stringify(remembered.parse({ version: 1, key: mark(key), workspace })))
   } catch {
-    // Then Luxor is asked again next time.
+    // Better nothing than what was there before. Luxor is asked again next time.
+    forgetWorkspace()
   }
 }
 
@@ -192,8 +198,11 @@ async function list(ask: boolean) {
 async function save({ id, value, revision }: Extract<Request, { method: 'settings.set' }>) {
   if (id === 'acceleration') {
     if (value !== 'on' && value !== 'off') throw new Fault('invalid_request')
-    const { key, workspaceId } = await configureAcceleration(revision, value === 'on')
-    return remember(key, workspaceId)
+    // Saving asks Luxor whose key this is. What it says replaces what was remembered, also
+    // when it is the reason why this choice is refused: the next look is then right.
+    return configureAcceleration(revision, value === 'on', (key, workspace) =>
+      workspace ? remember(key, workspace) : forgetWorkspace()
+    )
   }
   const chosen = awayChoices.find((ms) => short(ms) === value)
   if (id !== 'away' || chosen === undefined) throw new Fault('invalid_request')
