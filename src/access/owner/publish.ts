@@ -46,7 +46,7 @@ import {
   Missing,
   rehome,
   retire,
-  roundLimitMs,
+  roundMs,
   serving,
   skipped,
   slow,
@@ -843,7 +843,7 @@ async function pass(options: SyncOptions, looked?: Found) {
       )
       await news()
     })
-    if ((await within(roundLimitMs, Promise.all([lanes(work), shared]))) === 'late')
+    if ((await within(roundMs, Promise.all([lanes(work), shared]))) === 'late')
       await change((s) => {
         for (const workspace of pending) s.failures[workspace] = slow
       })

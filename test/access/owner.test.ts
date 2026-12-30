@@ -1102,7 +1102,33 @@ describe('without a relay', { concurrency: 6 }, () => {
       assert.deepEqual(runtimes(pc, 'one'), [])
       assert.equal(existsSync(join(pc.home, '.nodia', 'access')), false)
     }
-    await Promise.all([here(true), here(false), nowhere()])
+    const nothingOpens = async () => {
+      const { pc } = alone(t)
+      pc.tailscale()
+      const there = pc.tailscale('one')
+      await pc.up('first', 'one')
+      await pairWith(pc, await actor())
+      await settled(pc, 1)
+      // The only workspace can no longer be reached, and another phone is paired all the same.
+      there.set({ down: true })
+      await pc.rpc({ method: 'access.sync' })
+      const pairing = pc.nodia(['pair'])
+      const open = await eventually(() =>
+        (stateOf(pc).pairings ?? []).find((p: { paired?: true; here?: number }) => p.here)
+      )
+      // Once the invitation is out, it is cancelled.
+      const { invitation } = open
+      await eventually(
+        async () => (await pc.rpc({ method: 'access.pair.status', invitation })).state === 'waiting'
+      )
+      await pc.rpc({ method: 'access.pair.cancel', invitation })
+      // It is told what is the matter with it, and not to start a workspace that is running.
+      const { stdout } = await pairing
+      assert.match(stdout, /included {2}first {2}\(Tailscale on its machine is not running/)
+      assert.match(stdout, /None of them can be opened from the phone yet/)
+      assert.doesNotMatch(stdout, /Start a workspace/)
+    }
+    await Promise.all([here(true), here(false), nowhere(), nothingOpens()])
   })
 
   test('--via names the workspace to pair through, whatever else there is', async (t) => {
@@ -1125,12 +1151,13 @@ describe('without a relay', { concurrency: 6 }, () => {
     // A relay is configured, and the person asked for this workspace all the same.
     const pairing = pc.nodia(['pair', '--via', 'second'])
     await eventually(() => stateOf(pc).pairings?.[0]?.workspace === workspaceId && two.served()[0])
-    await eventually(() => existsSync(join(pc.home, '.nodia', 'access', 'invitations')))
-    const { stdout } = await eventually(async () => {
-      const [id] = stateOf(pc).pairings.map((p: { invitation: string }) => p.invitation)
-      await pc.rpc({ method: 'access.pair.cancel', invitation: id })
-      return pairing
-    })
+    // Once the invitation is out, it is cancelled.
+    const [{ invitation }] = stateOf(pc).pairings
+    await eventually(
+      async () => (await pc.rpc({ method: 'access.pair.status', invitation })).state === 'waiting'
+    )
+    await pc.rpc({ method: 'access.pair.cancel', invitation })
+    const { stdout } = await pairing
     assert.match(stdout, /may open them/)
     assert.match(stdout, /gives this phone its shell/)
     assert.doesNotMatch(stdout, /No camera/)

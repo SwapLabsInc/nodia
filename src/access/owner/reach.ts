@@ -30,7 +30,7 @@ import {
 
 // Every workspace is asked side by side. One pass may take this long, whatever any of them does:
 // a little more than the provider allows itself for a single address.
-const roundMs = 100_000
+export const roundMs = 100_000
 const portMs = 8000
 // At most this many at once, where nothing else orders them.
 const together = 6
@@ -422,7 +422,6 @@ export async function forget() {
   await within(roundMs, lanes(withdrawals()))
   return read().leaving ?? []
 }
-export const roundLimitMs = roundMs
 
 export type Kind = 'own address' | 'Tailscale' | 'relay' | 'manual'
 // How a phone gets to this workspace, or would.
