@@ -12,7 +12,18 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { credentials } from './auth'
 import { id, localHub } from './hub'
-import { arm, bound, exclusive, hourly, readLabel, readLease, saveState, policy } from './policy'
+import {
+  arm,
+  back,
+  bound,
+  exclusive,
+  hourly,
+  policy,
+  readLabel,
+  readLease,
+  saveState,
+  type Lease
+} from './policy'
 import { awayFor } from './power'
 import { reconcile, localRecords, type Candidate } from './recovery'
 import { ensureGitRelay } from './git-relay'
@@ -181,6 +192,7 @@ async function updateLease(
         ? undefined
         : 'refresh'
   let since: number | undefined
+  let spared: Lease | undefined
   if (previous && !reason) {
     const now = Date.now()
     const until = Math.min(previous.limitAt, previous.idleAt)
@@ -201,7 +213,11 @@ async function updateLease(
         since = seen
       } else if (built === true) reason = 'refresh'
       else if (built) throw built
-      else if (expired) {
+      else if (now - until > back.missedMs) {
+        // Both, or the limit would end at once what the idle deadline has just spared.
+        const soon = now + back.graceMs
+        spared = { ...previous, idleAt: soon, limitAt: Math.max(previous.limitAt, soon) }
+      } else if (expired) {
         // A look that took so long that it was given up on has asked a provider too slow to be
         // believed: a question that got lost on the way is not a machine with nobody at work.
         // The next look decides, with its own time.
@@ -236,7 +252,10 @@ async function updateLease(
       unreadable = error
     }
   if (reason) saveState(dir, await arm(session, box, away, previous, reason, since))
-  else await bound(session, previous!, away)
+  else {
+    await bound(session, spared ?? previous!, away)
+    if (spared) saveState(dir, spared)
+  }
   vm.timeoutAt = session.timeoutAt.getTime()
   return unreadable
 }

@@ -417,16 +417,33 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     // A build is protected inside the four hour window, as it is while the computer stays on.
     assert.equal(row(last, build).state, 'RUNNING')
     assert.equal(row(last, build).deadline, Date.now() + idle)
+    // The others get two minutes, in which their chats can reconnect and say that they work.
     for (const m of stopped) {
-      assert.equal(row(last, m).state, 'PAUSED')
-      assert.equal(m.stoppedBy, 'computer')
+      assert.equal(row(last, m).state, 'RUNNING')
+      assert.equal(row(last, m).deadline, Date.now() + 2 * minute)
       assert.equal(m.asked[0], m.hung ? 'nothing' : 'activity')
     }
-    assert.equal(w.changes.length, stopped.length)
+    assert.equal(w.changes.length, 0)
+    assert.deepEqual(last.failures, [])
+    w.pass(minute)
+    typedAgo(future, -minute)
+    last = await w.tick(quiet)
+    assert.equal(row(last, quiet).deadline, Date.now() + idle)
+    // It is given once. Whoever says nothing by then is paused, asked again first.
+    w.pass(minute + 1000)
+    typedAgo(future, -minute)
+    last = await w.tick()
+    const silentOnes = stopped.filter((m) => m !== quiet)
+    for (const m of silentOnes) {
+      assert.equal(row(last, m).state, 'PAUSED')
+      assert.equal(m.stoppedBy, 'computer')
+    }
+    assert.equal(row(last, quiet).state, 'RUNNING')
+    assert.equal(w.changes.length, silentOnes.length)
     assert.deepEqual(last.failures, [])
 
     // Having typed is worth one idle interval from then, not a machine that never stops.
-    w.pass(10 * minute)
+    w.pass(8 * minute)
     last = await w.tick()
     assert.equal(row(last, typed).state, 'PAUSED')
     assert.equal(row(last, agent).state, 'RUNNING')

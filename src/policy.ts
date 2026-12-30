@@ -11,6 +11,9 @@ import { id } from './hub'
 export const idleMs = 15 * 60_000
 export const windowMs = 4 * 60 * 60_000
 export const policy = { idleMs, windowMs, warningMs: 120_000, heartbeatMs: 30_000 }
+// A lease that ran out longer ago than `missedMs` was watched by nobody: this computer slept or was
+// off. Its chats need a moment to reconnect and say that they are at work.
+export const back = { missedMs: 3 * 60_000, graceMs: 2 * 60_000 }
 export const defaultSize = 'medium'
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 // `label` and `summary` are what a client shows for a size, so that it need not know the parts.
