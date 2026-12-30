@@ -719,6 +719,8 @@ type Guests = Map<string, Candidate>
 // publishing here and is thrown at the end.
 function announcer(looking: Promise<Guests>) {
   const deliveries: Promise<void>[] = []
+  // Runtimes that were looked in on through their workspace once in this pass.
+  const visited = new Set<string>()
   let stopped: { error: unknown } | undefined
   let told = -1
   let queue: Promise<void> = Promise.resolve()
@@ -733,7 +735,7 @@ function announcer(looking: Promise<Guests>) {
         const { published } = read()
         if (!snapshot || published === told) return
         told = published
-        deliveries.push(distribute(snapshot, looking, patient).catch(stop))
+        deliveries.push(distribute(snapshot, looking, patient, visited).catch(stop))
       })
       .catch(stop))
   return {
@@ -872,8 +874,14 @@ async function delegate(found: Found, guests: Promise<Guests>) {
 }
 // Delivers one publication to whoever has not confirmed it. `patient` gives a runtime that has no
 // directory yet a moment to be told before the others are. A revocation is not kept waiting for
-// that: nothing new is announced with it.
-async function distribute(snapshot: Snapshot, looking: Promise<Guests>, patient = true) {
+// that: nothing new is announced with it. `visited` is for a pass that publishes more than once:
+// a runtime that has confirmed is looked in on through its workspace once, not every time.
+async function distribute(
+  snapshot: Snapshot,
+  looking: Promise<Guests>,
+  patient = true,
+  visited = new Set<string>()
+) {
   const { published, authority, retiring, cold, devices, network } = read()
   const waiting = new Set(
     read()
@@ -888,6 +896,8 @@ async function distribute(snapshot: Snapshot, looking: Promise<Guests>, patient 
     const candidate = (await looking.catch(() => undefined))?.get(node.workspace)
     // A restarted container or machine has lost its runtime process. Delivering starts it again.
     if (!candidate?.running || (online.has(node.key) && !waiting.has(node.key))) return
+    if (visited.has(node.key) && !waiting.has(node.key)) return
+    visited.add(node.key)
     const { workspace, incarnation, generation } = node
     try {
       const { revision } = await inTurn(workspace, () =>

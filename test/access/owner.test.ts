@@ -497,8 +497,9 @@ async function relayed11(t: TestContext) {
   assert.ok(AccessFault)
 }
 
-// Each of them has a relay and a computer of its own, so none waits for another.
-describe('through a relay', { concurrency: true }, () => {
+// Each of them has a relay and a computer of its own, so none waits for another. A few at a time:
+// every one starts dozens of processes, and the machine is shared with suites that keep time.
+describe('through a relay', { concurrency: 6 }, () => {
   test('one pairing before any workspace exists also covers the ones created later', relayed1)
   test('two phones race for one invitation, and the winner survives a lost reply', relayed2)
   test('a typed code pairs too, and a phone cannot search for a number that matches', relayed3)
@@ -519,7 +520,7 @@ describe('through a relay', { concurrency: true }, () => {
 })
 
 // From here on nobody runs a relay. A phone knows the addresses in its directory and nothing else.
-describe('without a relay', { concurrency: true }, () => {
+describe('without a relay', { concurrency: 6 }, () => {
   function alone(t: TestContext) {
     const pc = computer(undefined, defaultApp)
     const undo: (() => unknown)[] = [() => pc.close()]
