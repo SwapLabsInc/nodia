@@ -28,9 +28,9 @@ import { endPairing, homeOf, reach, serving, within } from './reach'
 import {
   change,
   included,
+  abandoned,
   locked,
   ownerKeys,
-  pairingsOf,
   read,
   rotateRoute,
   root,
@@ -532,8 +532,7 @@ export async function sync(options: SyncOptions = {}) {
       const found = options.found ?? (await discover(read(), options.fleet))
       await change((s) => {
         // The process of an invitation is gone. Nobody will be paired through what it set up.
-        const live = pairingsOf(s)
-        for (const p of s.pairings ?? []) if (!live.includes(p)) endPairing(s, p.invitation)
+        for (const { invitation } of abandoned(s)) endPairing(s, invitation)
         reconcile(s, found)
       })
       const asked = (c: Candidate) =>

@@ -217,7 +217,8 @@ export async function runBroker() {
         s.selected = [...new Set([...s.selected, ...input.selected])]
         if (input.relay) s.relay = input.relay
         // From now on the phone decides what is kept, not the invitation it came through.
-        delete s.pairings?.find((p) => p.invitation === input.id)?.workspace
+        const mine = s.pairings?.find((p) => p.invitation === input.id)
+        if (mine) Object.assign(mine, { paired: true, workspace: undefined })
         s.devices = [
           ...s.devices.filter((d) => d.key !== device),
           {

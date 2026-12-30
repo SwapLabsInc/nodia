@@ -170,7 +170,10 @@ const state = z.strictObject({
         // The workspace the phone meets this computer in, set up before any phone is paired.
         workspace: workspace.optional(),
         // Or the port of a server on this computer that exists for this invitation alone.
-        here: port.optional()
+        here: port.optional(),
+        // A phone came in through it. Its process stays a while for a reply that got lost, and
+        // that is no reason any more to keep anything else.
+        paired: z.literal(true).optional()
       })
     )
     .max(4)
@@ -260,10 +263,17 @@ const alive = (pid: number) => {
 }
 // How long the process of an invitation may outlive it, to answer a phone whose reply got lost.
 export const pairingGraceMs = 2 * 60_000
-// The invitations that are out and whose process is there to look after them. The time limit is
-// for a process number that was given to something else since.
+type Pairing = NonNullable<State['pairings']>[number]
+// Whether the process of an invitation is there to look after it. The time limit is for a process
+// number that was given to something else since.
+const tended = (p: Pairing, now: number) =>
+  now < p.expiresAt + pairingGraceMs + 60_000 && alive(p.pid)
+// The invitations that still wait for a phone.
 export const pairingsOf = (state: State, now = Date.now()) =>
-  (state.pairings ?? []).filter((p) => now < p.expiresAt + pairingGraceMs + 60_000 && alive(p.pid))
+  (state.pairings ?? []).filter((p) => !p.paired && tended(p, now))
+// And those whose process is gone, so that whoever notices undoes what was set up for them.
+export const abandoned = (state: State, now = Date.now()) =>
+  (state.pairings ?? []).filter((p) => !tended(p, now))
 export const included = (state: State, workspace: string) =>
   !state.excluded.includes(workspace) &&
   (state.include === 'all' ||
