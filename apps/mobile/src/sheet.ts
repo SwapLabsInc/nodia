@@ -20,6 +20,8 @@ addEventListener(
   true
 )
 const settleMs = 250
+const forGoodMs = 400
+const forGood = "[data-final='for good']"
 // What was pressed to open a sheet: the control under the finger that has just come up, or without
 // a finger the control that has the focus. Not every browser moves the focus to a button on a tap.
 function pressed(focused: HTMLElement | null) {
@@ -61,6 +63,43 @@ export function sheet(title: string, ...parts: Part[]) {
         addEventListener(up, () => guard.isConnected && settle(), { capture: true, once: true })
     else settle()
   }
+  // What ends something for good takes no tap at all in that first moment, wherever it lies and
+  // wherever the tap lands: a second tap a few pixels off must not reach it either. It is shown
+  // as not ready for so long, and whatever is filled in later waits out the rest of the moment.
+  let ready = down ? Infinity : performance.now() + forGoodMs
+  const held = new Set<HTMLElement>()
+  const release = () => {
+    for (const button of held) button.ariaDisabled = 'false'
+    held.clear()
+  }
+  const hold = () => {
+    if (performance.now() >= ready) return
+    for (const button of body.querySelectorAll<HTMLElement>(forGood)) {
+      button.ariaDisabled = 'true'
+      held.add(button)
+    }
+    if (ready !== Infinity) setTimeout(release, ready - performance.now())
+  }
+  if (down)
+    for (const up of ['pointerup', 'pointercancel'])
+      addEventListener(
+        up,
+        () => {
+          if (ready !== Infinity) return
+          ready = performance.now() + forGoodMs
+          hold()
+        },
+        { capture: true, once: true }
+      )
+  dialog.addEventListener(
+    'click',
+    (event) => {
+      if (performance.now() >= ready || !(event.target as Element).closest(forGood)) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    },
+    true
+  )
   // What cannot be undone never lies where the control that opened the sheet is: a slow second tap
   // there must not reach it either. It goes to the far end of its row, or failing that to the top
   // of the sheet. Only when neither clears the spot is the whole sheet lifted over it.
@@ -107,6 +146,7 @@ export function sheet(title: string, ...parts: Part[]) {
   open = dialog
   dialog.showModal()
   heading.focus()
+  hold()
   apart()
   return {
     close: () => dialog.close(),
@@ -115,6 +155,7 @@ export function sheet(title: string, ...parts: Part[]) {
       const inside = body.contains(document.activeElement)
       body.replaceChildren(...next.filter((p): p is Node | string => !!p))
       if (inside) heading.focus()
+      hold()
       apart()
     },
     get open() {

@@ -26,7 +26,9 @@ address, and to a relay only when you run one.
   stops answering, the sheet says so and chooses nothing.
 - **Sheets.** For a quarter of a second after a sheet opens, the spot where the finger was takes
   no tap, so a double tap never reaches what the sheet put there. The rest of the sheet answers
-  at once. Disconnect and the buttons that start something are also kept away from where the
+  at once, with one exception: Disconnect, which cannot be taken back without the computer, is
+  shown as not ready and takes no tap for the first 400 ms, wherever it lies and wherever the tap
+  lands. Disconnect and the buttons that start something are also kept away from where the
   button that opened the sheet is: at the far end of their row, or at the top of the sheet.
 - **A terminal** has two rows of keys. Ctrl, Shift and Alt stay down for the next key. Arrows repeat
   while held. Holding the keyboard key, or More keys in the menu, shows the rest: Home, End, PgUp,

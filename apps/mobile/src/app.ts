@@ -1171,13 +1171,16 @@ function starter() {
     .map((workspace) => first.find((row) => row.workspace === workspace))
     .find((row) => row && usable(row))
   let chosen = last ?? (first.length === 1 && usable(first[0]) ? first[0] : undefined)
-  let lost: string | undefined
+  // The choice that stopped answering, for as long as that is still so.
+  let lost: Row | undefined
   let rows: Row[] = []
   const choices = h('div', {
     class: 'choices',
     attrs: { role: 'radiogroup', 'aria-label': 'Workspace' }
   })
-  const note = h('p', { class: 'small', attrs: { role: 'status' } })
+  // Keeps its room when it has nothing to say. The sheet stands on the bottom edge, so a line that
+  // came and went would move every row above it under the finger.
+  const note = h('p', { class: 'small room', attrs: { role: 'status' } })
   const starts = startNew((kind) => {
     if (chosen && facts(chosen).state === 'online') workspace(chosen, { start: kind })
   })
@@ -1204,14 +1207,13 @@ function starter() {
           ? ''
           : `Waiting for ${chosen.label} to answer…`
         : lost
-          ? `${lost} does not answer any more. Choose another workspace.`
+          ? `${lost.label} does not answer any more. Choose another workspace.`
           : rows.some(usable)
             ? 'Choose a workspace.'
             : rows.length
               ? 'No workspace answers right now.'
               : 'Nothing can be opened from this phone right now.'
     })
-    change(note, { hidden: !note.textContent })
   }
   // One row for each workspace, made once and then changed only where something differs. Answers
   // arrive while a finger is on its way to a row, and the row has to be where it was.
@@ -1246,9 +1248,13 @@ function starter() {
     rows = may()
     const now = chosen && rows.find((row) => sameTarget(row, chosen!))
     if (chosen && !(now && usable(now))) {
-      lost = chosen.label
+      lost = chosen
       chosen = undefined
     } else chosen = now
+    // Once it answers again there is nothing to say about it. Being asked again is not answering.
+    // Choosing is left to the person.
+    const back = lost && rows.find((row) => sameTarget(row, lost!))
+    if (back && facts(back).state === 'online') lost = undefined
     const kept = new Set(rows.map(life))
     for (const [id, view] of views)
       if (!kept.has(id)) {
@@ -1904,7 +1910,7 @@ function disconnecting() {
           )
         },
         'danger',
-        { 'data-final': true }
+        { 'data-final': 'for good' }
       ),
       button('Keep it', () => closeSheet())
     )

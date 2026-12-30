@@ -178,6 +178,8 @@ input[type='text'], input[type='search'] {
 .item, .choice { display: flex; align-items: center; gap: 0.75rem; width: 100%; min-height: clamp(48px, 3rem, 60px); padding: 0.25rem 0.5rem; border-radius: 0.75rem; text-align: left; }
 .item > span:first-of-type, .choice > span:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .value { color: var(--soft); font-size: 0.875rem; }
+/* Room for two lines, said or not, so that what stands above does not move when it changes. */
+.room { min-height: 2.8em; }
 .choice.off { color: var(--faint); }
 .choices { display: flex; flex-direction: column; max-height: 40dvh; margin: 0 -0.5rem; overflow-y: auto; }
 input[type='radio'] { width: 1.25rem; height: 1.25rem; margin: 0; flex: none; accent-color: var(--accent); }

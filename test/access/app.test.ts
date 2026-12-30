@@ -2203,8 +2203,13 @@ describe('without a relay', { concurrency: 4 }, () => {
       assert.equal(await choice('bravo').isChecked(), true)
       assert.equal(await shell.getAttribute('aria-disabled'), 'true')
       await sheet.getByText('Waiting for bravo to answer…').waitFor()
+      const where = () => sheet.locator('label', { hasText: 'bravo' }).boundingBox()
+      const waiting = (await where())!
       await eventually(async () => (await shell.getAttribute('aria-disabled')) === 'false')
       assert.equal(await choice('bravo').isChecked(), true)
+      // The line about waiting is gone and the rows are where they were.
+      assert.equal(await sheet.getByText('Waiting for bravo to answer…').count(), 0)
+      assert.deepEqual(await where(), waiting)
       await shell.click()
       await page.locator('.top').getByText('bravo · Luxor').waitFor()
       await sees(page, '$')
@@ -2223,6 +2228,18 @@ describe('without a relay', { concurrency: 4 }, () => {
       await sheet.getByText('bravo does not answer any more. Choose another workspace.').waitFor()
       assert.equal(await sheet.getByRole('radio', { checked: true }).count(), 0)
       assert.equal(await shell.getAttribute('aria-disabled'), 'true')
+      // It comes back. Nothing is said about it any more, and choosing is still left to the person.
+      await bravo.guest.run(
+        `node "$HOME/.nodia-runtime/${bravo.target.workspace}/runtime.cjs" start ${bravo.target.workspace}`
+      )
+      await again()
+      await sheet.getByText('Choose a workspace.').waitFor()
+      await eventually(() => choice('bravo').isEnabled())
+      await eventually(async () =>
+        /Luxor/.test(await sheet.locator('label', { hasText: 'bravo' }).innerText())
+      )
+      assert.equal(await sheet.getByText(/does not answer any more/).count(), 0)
+      assert.equal(await sheet.getByRole('radio', { checked: true }).count(), 0)
       await choice('alpha').check()
       await shell.click()
       await page.locator('.top').getByText('alpha · Luxor').waitFor()
@@ -2662,6 +2679,49 @@ describe('without a relay', { concurrency: 4 }, () => {
       await sheet.getByText('Waiting for quiet-one to answer…').waitFor()
       assert.equal(await sheet.getByRole('radio', { name: /quiet-one/ }).isChecked(), true)
       assert.equal(await sheet.getByRole('radio', { checked: true }).count(), 1)
+    }
+  )
+  test(
+    'a second tap that lands elsewhere does not disconnect the phone, and a later one does',
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['alpha'])
+      const [a] = w.hosts
+      const { page } = await w.phone()
+      await w.pair(page, async () => {
+        const one = await w.snapshot(1)
+        await deliver(a.guest, a.target, one)
+        return one
+      })
+      const sheet = page.getByRole('dialog')
+      const middle = (box: { x: number; y: number; width: number; height: number } | null) => ({
+        x: box!.x + box!.width / 2,
+        y: box!.y + box!.height / 2
+      })
+      await page.getByRole('button', { name: 'Settings' }).click()
+      const opener = page.getByRole('button', { name: 'Disconnect this phone…' })
+      // Where the sheet puts the button that ends it all: looked up once, and the sheet put away.
+      await opener.click()
+      const final = sheet.getByRole('button', { name: 'Disconnect', exact: true })
+      await final.waitFor()
+      await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)).then())
+      const [from, to] = [middle(await opener.boundingBox()), middle(await final.boundingBox())]
+      await sheet.getByRole('button', { name: 'Keep it' }).click()
+      await sheet.waitFor({ state: 'detached' })
+      assert.ok(Math.hypot(from.x - to.x, from.y - to.y) > 60)
+
+      // A hurried finger, twice: on the button, and 140 ms later where the sheet has meanwhile put
+      // its own. Not the same spot, so nothing that only guards the first spot is in the way.
+      await page.touchscreen.tap(from.x, from.y)
+      await settle(140)
+      await page.touchscreen.tap(to.x, to.y)
+      await settle(800)
+      await sheet.getByRole('button', { name: 'Keep it' }).waitFor()
+      await page.getByRole('heading', { name: 'Settings' }).waitFor()
+      assert.equal(await final.getAttribute('aria-disabled'), 'false')
+      // Read, and then meant: the same spot now does what it says.
+      await page.touchscreen.tap(to.x, to.y)
+      await page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
     }
   )
 })
