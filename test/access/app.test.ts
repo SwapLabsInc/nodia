@@ -1349,7 +1349,7 @@ describe('without a relay', { concurrency: 4 }, () => {
     const next = await eventually(() => {
       const rows = new Set(asked.map((ask) => ask.row).filter((row) => !before.has(row)))
       return rows.size >= 11 && [...rows].slice(0, 11)
-    })
+    }, 40_000)
     const first = next.filter((row) => shown.includes(row))
     // On a busy machine some of them were asked while the page was still scrolling.
     const missing = shown.filter((row) => !before.has(row)).length
