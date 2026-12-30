@@ -826,7 +826,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
 
   // A laptop that wakes for a moment every half hour must not carry an idle VM through the night.
   async naps(w) {
-    const [quiet, worker, extended] = [1, 2, 3].map(w.machine)
+    const [quiet, worker, extended, jumped] = [1, 2, 3, 4].map(w.machine)
     await w.power({ method: 'power.set', awayMs: 12 * hour })
     await w.tick()
     const { deadline, updates } = quiet
@@ -836,6 +836,12 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     assert.equal(row(last, quiet).warning, 'limit')
     // It moves nothing at the provider, so there is nothing that could fail and be tried for ever.
     assert.deepEqual([quiet.updates, quiet.deadline], [updates, deadline])
+    // A grace that a jumped clock moved a day ahead is not believed.
+    const record = join(homedir(), '.nodia', jumped.name, 'state.json')
+    const lease = JSON.parse(readFileSync(record, 'utf8'))
+    lease.graceUntil += 24 * hour
+    writeFileSync(record, JSON.stringify(lease))
+    assert.equal(row(await w.tick(), jumped).state, 'PAUSED')
     // The warning offers more time, and that counts from now.
     last = await w.act('extend', extended, row(last, extended).limitAt)
     assert.equal(row(last, extended).limitAt, Date.now() + 4 * hour)
