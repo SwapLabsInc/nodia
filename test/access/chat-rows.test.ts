@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { createServer } from 'node:net'
+import { execFileSync, spawn } from 'node:child_process'
+import { createWriteStream, readFileSync, writeFileSync } from 'node:fs'
+import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { setTimeout as pause } from 'node:timers/promises'
 import { LocalPeer } from '../../src/access/local/peer'
 import { chatLimits, entry } from '../../src/access/protocol/chat'
 import { asking, decision } from '../../src/access/runtime/chat/ask'
 import { told } from '../../src/access/runtime/chat/bridge'
 import { entries } from '../../src/access/runtime/chat/rows'
 import { fromAdapter, request, type Request } from '../../src/access/runtime/chat/seam'
-import { scratch, sweep } from './guest'
+import { eventually, scratch, sweep } from './guest'
 
 // A row as Claude Code 2.1.358 hands it to a mod.
 const row = (door: string, content: unknown[], more: Record<string, unknown> = {}) => {
@@ -257,7 +259,7 @@ test('an answer is taken once, as it was asked, and only when it fits', () => {
 })
 
 test('the bridge tells the host of turns, swaps and what became of a message', () => {
-  const heard = { swaps: 0 }
+  const heard = { swaps: 0, queued: [] }
   const say = (line: object) => told(line, heard).map((message) => fromAdapter.parse(message))
   assert.deepEqual(say({ is: 'start', session: 's1' }), [
     { do: 'chat.join', session: 's1' },
@@ -299,14 +301,55 @@ test('the bridge tells the host of turns, swaps and what became of a message', (
   assert.deepEqual(say({ is: 'row', ...row('prompt', [text('Hello')]) }), [
     { do: 'chat.entry', key: 'u-1:0', kind: 'person', text: 'Hello' }
   ])
+  // Only a clear has nothing before it. A resume, a rewind and a branch have, and it was not told.
+  assert.deepEqual(
+    [{}, { lost: false }, { lost: true }].map(
+      (more) => (say({ is: 'load', session: 's3', ...more })[0] as any).lost
+    ),
+    [undefined, undefined, true]
+  )
+
+  // Typed while a tool ran: queued as it was typed, and handed to the agent in the machine's words.
+  const engine = { origin: { kind: 'engine' } }
+  const typed = (words: string) => say({ is: 'row', ...row('queue', [text(words)], engine) })
+  const handed = (words: string, origin = { kind: 'composer' }) => {
+    const wrapped = `<system-reminder>\nThe user sent a new message:\n${words}\n</system-reminder>`
+    return say({ is: 'row', ...row('delivery', [text(wrapped)], { origin, isMeta: undefined }) })
+  }
+  assert.deepEqual([typed('And the tests?'), typed('Then stop.')], [[], []])
+  assert.deepEqual(handed('And the tests?'), [
+    { do: 'chat.entry', key: 'u-1', kind: 'person', text: 'And the tests?' }
+  ])
+  // Queued again when it is handed over, and shown once. A machine's is not shown at all.
+  assert.deepEqual(typed('And the tests?'), [])
+  assert.deepEqual(handed('A task has ended.', { kind: 'task-notification' }), [])
+  assert.partialDeepStrictEqual(handed('Then stop.')[0], { kind: 'person', text: 'Then stop.' })
+  // What was never seen queued cannot be told from the words around it.
+  assert.partialDeepStrictEqual(handed('Who wrote this?')[0], { kind: 'note' })
 })
+
+const quote = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
+// A program of the runtime as the host's agent starts it: on the terminal that the host made, which
+// it has written down beside its socket. `behind` is one more terminal in between, as for a session
+// that Claude Code runs in the background. It reads `in` and leaves `out` and `code`.
+function onTerminal(home: string, mode: string, env: Record<string, string>, behind?: boolean) {
+  const program = [process.execPath, process.env.NODIA_TEST_RUNTIME!, mode].map(quote).join(' ')
+  const run = `${program} < in > out 2>&1; echo $? > code`
+  const command = `tty > host.tty && ${behind ? `script -qfec ${quote(run)} /dev/null` : run}`
+  return spawn('script', ['-qfec', command, '/dev/null'], {
+    cwd: home,
+    env: { PATH: process.env.PATH, SHELL: '/bin/sh', HOME: home, ...env },
+    stdio: ['pipe', 'ignore', 'ignore']
+  })
+}
 
 // The terminal host, as far as the hook can tell: it gets a request and answers it, or does not.
 async function hooked(
   t: TestContext,
   event: object | string,
   reply?: (asked: Request) => object | undefined,
-  env: Record<string, string> = {}
+  env: Record<string, string> = {},
+  behind?: boolean
 ) {
   const home = scratch()
   t.after(() => sweep(home))
@@ -321,17 +364,12 @@ async function hooked(
   })
   if (reply) await new Promise<void>((done) => server.listen(join(home, 'host.sock'), done))
   t.after(() => server.close())
-  const child = spawn(process.execPath, [process.env.NODIA_TEST_RUNTIME!, 'ask'], {
-    env: { HOME: home, NODIA_TERMINAL: join(home, 'host.sock'), ...env },
-    stdio: ['pipe', 'pipe', 'pipe']
-  })
+  writeFileSync(join(home, 'in'), typeof event === 'string' ? event : JSON.stringify(event))
   const began = Date.now()
-  let out = ''
-  child.stdout.on('data', (data) => (out += data))
-  child.stderr.on('data', (data) => (out += data))
-  child.stdin.end(typeof event === 'string' ? event : JSON.stringify(event))
-  const code = await new Promise((done) => child.on('close', done))
-  return { out, code, asked, ms: Date.now() - began }
+  const child = onTerminal(home, 'ask', { NODIA_TERMINAL: join(home, 'host.sock'), ...env }, behind)
+  await new Promise((done) => child.on('close', done))
+  const [out, code] = ['out', 'code'].map((file) => readFileSync(join(home, file), 'utf8'))
+  return { out, code: Number(code), asked, ms: Date.now() - began }
 }
 const event = { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: bash }
 const printed = (decision: object) =>
@@ -371,6 +409,61 @@ test('the hook says nothing and ends well whatever the host does', async (t) => 
   // Whatever Claude Code hands it.
   for (const input of ['', 'not json', '{}', '[]'])
     assert.deepEqual(outcome(await hooked(t, input, () => ({ answer: { is: 'allow' } }))), quiet)
+})
+
+test('only the session whose terminal it is asks a phone, and has a chat', async (t) => {
+  const allow = () => ({ answer: { is: 'allow' } })
+  const none = ['', 0, []]
+  const outcome = (hook: Awaited<ReturnType<typeof hooked>>) => [hook.out, hook.code, hook.asked]
+  // A session that Claude Code runs in the background has a terminal of its own, and a folder for
+  // its job. Either says that it is not the one that a phone sees.
+  assert.deepEqual(outcome(await hooked(t, event, allow, {}, true)), none)
+  assert.deepEqual(outcome(await hooked(t, event, allow, { CLAUDE_JOB_DIR: '/jobs/1' })), none)
+  assert.equal((await hooked(t, event, allow)).asked.length, 1)
+
+  // The bridge likewise: it joins from the host's terminal, and from nowhere else.
+  const bridged = async (env: Record<string, string>, behind?: boolean) => {
+    const home = scratch()
+    t.after(() => sweep(home))
+    const joined: unknown[] = []
+    const sockets = new Set<Socket>()
+    const server = createServer((socket) => {
+      sockets.add(socket)
+      new LocalPeer(socket).onmessage = (message) => joined.push(message.do)
+    })
+    await new Promise<void>((done) => server.listen(join(home, 'host.sock'), done))
+    t.after(() => (sockets.forEach((socket) => socket.destroy()), server.close()))
+    execFileSync('mkfifo', [join(home, 'in')])
+    const sock = join(home, 'host.sock')
+    const child = onTerminal(home, 'bridge', { NODIA_TERMINAL: sock, ...env }, behind)
+    t.after(() => child.kill('SIGKILL'))
+    const ended = new Promise<void>((done) => child.on('close', () => done()))
+    // Whoever leaves reads no more of it.
+    const pipe = createWriteStream(join(home, 'in')).on('error', () => {})
+    pipe.write(JSON.stringify({ is: 'start', session: 's1' }) + '\n')
+    return { joined, ended, pipe, sockets }
+  }
+  for (const [env, behind] of [
+    [{}, true],
+    [{ CLAUDE_JOB_DIR: '/jobs/1' }, false]
+  ] as const) {
+    const apart = await bridged(env, behind)
+    await apart.ended
+    assert.deepEqual(apart.joined, [])
+  }
+  const own = await bridged({})
+  await eventually(() => own.joined.length === 2)
+  assert.deepEqual(own.joined, ['chat.join', 'chat.state'])
+
+  // A host that takes nothing is not waited for with a growing pile: the bridge leaves.
+  for (const socket of own.sockets) socket.pause()
+  const much = Array.from({ length: 60 }, () => text('x'.repeat(16_000)))
+  for (let n = 0; n < 16; n++)
+    own.pipe.write(
+      JSON.stringify({ is: 'row', ...row('response', much, { uuid: 'u' + n }) }) + '\n'
+    )
+  own.pipe.write(JSON.stringify({ is: 'state', status: 'busy' }) + '\n')
+  await Promise.race([own.ended, pause(10_000).then(() => assert.fail('The bridge stayed'))])
 })
 
 test('the hook does not wait for a helper agent', async (t) => {

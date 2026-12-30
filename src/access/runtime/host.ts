@@ -73,8 +73,12 @@ type Sender = z.infer<typeof sender>
 type Handed = { text: string; waited?: Sender; doomed?: boolean }
 
 const startingMs = 30_000
-// A request and the agent's waiting belong together. Either may come this much before the other.
+// Things that belong together may come this far apart: the agent's own hooks and whatever speaks
+// for it, a message that begins and the turn that it begins.
 const togetherMs = 2_000
+// A request belongs to an agent that waits. The agent says that it waits before it asks, so a
+// request without a wait is one that its own settings answer, and is held up no longer than this.
+const soonMs = 300
 // The agent says idle for a moment between a turn and a prompt that was queued at the computer.
 // It is given a message only when it has been idle for this long.
 const calmMs = 300
@@ -126,27 +130,35 @@ function chatOf(spec: Launch, typed: () => void) {
   // Since when the agent is idle, and the wait for that to have lasted.
   let idleAt = 0
   let calming: NodeJS.Timeout | undefined
+  // The agent's own hooks have run: it is past asking whether to trust its folder.
+  let hooked = false
+  // The conversation began before anything of it was told here.
+  let late = false
   const readers = new Set<Viewer>()
   const asks: Pending[] = []
   // What became of each message, for whoever sends it again after a lost reply.
   const sends = new Map<string, Promise<Sent>>()
 
   // Says only that there is something to read, and not again before it was read.
+  // The request that is shown. None while the agent does not wait: then nobody is asked, whatever
+  // its hook asks here, and a phone must not allow what the agent's settings are about to refuse.
+  const open = () => (status === 'waiting' ? asks[0] : undefined)
   function changed() {
-    journal.ask = asks[0]?.ask
+    journal.ask = open()?.ask
     for (const reader of readers) {
       if (reader.told) continue
       reader.told = true
       reader.peer.send({ chat: 'changed' })
     }
   }
-  if (planned)
-    setTimeout(() => {
-      // Nothing spoke for the agent. It may still be asking whether to trust its folder.
-      if (status !== 'starting') return
-      ;[status, why] = ['none', 'trust']
-      changed()
-    }, within(startingMs))
+  // Nothing has spoken for the agent. It may still be asking whether to trust its folder. Once its
+  // own hooks have run that is not it: then its mods are switched off.
+  function silent() {
+    if (session !== undefined || status === 'ended') return
+    ;[status, why] = ['none', hooked ? 'off' : 'trust']
+    changed()
+  }
+  if (planned) setTimeout(silent, within(startingMs))
 
   function settle(pending: Pending, answer: Settled['answer'] = { is: 'none' }) {
     clearTimeout(pending.timer)
@@ -156,7 +168,7 @@ function chatOf(spec: Launch, typed: () => void) {
   }
   const settleAll = () => [...asks].forEach((pending) => settle(pending))
   // A request without an agent that waits is given a moment, and so is the rest of them when the
-  // agent goes on: two were asked at once, or the wait is only now on its way.
+  // agent goes on: two were asked at once, or the agent's settings answer it and it never waits.
   function pair() {
     if (status !== 'waiting' && asks.length)
       apart ??= setTimeout(() => {
@@ -164,7 +176,7 @@ function chatOf(spec: Launch, typed: () => void) {
         settleAll()
         flush()
         changed()
-      }, within(togetherMs))
+      }, within(soonMs))
     else apart = void clearTimeout(apart)
   }
 
@@ -276,6 +288,7 @@ function chatOf(spec: Launch, typed: () => void) {
         handed.clear()
         settleAll()
         journal = new Journal('ch-' + hex(random(8)))
+        late = said.lost === true
         ;[status, turn, stopped, halted] = ['idle', undefined, undefined, false]
         ;[abortBy, answered, idleAt] = [0, false, Date.now()]
       }
@@ -352,7 +365,9 @@ function chatOf(spec: Launch, typed: () => void) {
         viewer.chat = 'reader'
         viewer.told = false
         readers.add(viewer)
-        return { v: 1, ...journal.read(p), status, why, turn, halted: halted || undefined }
+        const page = journal.read(p)
+        const lost = page.lost || late
+        return { v: 1, ...page, lost, status, why, turn, halted: halted || undefined }
       }
       case 'chat.detail': {
         const detail = journal.detail(current(params('chat.detail', message)).entry)
@@ -392,11 +407,11 @@ function chatOf(spec: Launch, typed: () => void) {
       }
       case 'chat.answer': {
         const p = current(params('chat.answer', message))
-        const [open] = asks
-        if (open?.ask.ask !== p.ask) throw new AccessFault('conflict', 'Already answered')
-        if (!open.ask.answerable || !fits(open.ask, p.answer))
+        const shown = open()
+        if (shown?.ask.ask !== p.ask) throw new AccessFault('conflict', 'Already answered')
+        if (!shown.ask.answerable || !fits(shown.ask, p.answer))
           throw new AccessFault('invalid', 'This cannot be answered from here')
-        settle(open, p.answer)
+        settle(shown, p.answer)
         answered = true
         typed()
         pair()
@@ -438,6 +453,12 @@ function chatOf(spec: Launch, typed: () => void) {
     says(viewer: Viewer, message: Message) {
       if (message.do === 'chat.ask') return wants(viewer, message)
       return adapterSays.has(message.do) ? hears(viewer, message) : serves(viewer, message)
+    },
+    // One of the hooks that the agent was started with has spoken.
+    alive() {
+      if (hooked || !planned) return
+      hooked = true
+      setTimeout(silent, within(togetherMs))
     },
     gone(viewer: Viewer) {
       readers.delete(viewer)
@@ -658,6 +679,7 @@ export async function hostTerminal(dir: string, spec: Launch) {
         // Sent by the hooks that this process gave the agent it started.
         if (spec.kind === 'claude' && !exited) {
           state = activity.parse(message.state)
+          chat.alive()
           if (state === 'active') workedAt = Date.now()
           announce()
         }

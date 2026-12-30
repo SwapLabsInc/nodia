@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -10,16 +10,17 @@ import { pathToFileURL } from 'node:url'
 // and in which order, is what Claude Code 2.1.358 was seen to do: `claude-contract.test.ts` holds
 // both to the same course of events.
 //
-// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows
-// a request, and `/clear` and `/resume` swap the conversation.
+// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows a
+// request, `/clear` and `/resume` swap the conversation, and ← on an empty prompt is the agent view,
+// where text and Enter starts a session in the background and Esc goes back.
 
 // What the agent does in a turn, one after the other.
 export type Step =
   | { text: string }
   // A block as it is: thinking, or one that nobody knows.
   | { block: object }
-  // Asks for permission first.
-  | { tool: string; input: any }
+  // Asks for permission first, unless it is `free` as a command that changes nothing is.
+  | { tool: string; input: any; free?: boolean }
   // Several calls in one message.
   | { all: { tool: string; input: any }[] }
   | { wait: number }
@@ -34,10 +35,16 @@ export type Fake = {
   mods?: boolean
   // False: asks first whether the folder is trusted, and loads nothing before.
   trusted?: boolean
+  // False: an organisation allows no `--plugin-dir`, and Claude Code ends where it is given one.
+  sideload?: boolean
   // More scripts, or other ones under the same word.
   scripts?: Record<string, Step[]>
   // A real Claude Code that is started in place of all this.
   program?: string
+  // The bridge's pipe takes this many lines and then no more.
+  deaf?: number
+  // What a session in the background is started with.
+  task?: string
 }
 
 const pick = (...labels: string[]) => labels.map((label) => ({ label, description: label + '.' }))
@@ -56,6 +63,10 @@ export const scripts: Record<string, Step[]> = {
   'do-plan': [{ tool: 'ExitPlanMode', input: plan }, finished],
   'do-slow': [{ wait: 30_000 }, finished],
   'do-wait': [{ wait: 1500 }, finished],
+  'do-long': [
+    { tool: 'Bash', input: { command: 'sleep 2', description: 'Rest' }, free: true },
+    finished
+  ],
   'do-twice': [touch, more, finished],
   'do-both': [{ all: [touch as typeof more, more] }, finished],
   'do-helper': [{ helper: [touch, finished] }, finished],
@@ -138,6 +149,10 @@ const unfinished =
   '[Tool call did not complete: the turn was ended to deliver the message that follows. ' +
   'Nothing refused it; re-run it if still needed.]'
 const halt = 'the session was stopped and nobody has sent input since'
+// How the agent is handed what was typed while it worked.
+const handed = (text: string) =>
+  `<system-reminder>\nThe user sent a new message while you were working:\n${text}\n\n` +
+  'This is how Claude Code surfaces messages the user sends mid-turn.\n</system-reminder>'
 
 async function main() {
   const fake: Fake = JSON.parse(process.env.FAKE_CLAUDE ?? '{}')
@@ -145,11 +160,14 @@ async function main() {
   const args = process.argv.slice(2)
   if (args.includes('--version')) return void console.log(`${version} (Claude Code)`)
   const valued = (flag: string) => args.flatMap((arg, i) => (arg === flag ? [args[i + 1]] : []))
-  const old = Number(version.split('.')[2]) < 339
-  if (old && args.includes('--plugin-dir')) {
-    console.error("error: unknown option '--plugin-dir'")
+  const [major, minor, patch] = version.split('.').map(Number)
+  const old = major * 1e6 + minor * 1e3 + patch < 2_001_339
+  // Unknown to an older one, and refused where an organisation allows no mods from a folder.
+  if ((old || fake.sideload === false) && args.includes('--plugin-dir')) {
+    console.error(old ? "error: unknown option '--plugin-dir'" : 'error: --plugin-dir is disabled')
     process.exit(1)
   }
+  if (args.includes('plugin')) return void console.log('No plugins installed.')
   const settings = JSON.parse(valued('--settings')[0] ?? '{}')
   const all = { ...scripts, ...fake.scripts }
   const say = (line: string) => process.stdout.write(line + '\r\n')
@@ -163,7 +181,10 @@ async function main() {
   let draft = ''
   let tools = 0
   let helpers = 0
-  type Prompt = { text: string; origin: object; started?: (sent: object) => void }
+  let sends = 0
+  let view = false
+  type Verdict = { behavior: string; message?: string; updatedInput?: any; at?: string }
+  type Prompt = { text: string; origin: object; typed?: boolean; started?: (sent: object) => void }
   const waiting: Prompt[] = []
 
   // A hook of the settings: its command gets the event on standard input and may print an answer.
@@ -195,7 +216,11 @@ async function main() {
     session: { id: async () => session },
     process: {
       async open({ argv }: { argv: string[] }) {
-        const child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'pipe', 'ignore'] })
+        // Without a terminal of its own, as Claude Code starts it.
+        const child = spawn(argv[0], argv.slice(1), {
+          detached: true,
+          stdio: ['pipe', 'pipe', 'ignore']
+        })
         const pipe: Pipe = { child, pieces: [] }
         const got = (piece: object) => (pipe.pieces.push(piece), pipe.wake?.())
         children.add(child)
@@ -209,7 +234,11 @@ async function main() {
       async send({ token, text }: { token: string; text: string }) {
         const pipe = pipes.get(token)
         if (!pipe?.child.stdin?.writable) throw new Error('the child is gone')
+        if (fake.deaf !== undefined && ++sends > fake.deaf) throw new Error('the pipe is full')
         pipe.child.stdin.write(text)
+      },
+      async close({ token }: { token: string }) {
+        pipes.get(token)?.child.kill()
       },
       async read({ token }: { token: string }) {
         const pipe = pipes.get(token)!
@@ -272,7 +301,7 @@ async function main() {
     })
     // A helper agent's request is drawn only after its hook has returned.
     const first = agentId ? await hook?.printed : undefined
-    const verdict: { behavior: string; message?: string; updatedInput?: any; at?: string } =
+    const verdict: Verdict =
       first ??
       (await new Promise((done) => {
         say('Do you want to proceed?')
@@ -341,13 +370,21 @@ async function main() {
           input
         }))
         await row('response', 'assistant', uses, {}, agentId)
-        for (const [n, { tool, input }] of calls.entries()) {
+        for (const [n, call] of calls.entries()) {
+          const { tool, input } = call
           hooked('PreToolUse')
-          const verdict = await permitted(tool, input, stop, agentId)
+          const verdict: Verdict =
+            'free' in call && call.free
+              ? { behavior: 'allow' }
+              : await permitted(tool, input, stop, agentId)
           if (verdict.behavior === 'allow') {
             const answers = Object.entries(verdict.updatedInput?.answers ?? {})
             const told = answers.map(([question, answer]) => `"${question}"="${answer}"`).join(', ')
-            const out = tool === 'Bash' && spawnSync('/bin/sh', ['-c', input.command]).stdout + ''
+            const out =
+              tool === 'Bash' &&
+              (await new Promise<string>((done) =>
+                execFile('/bin/sh', ['-c', input.command], (_error, out) => done(out))
+              ))
             const done =
               tool === 'AskUserQuestion'
                 ? `Your questions have been answered: ${told}. You can now continue.`
@@ -361,6 +398,12 @@ async function main() {
           if (verdict.behavior === 'stopped') throw 'aborted'
           // Refusing a request at the computer ends the turn, and it ends as one that was answered.
           if (verdict.behavior === 'deny' && verdict.at) throw 'answer'
+          // What was typed meanwhile is handed to the agent with the result, in this same turn.
+          for (const typed of waiting.filter((prompt) => !agentId && prompt.typed)) {
+            waiting.splice(waiting.indexOf(typed), 1)
+            await row('delivery', 'attachment', words(handed(typed.text)), typed.origin)
+            await row('queue', 'user', words(typed.text), { kind: 'engine' })
+          }
         }
       }
     }
@@ -410,6 +453,24 @@ async function main() {
   }
   const prompted = (prompt: Prompt) => (running ? waiting.push(prompt) : void turn(prompt))
 
+  // The agent view starts a session of its own for a task: another process on another terminal,
+  // with everything that this one was started with, and a folder for its job.
+  function background(task: string) {
+    const quoted = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
+    const env = {
+      ...process.env,
+      CLAUDE_JOB_DIR: process.cwd(),
+      FAKE_CLAUDE: JSON.stringify({ ...fake, task })
+    }
+    const command = 'exec ' + process.argv.map(quoted).join(' ')
+    const child = spawn('script', ['-qfec', command, '/dev/null'], {
+      env,
+      stdio: ['pipe', 'ignore', 'ignore']
+    })
+    children.add(child)
+    say('1 working ' + task)
+  }
+
   // `/clear` binds a new session, and `/resume` the one before.
   async function swapped(command: string) {
     const to = command === '/resume' ? { id: previous } : { messages: [] }
@@ -425,7 +486,14 @@ async function main() {
 
   function key(char: string) {
     if (char === '\u0003') return void bye()
-    if (dialog) {
+    if (view || (char === '←' && !draft && !dialog)) {
+      const text = draft
+      if (char === '←') view = true
+      else if (char === '\u001b') view = false
+      else if (char === '\r') draft = ''
+      else if (char >= ' ') draft += char
+      if (char === '\r' && text.trim()) background(text)
+    } else if (dialog) {
       if (char === '\r') dialog(true)
       else if (char === '\u001b') dialog(false)
     } else if (char === '\u001b') {
@@ -441,7 +509,11 @@ async function main() {
       halted = false
       say('❯ ' + text)
       if (/^\/(clear|resume)$/.test(text)) void swapped(text)
-      else prompted({ text, origin: { kind: 'composer' } })
+      else {
+        // Typed while the agent works, it is queued, and said to be.
+        if (running) void row('queue', 'user', words(text), { kind: 'engine' })
+        prompted({ text, origin: { kind: 'composer' }, typed: true })
+      }
     } else if (char >= ' ') draft += char
   }
   function bye() {
@@ -452,7 +524,8 @@ async function main() {
   await raise('session.start', $, { cwd: process.cwd(), surface: 'terminal' }, (e) => e)
   hooked('SessionStart')
   say(`Claude Code v${version} (a stand-in)`)
-  process.stdin.on('data', (text: string) => [...text].forEach(key))
+  process.stdin.on('data', (text: string) => [...text.replaceAll('\u001b[D', '←')].forEach(key))
+  if (fake.task) prompted({ text: fake.task, origin: { kind: 'composer' } })
   process.stdin.on('end', bye)
   for (const signal of ['SIGHUP', 'SIGTERM'] as const) process.on(signal, bye)
 }

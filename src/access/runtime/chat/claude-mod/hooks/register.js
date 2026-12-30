@@ -8,6 +8,8 @@ import { bridge } from './bridge.js'
 
 // Longer than any text that is shown whole. What is longer is cut here, and the bridge is told.
 const most = 64_000
+// The conversation, and what a person types into it while the agent works.
+const doors = ['prompt', 'response', 'tool-result', 'queue', 'delivery']
 let token
 let begun = false
 let cut = false
@@ -15,17 +17,40 @@ let cut = false
 const brief = (_, value) =>
   typeof value === 'string' && value.length > most ? ((cut = true), value.slice(0, most)) : value
 
+// Of a row that is too large, only whose it is and which tool calls it holds: so that it stays out
+// where it would have, and a call that ended is not left running.
+const bare = ({ door, uuid, origin, agentId, message }) => ({
+  is: 'row',
+  ...{ door, uuid, origin, agentId, cut: true },
+  message: {
+    isMeta: message?.isMeta,
+    content: (Array.isArray(message?.content) ? message.content : []).slice(0, 64).map((block) => ({
+      type: block?.type,
+      id: block?.id,
+      tool_use_id: block?.tool_use_id,
+      name: block?.name,
+      is_error: block?.is_error
+    }))
+  }
+})
+
+// The bridge takes no more. Closed, it ends, and the host says that nothing follows the agent now.
+function stop($) {
+  const was = token
+  token = undefined
+  if (was) Promise.resolve($.process.close({ token: was })).catch(() => {})
+}
+
 function say($, message) {
   if (!token) return
   try {
     cut = false
     let text = JSON.stringify(message, brief)
-    // A row of very many long parts: only that it was there is told.
-    if (text.length > 16 * most) text = JSON.stringify({ is: 'row', door: message.door, cut: true })
+    if (text.length > 16 * most) text = JSON.stringify(bare(message), brief)
     else if (cut) text = text.slice(0, -1) + ',"cut":true}'
-    $.process.send({ token, text: text + '\n' }).catch(() => (token = undefined))
+    $.process.send({ token, text: text + '\n' }).catch(() => stop($))
   } catch {
-    token = undefined
+    stop($)
   }
 }
 
@@ -62,17 +87,19 @@ export function register(on) {
       begun = true
       follow($)
         .catch(() => {})
-        .finally(() => (token = undefined))
+        .finally(() => stop($))
     }
     return next(e)
   })
   // `/clear`, `/resume`, `/branch` and `/rewind`: another conversation from here on.
   on('session.load', async ($, e, next) => {
     const loaded = await next(e)
-    if (loaded && loaded.id) say($, { is: 'load', session: loaded.id })
+    // `{ messages: [] }` clears. Whatever else is loaded has a beginning that was not told here.
+    const cleared = e.id === undefined && Array.isArray(e.messages) && !e.messages.length
+    if (loaded && loaded.id) say($, { is: 'load', session: loaded.id, lost: !cleared })
     return loaded
   })
-  on('session.append', { door: ['prompt', 'response', 'tool-result'] }, ($, e, next) => {
+  on('session.append', { door: doors }, ($, e, next) => {
     say($, { is: 'row', ...e })
     return next(e)
   })

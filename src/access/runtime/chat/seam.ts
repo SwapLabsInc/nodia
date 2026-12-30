@@ -36,7 +36,13 @@ export const fromAdapter = z.discriminatedUnion('do', [
   // First on every connection. `session` is the agent's own name for the conversation. Another one than
   // before begins a new chat, the same one goes on with it. The newest connection counts: the one
   // before is told to leave.
-  z.strictObject({ do: z.literal('chat.join'), session: short }),
+  // `lost` when the conversation has a beginning that was never told here: a resume, a rewind or a
+  // branch, and never a clear.
+  z.strictObject({
+    do: z.literal('chat.join'),
+    session: short,
+    lost: z.literal(true).optional()
+  }),
   upsert,
   // `working` comes with the turn. `waiting` is the agent waiting for a person, wherever they answer.
   z.strictObject({

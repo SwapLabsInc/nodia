@@ -438,13 +438,15 @@ test('a request stays only as long as the agent waits for it', async (t) => {
   await state('waiting')
   await answer((await open('four')).ask, { is: 'allow' })
   assert.deepEqual([(await third).answer, (await fourth).answer], [{ is: 'deny' }, { is: 'allow' }])
-  // A request whose wait never comes is left to the computer after a moment.
+  // A request whose wait never comes is one that the agent's own settings answer. It is never
+  // shown, so no phone can allow what they refuse, and it is left to the computer soon.
   await state('working', 't1')
-  const alone = asks('alone')
   const began = Date.now()
-  await open('alone')
+  const alone = asks('alone')
+  await pause(100)
+  assert.equal(await shown(), undefined)
   assert.deepEqual((await alone).answer, { is: 'none' })
-  assert.ok(Date.now() - began < 5_000, `${Date.now() - began} ms`)
+  assert.ok(Date.now() - began < 1_000, `${Date.now() - began} ms`)
 
   // Another conversation, or nobody who speaks for the agent, leaves nothing open for a moment.
   await state('waiting')
@@ -635,6 +637,15 @@ test('after the conversation is cleared the one before is refused, and an adapte
     after.entries.map((e) => [e.entry, e.text]),
     [[1, 'After.']]
   )
+  // `/resume`: a conversation that began before anything of it was told here.
+  await newer.says({ do: 'chat.join', session: 's0', lost: true })
+  const resumed = await read(p, at)
+  assert.deepEqual(
+    [cleared.lost, after.lost, resumed.lost, resumed.entries],
+    [false, false, true, []]
+  )
+  await newer.says({ do: 'chat.join', session: 's1.3' })
+  assert.equal((await read(p, at)).lost, false)
   // Whoever keeps talking out of turn is hung up on.
   for (let i = 0; i < 4; i++) void agent.says({ do: 'chat.state', status: 'idle' }).catch(() => {})
   await eventually(() => agent.peer.socket.destroyed)
@@ -667,6 +678,14 @@ test('where there is no chat the reply says why, and the terminals are as they w
   assert.deepEqual(await reason(quiet), ['none', 'trust', undefined, 0])
   await w.speaker(quiet).says({ do: 'chat.join', session: 's1' })
   assert.deepEqual((await reason(quiet)).slice(0, 2), ['idle', undefined])
+  // An agent whose own hooks run is past that question. When nothing speaks for it then, its mods
+  // are switched off.
+  const off = await w.terminal({}, { NODIA_TEST_CHAT_MS: '300' })
+  await w.speaker(off).peer.ask({ do: 'activity', state: 'idle' })
+  await eventually(async () => (await reason(off))[1] === 'off')
+  assert.deepEqual(await reason(off), ['none', 'off', undefined, 0])
+  await w.speaker(off).says({ do: 'chat.join', session: 's1' })
+  assert.deepEqual((await reason(off)).slice(0, 2), ['idle', undefined])
 
   // The host of a terminal from before the chat: it knows its terminal and refuses the rest.
   const before = { terminal: 'tm-' + id(), life: 'lf-' + id() }
@@ -701,7 +720,7 @@ test('where there is no chat the reply says why, and the terminals are as they w
   const listed = await p.channel.call('terminal.list', {})
   assert.deepEqual(
     listed.map((info) => info.terminal).sort(),
-    [shell, old, quiet, before].map((at) => at.terminal).sort()
+    [shell, old, quiet, off, before].map((at) => at.terminal).sort()
   )
   // A host that takes too long to answer may well be running. Nothing is said of its chat then,
   // and least of all that it has ended.
