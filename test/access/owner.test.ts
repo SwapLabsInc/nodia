@@ -506,6 +506,14 @@ async function relayed12(t: TestContext) {
   second.child.stdin.write('\x03')
   await second.closed
   await assert.rejects(two.pairing)
+  // So does the end of the input. Nobody is left who could say yes.
+  const third = run()
+  const three = await enter(third)
+  await three.digits
+  await seen(third, /(Same number on the phone)/)
+  third.child.stdin.write('\x04')
+  await third.closed
+  await assert.rejects(three.pairing)
   assert.equal((await pc.rpc({ method: 'access.devices.list' })).length, 1)
 }
 

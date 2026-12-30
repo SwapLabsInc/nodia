@@ -1830,9 +1830,9 @@ describe('without a relay', { concurrency: 4 }, () => {
       // A program that asks the terminal is answered, and 24-bit colours are painted.
       await typeLine(
         page,
-        `stty raw -echo min 0 time 20; printf '\\033[6n'; sleep 0.2; x=$(dd bs=32 count=1 2>/dev/null | tr -d '\\033'); stty sane; echo "live $x"; printf '\\033[48;2;0;90;0mX\\033[0m\\n'`
+        `stty raw -echo min 0 time 20; printf '\\033[?1004h\\033[6n'; sleep 0.2; x=$(dd bs=32 count=1 2>/dev/null | tr -d '\\033'); printf '\\033[?1004l'; stty sane; echo "live $x"; printf '\\033[48;2;0;90;0mX\\033[0m\\n'`
       )
-      await sees(page, /live \[\d+;\d+R/)
+      await sees(page, /live \[I\[\d+;\d+R/)
       await page.waitForFunction(() =>
         [...document.querySelectorAll('.xterm-rows span')].some(
           (span) => getComputedStyle(span).backgroundColor === 'rgb(0, 90, 0)'

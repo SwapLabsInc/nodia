@@ -1146,17 +1146,22 @@ test('what a program asked a terminal once is not answered again when it is show
   first.type(ask + '\n')
   // The first time it is asked the program gets its answer.
   await eventually(() => first.screen.includes('live [?62;22c[7;3R'))
+  // The next one comes when nobody is there. Whoever comes back answers it, once.
+  first.type('sleep 1; ' + ask.replace('live', 'missed').replace('time 20', 'time 60') + '\n')
+  await new Promise((resolve) => setTimeout(resolve, 100))
   first.type('\x1c')
   await new Promise((resolve) => setTimeout(resolve, 200))
   first.type('\x1c')
   await first.closed
+  await new Promise((resolve) => setTimeout(resolve, 1500))
 
   const again = open()
   await eventually(() => again.screen.includes('live ') && again.asked >= 3)
+  await eventually(() => again.screen.includes('missed [?62;22c[7;3R'))
   again.type('echo "clean $((40+2))"\n')
   await eventually(() => again.screen.includes('clean 42'))
-  const since = again.screen.slice(again.screen.lastIndexOf('live '))
-  assert.doesNotMatch(since.replace(/^live .*/, ''), /62;22c|7;3R|0n|not found/)
+  const since = again.screen.slice(again.screen.lastIndexOf('missed '))
+  assert.doesNotMatch(since.replace(/^missed .*/, ''), /62;22c|7;3R|0n|not found/)
   // And a new question is answered again.
   again.type(ask.replace('live', 'later') + '\n')
   await eventually(() => again.screen.includes('later [?62;22c[7;3R'))

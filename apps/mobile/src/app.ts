@@ -363,7 +363,7 @@ async function pairing(way: Way) {
         } catch {
           if (signal.aborted) return
           return welcome(
-            'Your computer approved this phone, but this browser could not store the connection. Make room or leave private browsing, then connect again. The one that was approved can be removed on the computer with nodia devices.'
+            'Your computer approved this phone, but this browser could not store the connection. Make room or leave private browsing, then connect again. If you do not, remove this phone on the computer with nodia devices.'
           )
         }
         device = who

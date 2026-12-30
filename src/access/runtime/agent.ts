@@ -46,29 +46,37 @@ export async function runAgent(workspace: string, program: string, args: string[
   let shown = Promise.resolve()
   // Where the next output begins. A program that was just started is shown from its first word.
   let next = joined ? undefined : 0
-  peer.ondata = (cursor, bytes) => {
+  const draw = (cursor: number, bytes: Uint8Array) => {
     seen++
     if (next !== undefined && cursor > next)
       process.stderr.write('\r\n[Some output was too much to keep and is missing here.]\r\n')
     next = cursor + bytes.length
     const drawn = Promise.withResolvers<void>()
     stdout.write(bytes, () => {
-      peer.send({ do: 'ack', cursor: cursor + bytes.length })
+      peer.send({ do: 'ack', cursor: next! })
       drawn.resolve()
     })
     shown = shown.then(() => drawn.promise)
-    fence()
   }
-  // Old output that is drawn again asks this terminal once more what it was asked before. The last
-  // question is ours: once its answer is here so are all the others, and none of them is passed on.
+  // Old output that is drawn again asks this terminal once more what it was asked before. Right behind
+  // it goes a question of ours: once its answer is here so are all the others, and none of them is
+  // passed on. What comes after the old output is new, and so are the answers to it.
   let again = false
-  let old: number | undefined
-  const fence = () => {
-    if (old === undefined || next === undefined || next < old) return
-    old = undefined
-    stdout.write('\x1b[5n')
-    setTimeout(() => (again = false), 2000).unref()
+  let old = 0
+  const receive = (cursor: number, bytes: Uint8Array) => {
+    const part = again ? Math.min(bytes.length, Math.max(0, old - cursor)) : 0
+    if (part) draw(cursor, bytes.subarray(0, part))
+    if (old && cursor + part >= old) {
+      old = 0
+      stdout.write('\x1b[5n')
+      setTimeout(() => (again = false), 2000).unref()
+    }
+    if (part < bytes.length) draw(cursor + part, bytes.subarray(part))
   }
+  // Until it is known what of it is old, output waits.
+  let early: [number, Uint8Array][] | undefined = []
+  peer.ondata = (cursor, bytes) =>
+    early ? void early.push([cursor, bytes]) : receive(cursor, bytes)
   // The program is over, and what it said last may still be on its way: the host sends more only as
   // this terminal keeps up. It answers in order, so an answer without anything new before it is the
   // end.
@@ -100,8 +108,10 @@ export async function runAgent(workspace: string, program: string, args: string[
   if (stdin.isTTY && stdout.isTTY && attached.shown > attached.cursor) {
     again = true
     old = attached.shown
-    fence()
   }
+  const waiting = early
+  early = undefined
+  for (const [cursor, bytes] of waiting) receive(cursor, bytes)
   over(attached.info)
   await askHost(peer, { do: 'claim', name })
   await askHost(peer, { do: 'resize', name, ...size() })
@@ -130,8 +140,10 @@ export async function runAgent(workspace: string, program: string, args: string[
     }
     if (again) {
       const text = data.toString('latin1')
-      if (text.includes('\x1b[0n')) again = false
-      data = Buffer.from(withoutReplies(text), 'latin1')
+      // Everything behind the answer to our own question is for the program.
+      const [, before, after = ''] = /^(.*?)(?:\x1b\[0n(.*))?$/s.exec(text)!
+      if (before.length < text.length) again = false
+      data = Buffer.from(withoutReplies(before) + after, 'latin1')
       if (!data.length) return
     }
     typing = typing.then(() => put(data))

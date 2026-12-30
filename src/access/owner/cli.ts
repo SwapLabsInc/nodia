@@ -127,8 +127,11 @@ async function pair(args: string[]) {
         stdout.write(
           `\n${label} (${platform}) wants to connect. Its screen must show this number:\n\n    ${verification.slice(0, 3)} ${verification.slice(3)}\n\n${account ? `It is signed in to Tailscale as ${account}, like this computer.\n` : ''}`
         )
-        if (process.stdin.isTTY) prompt.write(null, { ctrl: true, name: 'u' })
-        const same = await prompt.question('Same number on the phone? [y/N] ')
+        if (prompt.terminal) prompt.write(null, { ctrl: true, name: 'u' })
+        const same = await prompt
+          .question('Same number on the phone? [y/N] ')
+          // Nobody can answer any more. That is no yes.
+          .catch(() => '')
         if (!/^y(es)?$/i.test(same.trim())) {
           finished = true
           await call({ method: 'access.pair.cancel', invitation })
