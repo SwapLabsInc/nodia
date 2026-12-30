@@ -4,6 +4,7 @@ import { globSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildApp } from '../apps/mobile/build.mjs'
+import { claudeMod } from '../src/access/runtime/chat/claude-mod/files.mjs'
 
 // Bundles the TypeScript tests that were named, or every access test, and runs them with node:test.
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -25,6 +26,7 @@ try {
       cloud: 'test/access/fake-cloud.ts',
       relay: 'src/access/relay/main.ts'
     },
+    define: claudeMod(),
     outdir: out,
     outExtension: { '.js': '.cjs' },
     platform: 'node',
@@ -52,6 +54,7 @@ try {
     bundle: true,
     sourcemap: 'inline',
     external: ['playwright-core'],
+    define: claudeMod(),
     banner: {
       js: "import{createRequire as __r}from'node:module';const require=__r(import.meta.url)"
     }
