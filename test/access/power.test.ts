@@ -10,6 +10,11 @@ import { join } from 'node:path'
 import { mock, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { LuxorSandbox } from '@tenkicloud/sandbox'
+import { accept } from '../../src/access/protocol/channel'
+import { identity, importKeys, routeId } from '../../src/access/protocol/keys'
+import { connectRelay } from '../../src/access/protocol/relay-client'
+import { sign } from '../../src/access/protocol/signed'
+import { startRelay } from '../../src/access/relay/server'
 import { actor, targetOf } from './network'
 import { computer } from './owner-computer'
 
@@ -34,15 +39,27 @@ type Machine = {
   extended: number
   // What was run inside it, in order.
   asked: string[]
-  // What its workspace runtime answers. Without one, the command does not exist there.
-  runtime?: () => Answer
+  // What its workspace runtime prints, given the guest's own time. Without one, the command does
+  // not exist there.
+  runtime?: (guestNow: number) => Answer
+  // How far the guest's clock is from this computer's. It stops whenever the VM is paused.
+  guestAhead: number
+  // The workspace that a restore made this machine for, when it is not its own.
+  logical?: string
   building: boolean
   loseReply: boolean
+  // What can go wrong: no time with the answer, no answer at all, a build probe that fails, an
+  // update that is accepted and changes nothing, a hub that does not know the machine.
+  clockless?: boolean
+  hung?: boolean
+  brokenBuild?: boolean
+  deaf?: boolean
+  unlisted?: boolean
 }
 type Row = { id: string; state: string; deadline?: number; limitAt?: number; warning?: string }
 type Tick = { machines: Row[]; failures: { id: string; code: string }[]; pending: string[] }
 
-async function world() {
+async function world(clock = true) {
   // Nothing may leave this process. The SDK below is a stand-in, and this catches a call past it.
   Object.assign(http2, {
     connect() {
@@ -50,10 +67,11 @@ async function world() {
     }
   })
   syncBuiltinESMExports()
-  mock.timers.enable({ apis: ['Date'], now: t0 })
+  Object.assign(globalThis, { NODIA_GIT_SHIM: '' })
+  if (clock) mock.timers.enable({ apis: ['Date'], now: t0 })
   const machines: Machine[] = []
   const changes: string[] = []
-  const hubState = { refusesPause: false }
+  const hubState = { refusesPause: false, down: false }
 
   const session = (m: Machine) => {
     const view = {
@@ -73,6 +91,7 @@ async function world() {
         if (options.maxDurationMs === undefined || options.sticky === undefined)
           throw new TypeError('sticky must be set when maxDurationMs is provided')
         m.updates++
+        if (m.deaf) return
         m.sticky = options.sticky
         m.deadline = Date.now() + Math.min(options.maxDurationMs, 24 * hour)
         if (m.loseReply) {
@@ -86,18 +105,29 @@ async function world() {
         m.deadline += ms
         await view.refresh()
       },
-      async exec(command: string[]) {
+      async exec(command: string[], options?: { signal?: AbortSignal }) {
         const script = command.join(' ')
-        const workspace = 'ws-' + m.name.slice(6)
-        let answer: Answer
-        if (script.includes(`runtime.cjs" activity "$1" nodia ${workspace}`)) {
-          m.asked.push('activity')
-          answer = m.runtime?.() ?? { exitCode: 1, status: 'FAILED' }
-        } else if (script.includes('ps -eo')) {
+        const done = (answer: Answer) => ({ ...answer, stdout: Buffer.from(answer.stdout ?? '') })
+        if (script.includes('agentbox-git')) return done({ exitCode: 0, status: 'SUCCEEDED' })
+        if (script.includes('ps -eo')) {
           m.asked.push('build')
-          answer = { exitCode: m.building ? 0 : 1, status: m.building ? 'SUCCEEDED' : 'FAILED' }
-        } else throw new Error('Unexpected command')
-        return { ...answer, stdout: Buffer.from(answer.stdout ?? '') }
+          if (m.brokenBuild) throw new Error('The VM did not answer')
+          return done({ exitCode: m.building ? 0 : 1, status: m.building ? 'SUCCEEDED' : 'FAILED' })
+        }
+        if (!script.includes('runtime.cjs" activity "$1"')) throw new Error('Unexpected command')
+        m.asked.push('activity')
+        // A guest that never answers is only ever left by the caller giving up.
+        if (m.hung)
+          return new Promise<never>((_, reject) =>
+            options?.signal?.addEventListener('abort', () => reject(options.signal!.reason))
+          )
+        // The runtime lives under the ID of the workspace, which a restored machine does not share.
+        const known = script.endsWith(' nodia ws-' + (m.logical ?? m.name).slice(6))
+        const guestNow = Date.now() + m.guestAhead
+        const answer = (known && m.runtime?.(guestNow)) || { exitCode: 1, status: 'FAILED' }
+        // The shell prints the guest's time after the answer, if it was asked to and got that far.
+        const time = script.includes('&& node -p "Date.now()"') && !answer.exitCode && !m.clockless
+        return done({ ...answer, stdout: (answer.stdout ?? '') + (time ? '\n' + guestNow : '') })
       }
     }
     return view
@@ -110,8 +140,9 @@ async function world() {
 
   // The local AgentBox hub: the only thing here that pauses a VM on this computer's behalf.
   const hub = createServer((request, response) => {
+    if (hubState.down) return void request.socket.destroy()
     const [, box, action] = /^\/api\/v1\/boxes\/(\w+)(?:\/(\w+))?$/.exec(request.url!) ?? []
-    const m = machines.find((m) => m.box === box)
+    const m = machines.find((m) => m.box === box && !m.unlisted)
     const row = (m: Machine) => ({
       id: m.box,
       provider: 'tenki',
@@ -126,7 +157,7 @@ async function world() {
       return response.end('{"ok":true}')
     }
     if (request.url === '/api/v1/boxes')
-      return response.end(JSON.stringify({ boxes: machines.map(row) }))
+      return response.end(JSON.stringify({ boxes: machines.filter((m) => !m.unlisted).map(row) }))
     if (request.url === '/api/v1/jobs') return response.end('{"jobs":[]}')
     if (m && !action) return response.end(JSON.stringify(row(m)))
     response.writeHead(404).end('{}')
@@ -149,7 +180,7 @@ async function world() {
       ask({ action, id: m.key, limitAt }),
     // A VM that this computer made and has not given a deadline yet.
     machine(n: number): Machine {
-      const name = 'nodia-' + String(n).repeat(24)
+      const name = 'nodia-' + n.toString(16).repeat(24)
       const m: Machine = {
         key: `box${n}.sb${n}`,
         box: 'box' + n,
@@ -161,6 +192,7 @@ async function world() {
         updates: 0,
         extended: 0,
         asked: [],
+        guestAhead: 0,
         building: false,
         loseReply: false
       }
@@ -288,47 +320,57 @@ const cases: Record<string, (w: World) => Promise<void>> = {
 
   async back(w) {
     w.phoneAccess()
-    const [agent, typed, quiet, silent, bare, lost, ahead, build, failed, odd] = [
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 0
-    ].map(w.machine)
+    const names = 'agent typed quiet silent bare lost fast build failed odd future clockless'
+    const all = names.split(' ').map((_, n) => w.machine(n))
+    const [agent, typed, quiet, silent, bare, lost, fast, build, failed, odd, future, clockless] =
+      all
+    const [hung, broken] = [w.machine(12), w.machine(13)]
+    // A restore made this machine for another workspace, and that is where its runtime lives.
+    agent.logical = 'nodia-' + 'e'.repeat(24)
+    writeFileSync(join(homedir(), '.nodia', agent.name, 'logical'), agent.logical)
     await w.tick()
     w.pass(2 * hour)
-    const input = Date.now() - 5 * minute
-    agent.runtime = () => ({ exitCode: 0, status: 'SUCCEEDED', stdout: '{"active":true}' })
-    typed.runtime = () => ({
+    const says = (answer: object) => () => ({
       exitCode: 0,
       status: 'SUCCEEDED',
-      stdout: JSON.stringify({ active: false, inputAt: input })
+      stdout: JSON.stringify(answer)
     })
-    quiet.runtime = () => ({
-      exitCode: 0,
-      status: 'SUCCEEDED',
-      stdout: JSON.stringify({ active: false, inputAt: t0 })
-    })
+    // What a guest that last saw typing so long ago says from now on, by its own clock.
+    const typedAgo = (m: Machine, ms: number) =>
+      (m.runtime = says({ active: false, inputAt: Date.now() + m.guestAhead - ms }))
+    agent.runtime = says({ active: true })
+    // A guest's clock stops while it is paused and may run ahead. Only its own "ago" counts.
+    typed.guestAhead = -8 * hour
+    fast.guestAhead = hour
+    typedAgo(typed, 5 * minute)
+    typedAgo(fast, 5 * minute)
+    typedAgo(quiet, 2 * hour)
     // Each of these says "active" somewhere, and none of them is an answer.
     silent.runtime = () => ({ exitCode: 0, status: 'TIMED_OUT', stdout: '{"active":true}' })
     failed.runtime = () => ({ exitCode: 1, status: 'FAILED', stdout: '{"active":true}' })
-    odd.runtime = () => ({ exitCode: 0, status: 'SUCCEEDED', stdout: '{"active":"true"}' })
+    odd.runtime = says({ active: 'true' })
     lost.runtime = () => {
       throw new Error('The VM did not answer')
     }
-    // A guest whose clock runs ahead proves nothing about the last 15 minutes.
-    ahead.runtime = () => ({
-      exitCode: 0,
-      status: 'SUCCEEDED',
-      stdout: JSON.stringify({ active: false, inputAt: Date.now() + hour })
-    })
+    typedAgo(future, -minute)
+    // Even "active" is no answer from a guest that does not say what time it is.
+    clockless.runtime = says({ active: true })
+    clockless.clockless = true
+    hung.hung = true
     // Typing that is too old to count takes nothing away from what a running build earns.
     build.building = true
     build.runtime = quiet.runtime
-    const stopped = [quiet, silent, bare, lost, ahead, failed, odd]
-    for (const m of [agent, typed, build, ...stopped]) assert.equal(m.state, 'RUNNING')
+    broken.brokenBuild = true
+    const stopped = [quiet, silent, bare, lost, failed, odd, future, clockless, hung, broken]
+    for (const m of [agent, typed, fast, build, ...stopped]) assert.equal(m.state, 'RUNNING')
 
     let last = await w.tick()
     assert.equal(row(last, agent).state, 'RUNNING')
     assert.equal(row(last, agent).deadline, Date.now() + idle)
-    assert.equal(row(last, typed).state, 'RUNNING')
-    assert.equal(row(last, typed).deadline, input + idle)
+    for (const m of [typed, fast]) {
+      assert.equal(row(last, m).state, 'RUNNING')
+      assert.equal(row(last, m).deadline, Date.now() - 5 * minute + idle)
+    }
     // A build is protected inside the four hour window, as it is while the computer stays on.
     assert.equal(row(last, build).state, 'RUNNING')
     assert.equal(row(last, build).deadline, Date.now() + idle)
@@ -345,6 +387,21 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     last = await w.tick()
     assert.equal(row(last, typed).state, 'PAUSED')
     assert.equal(row(last, agent).state, 'RUNNING')
+  },
+
+  // Runs on the real clock: the authority that answers lives outside this process.
+  async held(w) {
+    const m = w.machine(1)
+    const limitAt = Date.now() + hour
+    writeFileSync(
+      join(homedir(), '.nodia', m.name, 'state.json'),
+      JSON.stringify({ boxId: m.box, sandboxId: m.sandbox, limitAt, idleAt: Date.now() + minute })
+    )
+    m.deadline = Date.now() + minute
+    const extended = await w.act('extend', m, limitAt)
+    assert.deepEqual(extended.failures, [])
+    // How long it runs unattended stays the authority's business: here it gets its lease, as ever.
+    near(m.deadline, Date.now() + idle)
   },
 
   async setting(w) {
@@ -421,8 +478,14 @@ const cases: Record<string, (w: World) => Promise<void>> = {
   },
 
   async astray(w) {
-    const [quiet, jumped] = [w.machine(1), w.machine(2)]
-    await w.tick()
+    const [quiet, jumped, deaf] = [1, 2, 3].map(w.machine)
+    // A provider that accepts a deadline and does not apply it has confirmed nothing.
+    deaf.deaf = true
+    assert.deepEqual(
+      (await w.tick()).failures.map((f) => f.id),
+      [deaf.key]
+    )
+    deaf.state = 'PAUSED'
     // This computer's clock was a day ahead for a moment, and one lease was written then.
     writeFileSync(
       join(homedir(), '.nodia', jumped.name, 'state.json'),
@@ -448,14 +511,46 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     w.pass(beat)
     assert.equal(quiet.stoppedBy, 'provider')
     assert.equal(jumped.state, 'RUNNING')
+  },
+
+  async returned(w) {
+    const m = w.machine(1)
+    await w.tick()
+    writeFileSync(join(homedir(), '.nodia', m.name, 'identity'), '')
+    // Eight hours were chosen, and the VM is still running five hours later, past its window.
+    await w.power({ method: 'power.set', awayMs: 8 * hour })
+    await w.tick()
+    w.pass(5 * hour)
+    assert.equal(m.state, 'RUNNING')
+    const result = await w.act('reconnect', m)
+    assert.deepEqual(result.failures, [])
+    assert.equal(row(result, m).state, 'RUNNING')
+    assert.equal(row(result, m).limitAt, Date.now() + 4 * hour)
+    assert.equal(row(result, m).deadline, Date.now() + idle)
   }
 }
 
 if (process.env.NODIA_POWER_CASE) {
-  const w = await world()
+  const w = await world(process.env.NODIA_POWER_CASE !== 'held')
   await cases[process.env.NODIA_POWER_CASE](w)
   w.close()
   process.exit(0)
+}
+
+// A computer whose programs cannot reach the outside: the real command line dials the provider as
+// soon as it has any token at all.
+function offline() {
+  const pc = computer()
+  const guard = join(pc.root, 'offline.cjs')
+  writeFileSync(
+    guard,
+    `for (const name of ['http2', 'tls'])
+  require('node:' + name).connect = () => {
+    throw new Error('A test tried to reach the network')
+  }`
+  )
+  pc.env.NODE_OPTIONS = '--require ' + guard
+  return pc
 }
 
 // Runs one case in its own process: the code under test reads HOME once, and gets a clock that the
@@ -476,17 +571,73 @@ const titles = {
   back: 'when the computer comes back, a VM is asked before it is paused and silence keeps nothing',
   setting: 'a new choice, a lost reply and an hour of heartbeats each cost the provider little',
   unreadable: 'a choice that cannot be read leaves the local rule and the shortest bound',
-  astray: 'a refused pause falls to the provider, and a lease from a jumped clock is cut back'
+  astray: 'a refused pause falls to the provider, and a lease from a jumped clock is cut back',
+  returned: 'a person who reconnects to a VM that ran past its window starts a new one'
 }
 for (const [name, title] of Object.entries(titles))
   test(title, async (t) => {
-    const pc = computer()
+    const pc = offline()
     t.after(() => pc.close())
     await run(name, pc.home, pc.env)
   })
 
+test('a machine that an authority keeps is not given the away time by its owner', async (t) => {
+  const relay = await startRelay({ origins: ['https://app.example'] })
+  t.after(() => relay.close())
+  const url = `http://127.0.0.1:${relay.port}/`
+  const pc = offline()
+  t.after(() => pc.close())
+  Object.assign(pc.env, { NODIA_RELAY_URL: url, NODIA_APP_URL: 'https://app.example/' })
+  // The owner's side of phone access, with an authority that holds the first machine's lease.
+  const invited = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+  await pc.rpc({ method: 'access.pair.cancel', invitation: invited.invitation })
+  const holder = await actor()
+  const dir = join(pc.home, '.nodia', 'access')
+  const delegation = { ...targetOf(1), instance: 'box1.sb1', authority: holder.me.key, epoch: 3 }
+  writeFileSync(
+    join(dir, 'delegations.json'),
+    JSON.stringify({ version: 1, delegations: [delegation] })
+  )
+  const state = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+  const authority = { key: holder.me.key, seal: holder.seal, policies: [], acknowledged: 1 }
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ ...state, relay: url, authority }))
+  const secrets = JSON.parse(readFileSync(join(dir, 'secrets.json'), 'utf8'))
+  const routing = await identity((await importKeys(secrets.routing[0].keys)).sign)
+  const ticket = await sign(
+    'route-ticket',
+    {
+      route: await routeId(routing.key),
+      peer: holder.me.key,
+      role: 'authority',
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 60_000
+    },
+    routing
+  )
+  let reclaimed = 0
+  const link = await connectRelay({
+    url,
+    identity: holder.me,
+    ticket,
+    incoming: (pipe) =>
+      void accept<'authority'>(pipe, holder.me, () => ({
+        welcome: { software: 'test' },
+        callers: () => ['owner'],
+        handlers: {
+          reclaim: () => {
+            reclaimed++
+            return { lease: { epoch: 4, protected: 'none' } }
+          }
+        }
+      })).catch(() => {})
+  })
+  t.after(() => link.close())
+  await run('held', pc.home, pc.env)
+  assert.equal(reclaimed, 1)
+})
+
 test('nodia away shows the choice, saves another, and refuses a file it cannot read', async (t) => {
-  const pc = computer()
+  const pc = offline()
   t.after(() => pc.close())
   const file = join(pc.home, '.nodia', 'power.json')
   const get = async () => {

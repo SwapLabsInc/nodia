@@ -127,7 +127,7 @@ export async function arm(
   boxId: string,
   awayMs: number,
   previous?: Lease,
-  reason: 'refresh' | 'active' | 'extend' = 'refresh',
+  reason: 'refresh' | 'active' | 'extend' | 'resume' = 'refresh',
   seenAt?: number
 ) {
   if (session.state !== 'RUNNING') throw new Error('Session is not running')
@@ -135,6 +135,9 @@ export async function arm(
   const earned = (seenAt ?? now) + idleMs
   const idleAt = seenAt === undefined ? earned : Math.max(earned, previous?.idleAt ?? 0)
   let limitAt = previous?.limitAt ?? now + windowMs
+  // A person who resumes or reconnects by hand is there. A window that ran out while the VM kept
+  // running starts again, as it would have after the pause that used to end it.
+  if (reason === 'resume' && now >= limitAt) limitAt = now + windowMs
   // Only live activity can carry work past the unattended limit, one idle interval at a time.
   if (reason === 'active') limitAt = Math.max(limitAt, earned)
   if (reason === 'extend') limitAt += windowMs

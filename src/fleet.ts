@@ -69,9 +69,11 @@ async function building(session: Session) {
 
 const report = z.object({ active: z.boolean(), inputAt: z.number().optional() })
 
-// Asks the workspace's own runtime when an agent last worked or somebody last typed there. No
-// runtime, an error, a timeout or an answer that makes no sense is "unknown", which is `undefined`
-// like "nothing recent": only a clear answer keeps a machine running.
+// Asks the workspace's own runtime when an agent last worked or somebody last typed there, and the
+// guest what time it thinks it is: its clock stops while it is paused, so only the difference
+// means anything here. No runtime, an error, a timeout or an answer that makes no sense is
+// "unknown", which is `undefined` like "nothing recent": only a clear answer keeps a machine
+// running.
 async function seenAt(session: Session, dir: string, vm: Candidate) {
   // Only phone access installs that runtime. Without it nothing new runs in the guest.
   if (!existsSync(join(root, 'access', 'state.json'))) return
@@ -80,26 +82,37 @@ async function seenAt(session: Session, dir: string, vm: Candidate) {
       [
         'sh',
         '-c',
-        'exec node "$HOME/.nodia-runtime/$1/runtime.cjs" activity "$1"',
+        'node "$HOME/.nodia-runtime/$1/runtime.cjs" activity "$1" && node -p "Date.now()"',
         'nodia',
         workspaceId(logicalOf(dir, vm.name))
       ],
       { timeoutMs: 5000, signal: AbortSignal.timeout(8000), maxOutputBytes: 4096 }
     )
     if (result.exitCode !== 0 || result.status !== 'SUCCEEDED') return
-    const { active, inputAt } = report.parse(JSON.parse(Buffer.from(result.stdout).toString()))
-    const now = Date.now()
-    if (active) return now
-    // The guest's clock is not ours. A time in the future says nothing about the last 15 minutes.
-    if (inputAt !== undefined && inputAt <= now + 60_000) return Math.min(inputAt, now)
+    const lines = Buffer.from(result.stdout).toString().trim().split('\n')
+    const clock = lines.pop() ?? ''
+    if (!/^\d{1,16}$/.test(clock)) return
+    const { active, inputAt } = report.parse(JSON.parse(lines.join('\n')))
+    if (active) return Date.now()
+    const age = Number(clock) - (inputAt ?? NaN)
+    // Typed after the guest's own "now" cannot be, and proves nothing.
+    if (age >= 0) return Date.now() - age
   } catch {
     // Unknown.
   }
 }
 
-// Returns what the caller has to report although the lease was kept: a running time that could
-// not be read.
-async function updateLease(session: Session, vm: Candidate, dir: string, req: Request) {
+// Without `hub` this computer cannot pause the machine itself, and nothing vouches that it may
+// keep it running: the provider then gets the lease as its deadline, and "now" for one that has
+// run out. Returns what the caller has to report although the lease was kept: a running time that
+// could not be read.
+async function updateLease(
+  session: Session,
+  vm: Candidate,
+  dir: string,
+  req: Request,
+  hub?: ReturnType<typeof localHub>
+) {
   const box = id(vm.boxId)
   let previous = readLease(dir, box, session.id)
   // An idle deadline further away than one idle interval can only come from a clock that jumped.
@@ -192,7 +205,7 @@ async function reconnect(client: LuxorSandbox, vm: Candidate, dir: string) {
         await ensureGitRelay(session)
       }
       const old = vm.kind === 'managed' && !paused ? readLease(dir, box, sandbox) : undefined
-      saveState(dir, await arm(session, box, away, old))
+      saveState(dir, await arm(session, box, away, old, 'resume'))
       vm.kind = 'managed'
       vm.state = 'RUNNING'
       vm.timeoutAt = session.timeoutAt.getTime()

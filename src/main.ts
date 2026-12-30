@@ -422,7 +422,7 @@ async function instance(
       try {
         const lease = await withSession(sandboxId, async (session) => {
           await ensureGitRelay(session)
-          return arm(session, boxId, away, paused ? undefined : old)
+          return arm(session, boxId, away, paused ? undefined : old, 'resume')
         })
         saveState(dir, lease)
       } catch (error) {
