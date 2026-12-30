@@ -575,7 +575,8 @@ async function apart(candidate: Candidate, found: Found, invitation: string) {
   }
   const { node, seal, software } = await install(guest, input)
   await checkSealKey(seal)
-  if (isTaken(state, node, owner.key))
+  const others = state.nodes.filter((n) => n.workspace !== workspace)
+  if (isTaken({ ...state, nodes: others }, node, owner.key))
     throw new AccessFault('conflict', 'This workspace answered with a key that is not its own.')
   const meeting = {
     incarnation: target.incarnation,
@@ -618,14 +619,15 @@ export async function meetAt(invitation: string, workspace: string, again = fals
   const work = async () => {
     const state = read()
     if (!state.enabled || !included(state, workspace)) return apart(candidate, found, invitation)
-    // Phones that are paired see this workspace already. It only has to have an address.
-    await settle(candidate, true)
+    // Phones that are paired see this workspace already. It only has to have an address, and its
+    // runtime has to be there to answer at it. Everybody else hears of the address with the next
+    // pass: none of them is waited for here.
+    await settle(candidate, false)
     if (nodeFor(read(), targetFor(read(), candidate))) await attempt(candidate)
     await settle(candidate, false)
     await change((s) => reconcile(s, found, false))
     const snapshot = await publish()
-    const guests = new Map(found.candidates.map((c) => [c.workspace, c]))
-    if (snapshot) await distribute(snapshot, Promise.resolve(guests))
+    if (snapshot) await inform(snapshot, workspace, found, true)
     const url = served()
     if (!url)
       throw new Fault(
@@ -656,18 +658,21 @@ export async function hasten() {
 }
 // Brings one directory to the runtime of one workspace before anybody else hears it: at its own
 // address, and where it has none that it answers at yet, through the workspace itself.
-export async function inform(snapshot: Snapshot, workspace: string, found?: Found) {
+// `anyway` also goes in where it has confirmed, to start a runtime that may have ended.
+export async function inform(snapshot: Snapshot, workspace: string, found?: Found, anyway = false) {
   const node = read().nodes.find((n) => n.workspace === workspace)
   if (!node) return
-  const waiting = new Set([node.key])
-  await tell(snapshot, waiting).catch(() => {})
+  let told = node.acknowledged >= read().published
+  if (!told) {
+    const waiting = new Set([node.key])
+    await tell(snapshot, waiting).catch(() => {})
+    told = !waiting.has(node.key)
+  }
   const candidate = found?.candidates.find((c) => c.workspace === workspace && c.running)
-  if (!waiting.has(node.key) || !candidate) return
+  if ((told && !anyway) || !candidate) return
   const { incarnation, generation } = node
-  const { revision } = await deliver(
-    candidate.guest(),
-    { workspace, incarnation, generation },
-    snapshot
+  const { revision } = await inTurn(workspace, () =>
+    deliver(candidate.guest(), { workspace, incarnation, generation }, snapshot)
   )
   await acknowledge(node.key, revision)
 }
@@ -687,10 +692,12 @@ async function vacate(found: Found) {
     const candidate = found.candidates.find((c) => c.workspace === workspace)
     if (!candidate) return void (found.partial || cleared.push(workspace))
     if (!candidate.running) return
-    await remove(candidate.guest(), targetFor(state, candidate)).then(
-      () => cleared.push(workspace),
-      () => {}
-    )
+    // In the turn of its machine, and only if no invitation came to meet there meanwhile.
+    await alone(laneOf(candidate.place, workspace), async () => {
+      if (read().pairings?.some((p) => p.workspace === workspace)) return
+      await remove(candidate.guest(), targetFor(state, candidate))
+      cleared.push(workspace)
+    }).catch(() => {})
   })
   const off = state.enabled || state.pairings?.length ? [] : state.nodes
   const left = off.map(async (node) => {
