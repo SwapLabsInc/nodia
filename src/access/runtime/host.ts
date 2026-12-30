@@ -75,6 +75,9 @@ type Handed = { text: string; waited?: Sender; doomed?: boolean }
 const startingMs = 30_000
 // A request and the agent's waiting belong together. Either may come this much before the other.
 const togetherMs = 2_000
+// The agent says idle for a moment between a turn and a prompt that was queued at the computer.
+// It is given a message only when it has been idle for this long.
+const calmMs = 300
 const mostStrikes = 5
 // One request is open and eight wait behind it.
 const mostAsks = 9
@@ -117,12 +120,12 @@ function chatOf(spec: Launch, typed: () => void) {
   const handed = new Map<string, Handed>()
   // A message that was stopped before it began has begun. Its turn ends as soon as it has a name.
   let abortBy = 0
-  // Whether a request belonged to the wait that is going on, whether a phone has answered one since
-  // the agent last went on, and when a wait ended that had no request.
-  let claimed = false
+  // Whether a phone has answered a request since the agent last went on.
   let answered = false
-  let unclaimed = 0
   let apart: NodeJS.Timeout | undefined
+  // Since when the agent is idle, and the wait for that to have lasted.
+  let idleAt = 0
+  let calming: NodeJS.Timeout | undefined
   const readers = new Set<Viewer>()
   const asks: Pending[] = []
   // What became of each message, for whoever sends it again after a lost reply.
@@ -155,7 +158,6 @@ function chatOf(spec: Launch, typed: () => void) {
   // A request without an agent that waits is given a moment, and so is the rest of them when the
   // agent goes on: two were asked at once, or the wait is only now on its way.
   function pair() {
-    if (status === 'waiting') claimed ||= asks.length > 0
     if (status !== 'waiting' && asks.length)
       apart ??= setTimeout(() => {
         apart = undefined
@@ -199,9 +201,18 @@ function chatOf(spec: Launch, typed: () => void) {
   // The agent would run a message that it queued itself right after a stop. So a message goes out
   // only to an agent that is idle, asks nothing, and has said what became of the one before.
   const free = () => status === 'idle' && !halted && !out && !asks.length && adapter !== undefined
+  const calm = () => idleAt + within(calmMs) - Date.now()
   function flush() {
     const waiting = journal.waiting
     if (!waiting || !free()) return
+    if (calm() > 0) {
+      calming ??= setTimeout(() => {
+        calming = undefined
+        flush()
+        changed()
+      }, calm())
+      return
+    }
     const by = from
     if (!by || by.until <= Date.now()) return void take(takenBack())
     journal.waiting = from = undefined
@@ -226,8 +237,8 @@ function chatOf(spec: Launch, typed: () => void) {
       // one of its own, which is known by now or will be in a moment.
       if (given.doomed && turn !== undefined && turn !== stopped) abort(turn)
       else if (given.doomed && turn === undefined) abortBy = Date.now() + within(togetherMs)
-    } else if (how === 'halted' && given.waited && !journal.waiting) {
-      // The agent has dropped it. It waits again, until the agent has worked.
+    } else if (how === 'halted' && given.waited && !given.doomed && !journal.waiting) {
+      // The agent has dropped it. It waits again, until the agent has worked, unless it was stopped.
       journal.waiting = { send, text: given.text, at: Date.now() }
       from = given.waited
       fate = { state: 'waiting' }
@@ -266,7 +277,7 @@ function chatOf(spec: Launch, typed: () => void) {
         settleAll()
         journal = new Journal('ch-' + hex(random(8)))
         ;[status, turn, stopped, halted] = ['idle', undefined, undefined, false]
-        ;[abortBy, unclaimed, claimed, answered] = [0, 0, false, false]
+        ;[abortBy, answered, idleAt] = [0, false, Date.now()]
       }
     } else if (said.do === 'chat.entry') journal.upsert(said, Date.now())
     else if (said.do === 'chat.state') {
@@ -274,11 +285,11 @@ function chatOf(spec: Launch, typed: () => void) {
       if (out && said.status !== 'idle') out.stated = true
       if (status === 'waiting' && said.status !== 'waiting') {
         // It goes on because a phone answered, or else what it asked first has been answered where
-        // it runs. A wait that no request belonged to may have had one that is still on its way.
+        // it runs.
         if (!answered && asks.length) settle(asks[0])
-        else if (!claimed) unclaimed = Date.now()
-        claimed = answered = false
+        answered = false
       }
+      if (said.status === 'idle' && status !== 'idle') idleAt = Date.now()
       status = said.status
       turn = status === 'idle' ? undefined : (said.turn ?? turn)
       if (said.turn !== undefined && said.turn !== stopped) stopped = undefined
@@ -302,18 +313,8 @@ function chatOf(spec: Launch, typed: () => void) {
   // From the hook that waits. It is answered once, now or when the request is settled.
   function wants(viewer: Viewer, { id, ...message }: Message) {
     const parsed = request.safeParse(message)
-    // The hook of a wait that the computer has answered already comes too late.
-    const late = status !== 'waiting' && Date.now() - unclaimed < within(togetherMs)
-    if (late) unclaimed = 0
     // Without an adapter nobody here would learn that the computer has answered.
-    if (
-      !parsed.success ||
-      viewer.chat ||
-      late ||
-      !adapter ||
-      status === 'ended' ||
-      asks.length >= mostAsks
-    )
+    if (!parsed.success || viewer.chat || !adapter || status === 'ended' || asks.length >= mostAsks)
       return void viewer.peer.send({ answer: { is: 'none' }, re: id } satisfies Settled & Message)
     viewer.chat = 'ask'
     const pending: Pending = {
@@ -368,12 +369,13 @@ function chatOf(spec: Launch, typed: () => void) {
           throw new AccessFault('unavailable', 'Nothing follows this conversation now')
         if (halted) throw unsent('halted')
         let reply: Promise<Sent>
-        if (free() && !journal.waiting) reply = submit(p.send, p.text)
+        if (free() && calm() <= 0 && !journal.waiting) reply = submit(p.send, p.text)
         else {
           if (journal.waiting) throw new AccessFault('limit', 'One message is waiting already')
           journal.waiting = { send: p.send, text: p.text, at: Date.now() }
           from = by
           remember(p.send, (reply = Promise.resolve({ state: 'waiting' })))
+          flush()
         }
         typed()
         changed()
@@ -415,9 +417,12 @@ function chatOf(spec: Launch, typed: () => void) {
         return { text: waiting?.text }
       }
       // From the daemon, when the directory changes and as time passes: until when each key may
-      // open terminals here. A message waits no longer than its sender may.
+      // open terminals here. A message waits no longer than its sender may, and one that the agent
+      // has already is stopped if it still begins.
       case 'chat.access': {
         const may = z.record(z.string(), z.number()).parse(message.may)
+        for (const given of handed.values())
+          if (given.waited && (may[given.waited.by] ?? 0) <= Date.now()) given.doomed = true
         if (!from) return {}
         from.until = may[from.by] ?? 0
         if (from.until > Date.now()) return {}

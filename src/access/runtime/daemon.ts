@@ -215,6 +215,8 @@ export async function runDaemon(workspace: string, program: string) {
     setTimeout(() => replica.retired && ending.resolve(exits.retired), 30_000)
   else {
     dial()
+    // What was decided while this process was away holds for the messages that waited meanwhile.
+    void tellHosts().catch(() => {})
     // Siblings may be reachable at addresses of their own before, or without, any relay.
     void reconcile()
   }
