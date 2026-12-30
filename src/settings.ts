@@ -58,9 +58,9 @@ async function accelerated(key: string): Promise<Setting | undefined> {
     id: 'acceleration',
     label: 'Start VMs faster',
     detail: [
-      'For GitHub projects on this computer, Luxor fetches the code itself when a VM starts. To ' +
-        'do that it is given your Git login while the code is copied, and loses it again as soon ' +
-        'as the code is there.',
+      'For GitHub projects on this computer, Luxor can route HTTPS to GitHub through its own ' +
+        'servers during the session. Your Git login is shared with Luxor to copy the code, and ' +
+        'withdrawn again once the code is checked out.',
       'After two starts of a project, its code, also when it is private, and the dependencies ' +
         'of a project you trust can be stored in your Luxor workspace. Everybody with access to ' +
         'that workspace can read them. Building and storing them is paid for. A stored copy is ' +
