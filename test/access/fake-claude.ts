@@ -1,0 +1,434 @@
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+// A stand-in for Claude Code: a program named `claude` that reads `--settings` and `--plugin-dir` as
+// the real one does, loads the real mod from that folder with a small `$`, lets it start the real
+// bridge, runs the real hooks of the settings, and plays an agent from a script. What it does, and in
+// which order, is what Claude Code 2.1.358 was seen to do: `claude-contract.test.ts` holds both to the
+// same course of events.
+//
+// In its terminal: text and Enter is a prompt, Esc stops a turn or refuses a request, Enter allows a
+// request, and `/clear` and `/resume` swap the conversation.
+
+// What the agent does in a turn, one after the other.
+export type Step =
+  | { text: string }
+  // A block as it is: thinking, or one that nobody knows.
+  | { block: object }
+  // Asks for permission first.
+  | { tool: string; input: any }
+  | { wait: number }
+  // A helper agent that does these.
+  | { helper: Step[] }
+  | { fail: 'error' | 'refusal' }
+
+export type Fake = {
+  // What `--version` prints. Older than 2.1.339 knows no `--plugin-dir`.
+  version?: string
+  // False: mods are switched off, as an organisation can do.
+  mods?: boolean
+  // False: asks first whether the folder is trusted, and loads nothing before.
+  trusted?: boolean
+  // More scripts, or other ones under the same word.
+  scripts?: Record<string, Step[]>
+  // A real Claude Code that is started in place of all this.
+  program?: string
+}
+
+const pick = (...labels: string[]) => labels.map((label) => ({ label, description: label + '.' }))
+const questions = [
+  { question: 'Which colour?', header: 'Colour', multiSelect: false, options: pick('Red', 'Blue') },
+  { question: 'Which sizes?', header: 'Size', multiSelect: true, options: pick('Small', 'Large') }
+]
+const touch: Step = { tool: 'Bash', input: { command: 'touch made', description: 'Make a file' } }
+const plan = { plan: '1. Move the renewal\n2. Add a test\n', planFilePath: '/plans/renewal.md' }
+const finished: Step = { text: 'The command is finished.' }
+// A prompt that holds one of these words gets that script. Any other prompt is said back.
+export const scripts: Record<string, Step[]> = {
+  'do-bash': [touch, finished],
+  'do-ask': [{ tool: 'AskUserQuestion', input: { questions } }, finished],
+  'do-plan': [{ tool: 'ExitPlanMode', input: plan }, finished],
+  'do-slow': [{ wait: 30_000 }, finished],
+  'do-helper': [{ helper: [touch, finished] }, finished],
+  'do-odd': [
+    { block: { type: 'thinking', thinking: 'Nobody reads this.', signature: 's' } },
+    { block: { type: 'hologram', data: 'x' } },
+    finished
+  ],
+  'do-fail': [{ fail: 'error' }]
+}
+
+// Puts a `claude` where a terminal finds it, and returns what the workspace's environment needs for
+// that. The shell beside it is no login shell: the profile of the machine that runs the tests may put
+// another `claude`, with a real account, first on PATH.
+export function fakeClaude(home: string, fake: Fake = {}): { PATH: string; SHELL: string } {
+  const bin = join(home, 'bin')
+  mkdirSync(bin, { recursive: true })
+  const quoted = (word: string) => "'" + word.replaceAll("'", "'\\''") + "'"
+  const standIn = [process.execPath, process.env.NODIA_TEST_FAKE_CLAUDE!].map(quoted).join(' ')
+  const run = fake.program
+    ? quoted(fake.program)
+    : `env FAKE_CLAUDE=${quoted(JSON.stringify(fake))} ${standIn}`
+  writeFileSync(join(bin, 'claude'), `#!/bin/sh\nexec ${run} "$@"\n`, { mode: 0o755 })
+  const shell = '#!/bin/sh\n[ "$1" = -lc ] && shift && exec /bin/sh -c "$@"\nexec /bin/sh "$@"\n'
+  writeFileSync(join(bin, 'sh'), shell, { mode: 0o755 })
+  return { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, SHELL: join(bin, 'sh') }
+}
+
+type Hook = ($: unknown, e: any, next: (e: any) => Promise<any>) => unknown
+// The build would turn a plain `import()` into `require()`.
+const load = new Function('file', 'return import(file)') as (file: string) => Promise<any>
+
+// The hooks of the mods in these folders, as Claude Code loads them for `--plugin-dir`. What comes
+// back raises an event: every hook of it in turn, and beneath them the engine's own part.
+export async function modsIn(folders: string[]) {
+  const hooks: { event: string; doors?: string[]; hook: Hook }[] = []
+  for (const folder of folders) {
+    const { modules } = JSON.parse(readFileSync(join(folder, 'hooks', 'hooks.json'), 'utf8'))
+    for (const file of modules as string[]) {
+      const mod = await load(pathToFileURL(join(folder, 'hooks', file)).href)
+      mod.register((event: string, matcher: any, hook?: Hook) =>
+        hooks.push(hook ? { event, doors: [matcher.door].flat(), hook } : { event, hook: matcher })
+      )
+    }
+  }
+  return async function raise<E extends object, R>(
+    event: string,
+    $: unknown,
+    e: E,
+    core: (e: E) => R | Promise<R>
+  ): Promise<R> {
+    const door = (e as { door?: string }).door!
+    const heard = hooks.filter((h) => h.event === event && (h.doors?.includes(door) ?? true))
+    const from = async (index: number, e: E): Promise<R> => {
+      if (index === heard.length) return core(e)
+      // A hook that fails is skipped, and the event goes on without it.
+      try {
+        const frozen = Object.freeze({ ...e })
+        return (await heard[index].hook($, frozen, (next) => from(index + 1, next))) as R
+      } catch {
+        return from(index + 1, e)
+      }
+    }
+    return from(0, e)
+  }
+}
+
+const refusal =
+  "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it " +
+  'was a file edit, the new_string was NOT written to the file). STOP what you are doing and ' +
+  'wait for the user to tell you how to proceed.'
+const unfinished =
+  '[Tool call did not complete: the turn was ended to deliver the message that follows. ' +
+  'Nothing refused it; re-run it if still needed.]'
+const halt = 'the session was stopped and nobody has sent input since'
+
+async function main() {
+  const fake: Fake = JSON.parse(process.env.FAKE_CLAUDE ?? '{}')
+  const version = fake.version ?? '2.1.358'
+  const args = process.argv.slice(2)
+  if (args.includes('--version')) return void console.log(`${version} (Claude Code)`)
+  const valued = (flag: string) => args.flatMap((arg, i) => (arg === flag ? [args[i + 1]] : []))
+  const old = Number(version.split('.')[2]) < 339
+  if (old && args.includes('--plugin-dir')) {
+    console.error("error: unknown option '--plugin-dir'")
+    process.exit(1)
+  }
+  const settings = JSON.parse(valued('--settings')[0] ?? '{}')
+  const all = { ...scripts, ...fake.scripts }
+  const say = (line: string) => process.stdout.write(line + '\r\n')
+  const children = new Set<ChildProcess>()
+  let session: string = randomUUID()
+  let previous = session
+  let status = 'idle'
+  let running: { id: string; stop: AbortController } | undefined
+  let halted = false
+  let dialog: ((yes: boolean) => void) | undefined
+  let draft = ''
+  let tools = 0
+  let helpers = 0
+  type Prompt = { text: string; origin: object; started?: (sent: object) => void }
+  const waiting: Prompt[] = []
+
+  // A hook of the settings: its command gets the event on standard input and may print an answer.
+  function hooked(event: string, input: object = {}) {
+    const command = settings.hooks?.[event]?.[0]?.hooks[0]?.command
+    if (!command) return
+    const child = spawn('/bin/sh', ['-c', 'exec ' + command], { stdio: ['pipe', 'pipe', 'ignore'] })
+    children.add(child)
+    let out = ''
+    child.stdout.on('data', (data) => (out += data))
+    child.stdin.on('error', () => {})
+    child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: event, ...input }))
+    const printed = new Promise<any>((done) =>
+      child.on('close', () => {
+        children.delete(child)
+        try {
+          done(JSON.parse(out).hookSpecificOutput.decision)
+        } catch {
+          done(undefined)
+        }
+      })
+    )
+    return { child, printed }
+  }
+
+  type Pipe = { child: ChildProcess; pieces: object[]; wake?: () => void }
+  const pipes = new Map<string, Pipe>()
+  const $ = {
+    session: { id: async () => session },
+    process: {
+      async open({ argv }: { argv: string[] }) {
+        const child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'pipe', 'ignore'] })
+        const pipe: Pipe = { child, pieces: [] }
+        const got = (piece: object) => (pipe.pieces.push(piece), pipe.wake?.())
+        children.add(child)
+        child.stdin.on('error', () => {})
+        child.stdout.setEncoding('utf8').on('data', (text) => got({ stream: 'stdout', text }))
+        child.on('error', () => got({ exit: {} })).on('close', (code) => got({ exit: { code } }))
+        const token = randomUUID()
+        pipes.set(token, pipe)
+        return { token, pid: child.pid }
+      },
+      async send({ token, text }: { token: string; text: string }) {
+        const pipe = pipes.get(token)
+        if (!pipe?.child.stdin?.writable) throw new Error('the child is gone')
+        pipe.child.stdin.write(text)
+      },
+      async read({ token }: { token: string }) {
+        const pipe = pipes.get(token)!
+        while (!pipe.pieces.length) await new Promise<void>((wake) => (pipe.wake = wake))
+        return pipe.pieces.shift()
+      }
+    },
+    prompt: {
+      submit({ text, asUser }: { text: string; asUser?: boolean }) {
+        if (text.startsWith('/'))
+          return Promise.reject(new Error('a text beginning with / would run a command'))
+        if (halted) return Promise.resolve({ drop: halt })
+        say('Prompt from the nodia plugin')
+        return new Promise((started) =>
+          prompted({ text, origin: { kind: 'plugin', name: 'nodia', asUser }, started })
+        )
+      }
+    },
+    turn: {
+      async abort({ turnId }: { turnId: string }) {
+        if (running?.id !== turnId) throw new Error('no such turn is running')
+        running.stop.abort()
+      }
+    }
+  }
+
+  process.stdin.setRawMode?.(true)
+  process.stdin.setEncoding('utf8')
+  // Nothing is loaded before the folder is trusted, and nothing at all with mods switched off.
+  if (fake.trusted === false) {
+    say('Is this a project you created or one you trust?')
+    await new Promise<void>((yes) => {
+      const typed = (text: string) =>
+        text.includes('\r') && (process.stdin.off('data', typed), yes())
+      process.stdin.on('data', typed)
+    })
+  }
+  const raise = await modsIn(fake.mods === false || old ? [] : valued('--plugin-dir'))
+  const row = (door: string, type: string, content: object[], origin: object, agentId?: string) =>
+    raise(
+      'session.append',
+      $,
+      { message: { type, role: type, content }, door, origin, uuid: randomUUID(), agentId },
+      (e) => e
+    )
+  const words = (text: string) => [{ type: 'text', text }]
+  function state(next: string) {
+    if (next === status) return
+    status = next
+    void raise('session.state', $, { status }, (e) => e)
+  }
+
+  // The same request at the computer and through the hook, and whichever answers first.
+  async function permitted(name: string, input: any, stop: AbortSignal, agentId?: string) {
+    state('waiting')
+    const asked = { permission_mode: 'default', tool_name: name, tool_input: input }
+    const hook = hooked('PermissionRequest', {
+      ...asked,
+      ...(agentId ? { agent_id: agentId } : {})
+    })
+    // A helper agent's request is drawn only after its hook has returned.
+    const first = agentId ? await hook?.printed : undefined
+    const verdict: { behavior: string; message?: string; updatedInput?: any; at?: string } =
+      first ??
+      (await new Promise((done) => {
+        say('Do you want to proceed?')
+        const answers = Object.fromEntries(
+          (input.questions ?? []).map((q: (typeof questions)[0]) => [
+            q.question,
+            q.options[0].label
+          ])
+        )
+        dialog = (yes) =>
+          done({
+            behavior: yes ? 'allow' : 'deny',
+            updatedInput: { ...input, answers },
+            at: 'computer'
+          })
+        stop.addEventListener('abort', () => done({ behavior: 'stopped', at: 'computer' }))
+        void hook?.printed.then((decision) => decision && done(decision))
+      }))
+    dialog = undefined
+    // Whoever refuses or stops at the computer ends the hook. An answer of yes there leaves it be.
+    if (verdict.behavior !== 'allow') hook?.child.kill('SIGTERM')
+    // Refused or stopped there, the result comes first and only then does the agent work again.
+    if (verdict.behavior === 'allow' || !verdict.at) state('busy')
+    if (!verdict.at) {
+      say(`${verdict.behavior === 'allow' ? 'Allowed' : 'Denied'} by PermissionRequest hook`)
+      await row('hook-context', 'attachment', [], { kind: 'hook' })
+    }
+    return verdict
+  }
+
+  async function played(steps: Step[], stop: AbortSignal, agentId?: string): Promise<void> {
+    const response = (block: object) => row('response', 'assistant', [block], {}, agentId)
+    const result = (id: string, content: unknown, failed?: boolean) =>
+      row(
+        'tool-result',
+        'user',
+        [{ type: 'tool_result', tool_use_id: id, content, ...(failed ? { is_error: true } : {}) }],
+        { kind: 'tool' },
+        agentId
+      )
+    for (const step of steps) {
+      if (stop.aborted) throw 'aborted'
+      const id = 'toolu_' + ++tools
+      if ('text' in step) {
+        await response({ type: 'text', text: step.text })
+        say('● ' + step.text)
+      } else if ('block' in step) await response(step.block)
+      else if ('fail' in step) throw step.fail
+      else if ('wait' in step)
+        await new Promise<void>((done, failed) => {
+          const timer = setTimeout(done, step.wait)
+          stop.addEventListener('abort', () => (clearTimeout(timer), failed('aborted')))
+        })
+      else if ('helper' in step) {
+        await response({ type: 'tool_use', id, name: 'Agent', input: task })
+        await result(id, words('The helper was started.'))
+        void helped(step.helper)
+      } else {
+        await response({ type: 'tool_use', id, name: step.tool, input: step.input })
+        hooked('PreToolUse')
+        const verdict = await permitted(step.tool, step.input, stop, agentId)
+        if (verdict.behavior === 'allow') {
+          const answers = Object.entries(verdict.updatedInput?.answers ?? {})
+          const told = answers.map(([question, answer]) => `"${question}"="${answer}"`).join(', ')
+          const out =
+            step.tool === 'Bash' && spawnSync('/bin/sh', ['-c', step.input.command]).stdout + ''
+          await result(
+            id,
+            step.tool === 'AskUserQuestion'
+              ? `Your questions have been answered: ${told}. You can now continue.`
+              : out || `(${step.tool} completed with no output)`
+          )
+        } else {
+          const stopped = verdict.behavior === 'stopped'
+          await result(id, verdict.message ?? (stopped ? unfinished : refusal), true)
+        }
+        state('busy')
+        if (verdict.behavior === 'stopped') throw 'aborted'
+        // Refusing a request at the computer ends the turn, and it ends as one that was answered.
+        if (verdict.behavior === 'deny' && verdict.at) throw 'answer'
+      }
+    }
+  }
+
+  // A helper works beside the main agent, also when that one's turn is over. When it is done, the
+  // main agent is told with a prompt that nobody typed.
+  const task = { description: 'Help', prompt: 'Do this for me.', subagent_type: 'general-purpose' }
+  async function helped(steps: Step[]) {
+    const helper = randomUUID().replaceAll('-', '').slice(0, 17)
+    const turnId = randomUUID()
+    helpers++
+    await raise('turn.start', $, { text: task.prompt, turnId, agentId: helper }, (e) => e)
+    await row('prompt', 'user', words(task.prompt), { kind: 'coordinator' }, helper)
+    await played(steps, new AbortController().signal, helper).catch(() => {})
+    await raise('turn.complete', $, { turnId, agentId: helper, reason: 'answer' }, (e) => e)
+    helpers--
+    if (!running) state('idle')
+    const text = '<task-notification>\nA helper has finished.\n</task-notification>'
+    prompted({ text, origin: { kind: 'task-notification' } })
+  }
+
+  async function turn({ text, origin, started }: Prompt) {
+    const stop = new AbortController()
+    const turnId = randomUUID()
+    running = { id: turnId, stop }
+    state('busy')
+    await row('prompt', 'user', words(text), origin)
+    await row('attachment', 'user', words('<system-reminder>\nA day.\n</system-reminder>'), {})
+    hooked('UserPromptSubmit')
+    await raise('turn.start', $, { text, turnId }, (e) => e)
+    started?.({ text, origin })
+    const word = Object.keys(all).find((key) => text.includes(key))
+    const steps = word ? all[word] : [{ text: 'You said: ' + text.trim().split('\n').at(-1) }]
+    const reason = await played(steps, stop.signal).then(() => 'answer', String)
+    if (reason === 'aborted') say('Interrupted')
+    await raise('turn.complete', $, { turnId, reason, isAborted: reason === 'aborted' }, (e) => e)
+    running = undefined
+    hooked('Stop')
+    const next = waiting.shift()
+    if (next) void turn(next)
+    else if (!helpers) state('idle')
+  }
+  const prompted = (prompt: Prompt) => (running ? waiting.push(prompt) : void turn(prompt))
+
+  // `/clear` binds a new session, and `/resume` the one before.
+  async function swapped(command: string) {
+    const to = command === '/resume' ? { id: previous } : { messages: [] }
+    state('busy')
+    await raise('session.load', $, to, (e: { id?: string }) => {
+      previous = session
+      return { id: (session = e.id ?? randomUUID()) }
+    })
+    await row('command', 'user', words(`<command-name>${command}</command-name>`), {})
+    say('Done: ' + command)
+    state('idle')
+  }
+
+  function key(char: string) {
+    if (char === '\u0003') return void bye()
+    if (dialog) {
+      if (char === '\r') dialog(true)
+      else if (char === '\u001b') dialog(false)
+    } else if (char === '\u001b') {
+      if (!running) return
+      // Stopped by its person: nothing is taken from a mod until they type again.
+      halted = true
+      for (const prompt of waiting.splice(0)) prompt.started?.({ drop: halt })
+      running.stop.abort()
+    } else if (char === '\r') {
+      const text = draft
+      draft = ''
+      if (!text.trim()) return
+      halted = false
+      say('❯ ' + text)
+      if (/^\/(clear|resume)$/.test(text)) void swapped(text)
+      else prompted({ text, origin: { kind: 'composer' } })
+    } else if (char >= ' ') draft += char
+  }
+  function bye() {
+    for (const child of children) child.kill('SIGTERM')
+    process.exit(0)
+  }
+
+  await raise('session.start', $, { cwd: process.cwd(), surface: 'terminal' }, (e) => e)
+  hooked('SessionStart')
+  say(`Claude Code v${version} (a stand-in)`)
+  process.stdin.on('data', (text: string) => [...text].forEach(key))
+  process.stdin.on('end', bye)
+  for (const signal of ['SIGHUP', 'SIGTERM'] as const) process.on(signal, bye)
+}
+
+if (basename(process.argv[1] ?? '') === 'claude.cjs') void main()

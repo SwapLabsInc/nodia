@@ -24,6 +24,7 @@ try {
       runtime: 'src/access/runtime/main.ts',
       authority: 'src/access/authority/main.ts',
       cloud: 'test/access/fake-cloud.ts',
+      claude: 'test/access/fake-claude.ts',
       relay: 'src/access/relay/main.ts'
     },
     define: claudeMod(),
@@ -80,6 +81,7 @@ try {
         NODIA_TEST_AUTHORITY: join(out, 'authority.cjs'),
         NODIA_TEST_RELAY: join(out, 'relay.cjs'),
         NODIA_TEST_CLOUD: join(out, 'cloud.cjs'),
+        NODIA_TEST_FAKE_CLAUDE: join(out, 'claude.cjs'),
         NODIA_TEST_APP: join(out, 'mobile'),
         NODIA_TEST_APP_NEXT: join(out, 'mobile-next'),
         NODIA_TEST_CLI: join(out, 'cli', 'nodia.cjs')
