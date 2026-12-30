@@ -328,31 +328,36 @@ test('one phone cannot crowd out a workspace, and a proof counts for one relay o
   const { net, join, relay } = await setup(t)
   const [host, phone] = await Promise.all([actor(), actor()])
   const pipes: Pipe[] = []
-  await join(host, 'node', { incoming: (pipe) => pipes.push(pipe) })
-  const links = await Promise.all([1, 2, 3, 4].map(() => join(phone, 'device')))
+  // Over a WebSocket and nothing else. A connection that a busy machine made start again over
+  // HTTP would never hear why the relay let it go.
+  const socket = { transport: 'websocket' as const }
+  await join(host, 'node', { ...socket, incoming: (pipe) => pipes.push(pipe) })
+  const links = await Promise.all([1, 2, 3, 4].map(() => join(phone, 'device', socket)))
   // A fifth connection of the same phone takes the place of its first, whichever of the four that
   // set out together the relay saw first.
-  const gone = Promise.race(
-    links.map((link) => new Promise<typeof link>((resolve) => (link.onclose = () => resolve(link))))
-  )
-  links.push(await join(phone, 'device'))
-  const oldest = await gone
+  links.push(await join(phone, 'device', socket))
+  const oldest = await eventually(() => links.find((link) => link.reason !== undefined))
   assert.equal(oldest.reason, 'replaced')
   links.splice(links.indexOf(oldest), 1)
-  for (const link of links) for (let i = 0; i < 16; i++) await link.open(host.me.key)
+  // Side by side. One after the other these are over a hundred round trips, and on a machine that
+  // is busy enough they add up to more than a test may take, though none of them is late.
+  const sixteen = (link: (typeof links)[number]) =>
+    Promise.all(Array.from({ length: 16 }, () => link.open(host.me.key)))
+  await Promise.all(links.map(sixteen))
   await assert.rejects(links[0].open(host.me.key), code('unavailable'))
   const others = await Promise.all([actor(), actor(), actor()])
-  for (const who of others) {
-    const link = await join(who, 'device')
-    for (let i = 0; i < 16; i++) await link.open(host.me.key)
-    links.push(link)
-  }
+  await Promise.all(
+    others.map(async (who) => {
+      const link = await join(who, 'device', socket)
+      await sixteen(link)
+      links.push(link)
+    })
+  )
   // Hanging up on all of them at once is not the host's fault.
-  assert.equal(pipes.length, 112)
+  await eventually(() => pipes.length === 112)
   for (const pipe of pipes) pipe.close('silent')
-  await new Promise((resolve) => setTimeout(resolve, 100))
+  await eventually(() => relay.core.stats.circuits === 0)
   assert.equal((await links[0].peers()).length, 1)
-  assert.equal(relay.core.stats.circuits, 0)
 
   const elsewhere = await startRelay({ origins: [app], names: ['relay.example'] })
   t.after(() => elsewhere.close())
