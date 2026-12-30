@@ -35,15 +35,34 @@ export async function runAgent(workspace: string, program: string, args: string[
   const name = 'local:' + process.pid
   const peer = await terminals.open(info.terminal, info.life)
   const ended = Promise.withResolvers<number>()
-  peer.ondata = (cursor, bytes) =>
-    stdout.write(bytes, () => peer.send({ do: 'ack', cursor: cursor + bytes.length }))
-  peer.onmessage = (message) => {
-    const next = message.info as HostInfo | undefined
-    if (next?.state === 'exited') setTimeout(() => ended.resolve(next.exitCode ?? 1), 100)
+  let seen = 0
+  let shown = Promise.resolve()
+  peer.ondata = (cursor, bytes) => {
+    seen++
+    const drawn = Promise.withResolvers<void>()
+    stdout.write(bytes, () => {
+      peer.send({ do: 'ack', cursor: cursor + bytes.length })
+      drawn.resolve()
+    })
+    shown = shown.then(() => drawn.promise)
   }
-  peer.onclose = () => ended.resolve(1)
+  // The program is over, and what it said last may still be on its way: the host sends more only as
+  // this terminal keeps up. It answers in order, so an answer without anything new before it is the
+  // end.
+  const finish = async (code = 1) => {
+    for (let before = -1; before !== seen; ) {
+      await shown
+      before = seen
+      await askHost(peer, { do: 'info' })
+    }
+    ended.resolve(code)
+  }
+  const over = (info?: HostInfo) =>
+    info?.state === 'exited' && void finish(info.exitCode).catch(() => ended.resolve(1))
+  peer.onmessage = (message) => over(message.info as HostInfo | undefined)
+  peer.onclose = () => void shown.then(() => ended.resolve(1))
   const attached = await askHost<{ info: HostInfo }>(peer, { do: 'attach', name, ...size() })
-  if (attached.info.state === 'exited') ended.resolve(attached.info.exitCode ?? 1)
+  over(attached.info)
   await askHost(peer, { do: 'claim', name })
   await askHost(peer, { do: 'resize', name, ...size() })
   stdout.on('resize', () => peer.send({ do: 'resize', name, ...size() }))

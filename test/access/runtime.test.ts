@@ -1021,6 +1021,33 @@ test('reinstalling with another address, another name or none takes effect and e
   process.kill(Number(pid), 0)
 })
 
+test('a program at the computer is shown to its last line, however slowly that is read', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const program = join(node.home, '.nodia-runtime', workspace, 'runtime.cjs')
+  const script =
+    'i=0; while [ $i -lt 9 ]; do i=$((i+1)); printf %100000s | tr " " $i; done; echo END'
+  const agent = spawn(process.execPath, [program, 'agent', workspace, '--', 'sh', '-c', script], {
+    env: envs.get(node.home),
+    stdio: ['pipe', 'pipe', 'ignore']
+  })
+  t.after(() => agent.kill('SIGKILL'))
+  const closed = once(agent, 'close')
+  let said = ''
+  // Nobody reads for a while, and then a little at a time.
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  agent.stdout.on('data', (chunk) => {
+    said += chunk
+    agent.stdout.pause()
+    setTimeout(() => agent.stdout.resume(), 5)
+  })
+  const [code] = await closed
+  assert.equal(code, 0)
+  assert.equal(said.length, 900_000 + 'END\r\n'.length)
+  assert.ok(said.endsWith('9END\r\n'))
+})
+
 test('a phone that leaves or loses its access while a terminal is being opened gets none', async () => {
   const { Session } = await import('../../src/access/runtime/session')
   const [owner, phone] = [await actor(), await actor()]
