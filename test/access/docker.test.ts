@@ -18,7 +18,7 @@ import {
   type Stage
 } from './container-host'
 import { eventually, Phone } from './guest'
-import { computer, pairPhone } from './owner-computer'
+import { computer, defaultApp, openAt, pairPhone, pairWith, stateOf, typed } from './owner-computer'
 import { actor } from './network'
 
 await serving(() => import('../../src/workspaces/service'))
@@ -32,8 +32,8 @@ describe('Docker on this computer', { concurrency: true, skip }, () => {
   })
   after(() => world.close())
   // Undone in reverse, so that what a step needs is still there when it is undone.
-  function here(t: TestContext) {
-    const pc = computer(world.relay)
+  function here(t: TestContext, relay: string | undefined = world.relay) {
+    const pc = computer(relay, defaultApp)
     const undo: (() => unknown)[] = [() => pc.close()]
     t.after(async () => {
       for (const step of undo.reverse()) await step()
@@ -108,6 +108,91 @@ describe('Docker on this computer', { concurrency: true, skip }, () => {
     }
     assert.equal((await pc.nodia(['destroy', '--name', 'old', '--confirm'])).code, 0)
     assert.equal(docker('ps', '-aq', '--filter', 'id=' + container), '')
+  })
+
+  test('without a relay a phone opens a container at its own address, also after a restart', async (t) => {
+    const place = here(t, '')
+    const { pc, docker, undo } = place
+    // Tailscale on this computer is what a phone comes in through. This one is the stand-in.
+    const ts = pc.tailscale()
+    const { workspaceId, container } = await up(place, 'shop', imageOf(world))
+    undo.push(() => pc.nodia(['destroy', '--name', 'shop', '--confirm']))
+    const port = service(pc, 'accessPort', 'shop', workspaceId) as number
+    // And a container from before ports were reserved, made by hand as commit a0fb2d6 made it.
+    const oldId = 'ws-' + randomBytes(12).toString('hex')
+    const old = docker(
+      'create',
+      '--label',
+      'io.swaplabs.nodia.workspace=' + oldId,
+      '--name',
+      'nodia-' + oldId,
+      '--init',
+      '--workdir',
+      '/workspace',
+      '--entrypoint',
+      '/bin/sh',
+      world.image,
+      '-c',
+      'while :; do sleep 3600; done'
+    )
+    undo.push(() => spawnSync(engine![0], [...engine!.slice(1), 'rm', '-f', old]))
+    docker('start', old)
+    writeFileSync(
+      join(pc.home, '.nodia', 'workspaces', 'old.json'),
+      JSON.stringify({
+        version: 1,
+        name: 'old',
+        workspaceId: oldId,
+        project: pc.project('old'),
+        createdAt: 1_790_000_000_000,
+        state: 'running',
+        target: {
+          provider: 'docker',
+          socket: docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'),
+          container: old
+        }
+      }),
+      { mode: 0o600 }
+    )
+
+    const phone = await actor()
+    const { paired } = await pairWith(pc, phone)
+    const listed = await eventually(async () => {
+      const l = await pc.rpc({ method: 'access.list' })
+      return l.replication.acknowledged === 2 && l.rows.some((r) => r.direct) && l
+    }, 60_000)
+    // The one with a port is reached through it. The other says what to do about it. Both run on
+    // this very computer, and the phone is told so.
+    const shop = listed.rows.find((r) => r.workspace === workspaceId)!
+    assert.deepEqual(shop.direct, [`https://127.0.0.1:${port}/`])
+    assert.deepEqual(listed.enrollment.map((e) => [e.label, e.state, e.reason]).sort(), [
+      ['old', 'failed', 'Create it again to open it from your phone.'],
+      ['shop', 'enrolled', undefined]
+    ])
+    for (const row of listed.rows) assert.match(row.note!, /only while that computer is on/)
+    assert.equal(listed.rows.find((r) => r.workspace === oldId)!.direct, undefined)
+    assert.ok(ts.served().includes(port))
+
+    const view = { ...paired, view: { ...paired.view, rows: [shop] } }
+    const undoing = (step: () => unknown) => void undo.push(step)
+    const first = await openAt(undoing, phone, view, shop)
+    await typed(first, 'echo "in $(hostname) $(cat /workspace/a)"\n', /in [0-9a-f]{12} hi/)
+    const [shell] = await first.channel.call('terminal.list', {})
+    first.close()
+    // The container restarts. It starts its runtime by itself, which listens where it did, and
+    // nothing on the computer is asked to do anything.
+    docker('restart', '-t', '1', container)
+    const second = await eventually(() => openAt(undoing, phone, view, shop), 40_000)
+    assert.deepEqual(
+      (await second.channel.call('terminal.list', {})).map((i) => [i.life, i.state]),
+      [[shell.life, 'lost']]
+    )
+    assert.equal(service(pc, 'accessPort', 'shop', workspaceId), port)
+    assert.deepEqual(stateOf(pc).addresses[workspaceId].made, { kind: 'here', port })
+
+    // The last phone goes, and with it what was served for the container.
+    await pc.rpc({ method: 'access.devices.revoke', device: phone.me.key })
+    assert.ok(!ts.served().includes(port))
   })
 
   test('a phone keeps working in a real container after the computer that made it is gone', async (t) => {

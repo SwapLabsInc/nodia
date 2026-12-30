@@ -39,7 +39,18 @@ import {
 } from './container-host'
 import { eventually, Phone, sweep } from './guest'
 import { actor, type Actor } from './network'
-import { computer, pairPhone, type Computer } from './owner-computer'
+import {
+  computer,
+  defaultApp,
+  installTailscale,
+  openAt,
+  pairPhone,
+  pairWith,
+  stateOf,
+  switchOff,
+  typed,
+  type Computer
+} from './owner-computer'
 
 await serving(() => import('../../src/workspaces/service'))
 
@@ -76,9 +87,13 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
     world = await stage()
   })
   after(() => world.close())
-  async function machine(t: TestContext, options?: Parameters<typeof remote>[1]) {
+  async function machine(
+    t: TestContext,
+    options?: Parameters<typeof remote>[1],
+    relay: string | undefined = world.relay
+  ) {
     const undo = undoing(t)
-    const pc = computer(world.relay)
+    const pc = computer(relay, defaultApp)
     undo.push(() => pc.close())
     Object.assign(pc.env, world.env)
     const place = await remote(pc, options)
@@ -154,6 +169,99 @@ describe('an SSH machine', { concurrency: true, skip: sshd ? false : 'No sshd he
       (await pc.rpc({ method: 'access.list' })).rows.map((r) => r.workspace),
       [workspaceId]
     )
+  })
+
+  test('without a relay a phone comes in through Tailscale on the machine, also after a restart with the owner away', async (t) => {
+    const place = await machine(t, {}, '')
+    const { pc, docker, host, undo } = place
+    // The machine's own Tailscale, which this one stands in for before anything can ask.
+    const ts = installTailscale(host.bin)
+    const { workspaceId, container } = await up(place, 'shop', imageOf(world))
+    undo.push(async () => {
+      await host.start()
+      await pc.nodia(['destroy', '--name', 'shop', '--confirm'])
+    })
+    const port = service(pc, 'accessPort', 'shop', workspaceId) as number
+    // Beside it a directory workspace from before containers, as commit a0fb2d6 left it.
+    const atticId = 'ws-' + 'c3'.repeat(12)
+    const base = join(host.home, '.nodia-' + atticId)
+    mkdirSync(join(base, 'repo'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(base, 'owner'), atticId)
+    writeFileSync(
+      join(pc.home, '.nodia', 'workspaces', 'attic.json'),
+      JSON.stringify({
+        version: 1,
+        name: 'attic',
+        workspaceId: atticId,
+        project: pc.project('attic'),
+        createdAt: 1_790_000_000_000,
+        state: 'running',
+        target: { provider: 'ssh', host: 'devbox' }
+      }),
+      { mode: 0o600 }
+    )
+    undo.push(() => rmSync(join(host.home, '.nodia-runtime'), { recursive: true, force: true }))
+
+    const phone = await actor()
+    const { paired } = await pairWith(pc, phone)
+    const listed = await eventually(async () => {
+      const l = await pc.rpc({ method: 'access.list' })
+      return l.replication.acknowledged === 2 && l.rows.every((r) => r.direct) && l
+    }, 60_000)
+    const row = (id: string) => listed.rows.find((r) => r.workspace === id)!
+    // The container is reached through the port it reserved, where its runtime listens on every
+    // interface of the container. The directory workspace is the machine itself, and listens on
+    // loopback at a port that was free there. Neither is said to depend on this computer.
+    assert.deepEqual(row(workspaceId).direct, [`https://127.0.0.1:${port}/`])
+    const { addresses } = stateOf(pc)
+    assert.deepEqual(addresses[workspaceId].listen, { host: '0.0.0.0', port })
+    const attic = addresses[atticId].listen
+    assert.equal(attic.host, '127.0.0.1')
+    assert.notEqual(attic.port, port)
+    assert.deepEqual(ts.served().sort(), [port, attic.port].sort())
+    assert.deepEqual(
+      listed.rows.map((r) => r.note),
+      [undefined, undefined]
+    )
+    assert.equal(listed.replication.independentCopy, true)
+
+    // The machine no longer lets the owner in, and the owner's computer is off.
+    await host.stop()
+    const back = await switchOff(pc)
+    const view = { ...paired, view: { ...paired.view, rows: listed.rows } }
+    const undoing = (step: () => unknown) => void undo.push(step)
+    const first = await openAt(undoing, phone, view, row(workspaceId))
+    await typed(first, 'echo "in $(pwd)"\n', /in \S*\/workspace/)
+    const [shell] = await first.channel.call('terminal.list', {})
+    first.close()
+    await typed(
+      await openAt(undoing, phone, view, row(atticId)),
+      'echo "in $(pwd)"\n',
+      new RegExp(`in ${base}/repo`)
+    )
+    // The container restarts by itself. Its runtime comes back at the same address.
+    crash(place, container)
+    if (engine)
+      await eventually(
+        () =>
+          docker('inspect', '--format', '{{.RestartCount}} {{.State.Status}}', container) ===
+          '1 running'
+      )
+    const second = await eventually(() => openAt(undoing, phone, view, row(workspaceId)), 40_000)
+    assert.deepEqual(
+      (await second.channel.call('terminal.list', {})).map((i) => [i.life, i.state]),
+      [[shell.life, 'lost']]
+    )
+    second.close()
+
+    // Back on. The container is destroyed, so it cannot be asked for its machine any more, and
+    // what Tailscale served for it there is taken away all the same.
+    back()
+    await host.start()
+    assert.equal((await pc.nodia(['destroy', '--name', 'shop', '--confirm'])).code, 0)
+    await eventually(() => !ts.served().includes(port), 30_000)
+    assert.deepEqual(ts.served(), [attic.port])
+    assert.match((await pc.nodia(['access', 'status'])).stdout, /\tattic\tTailscale\t/)
   })
 
   test('starts a container that has no Node.js for an installed runtime', async (t) => {
