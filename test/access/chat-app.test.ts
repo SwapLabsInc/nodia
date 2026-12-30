@@ -480,6 +480,12 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await w.show(pages.halted, /was stopped on the computer/)
     await has('And once more')
     await button(page, 'Send', true).waitFor()
+    // And so does one whose conversation was cleared away at the computer while it waited.
+    await w.show(pages.working, 'Working…')
+    await button(page, 'Send').click()
+    await button(page, 'Take back').waitFor()
+    await w.show({ ...pages.empty, chat: other }, 'Nothing asked yet.')
+    await has('And once more')
 
     // One button: with nothing written it stops this turn, and what waited for its end comes back.
     await box.fill('')

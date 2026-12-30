@@ -24,6 +24,8 @@ const refused = {
   'chat.send': {
     limit: 'Another message is already waiting.',
     invalid: 'This cannot be sent from the chat. Use the terminal.',
+    // Stopped at the computer: the screen says so itself.
+    conflict: '',
     unavailable: ''
   },
   'chat.unsend': { not_found: 'It has already gone out.' },
@@ -118,7 +120,8 @@ export class ChatSession {
     }
     // Not the conversation that was asked about: it was cleared, resumed or rewound at the
     // computer, and this is the first page of what there is now.
-    if (!asked || page.chat !== asked) {
+    const fresh = !asked || page.chat !== asked
+    if (fresh) {
       this.entries = []
       this.earlier = page.earlier
     }
@@ -142,9 +145,10 @@ export class ChatSession {
     if (this.queued && this.queued.send !== waiting) {
       const { text } = this.queued
       this.queued = undefined
-      // Stopped at the computer while it waited, and not said by anybody since: it never went out.
-      if (page.halted && !page.entries.some((e) => e.kind === 'person' && e.text === text))
-        this.listener.back(text)
+      // Stopped at the computer while it waited, or cleared away with its conversation, and not
+      // said by anybody since: it never went out.
+      const out = page.entries.some((e) => e.kind === 'person' && e.text === text)
+      if ((page.halted || fresh) && !out) this.listener.back(text)
     }
     this.page = page
   }
