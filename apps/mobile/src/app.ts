@@ -101,7 +101,9 @@ const top = (title: string, sub: Part, left: Part, ...right: Part[]) =>
   )
 const waiting = (text: string) => h('p', { class: 'quiet', attrs: { role: 'status' } }, text)
 const sentences: Partial<Record<FaultCode, string>> = {
-  revoked: 'This phone was removed. Its access has ended.'
+  revoked: 'This phone was removed. Its access has ended.',
+  unauthorized: 'This phone is not allowed to open this.',
+  not_found: 'This program is no longer there.'
 }
 // A fault that carries nothing but its code has no words a person could read.
 function words(error: unknown) {
@@ -1370,7 +1372,7 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
           const made = await channel.call('terminal.create', { kind, cols: 80, rows: 24 })
           // The count that was given is from before this one started.
           sessions.delete(life(row))
-          if (!signal.aborted) terminal(row, made, running + 1)
+          if (!signal.aborted) session(row, made, running + 1)
         } finally {
           channel.close()
         }
@@ -1384,17 +1386,17 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
         const running = terminals.filter((t) => t.state === 'running').reverse()
         sessions.set(life(row), summarize(terminals))
         if (how.start) return start(how.start, running.length)()
-        if (running.length === 1 && !how.choose) return terminal(row, running[0], 1)
+        if (running.length === 1 && !how.choose) return session(row, running[0], 1)
         const ended = terminals
           .filter((t) => t.state !== 'running')
           .reverse()
           .slice(0, 5)
-        const session = (t: TerminalInfo) => {
+        const entry = (t: TerminalInfo) => {
           const open = h('button', {
             class: 'open',
             attrs: { 'aria-label': `Continue ${t.title}` }
           })
-          open.addEventListener('click', () => terminal(row, t, running.length))
+          open.addEventListener('click', () => session(row, t, running.length))
           return h(
             'li',
             { class: 'row', attrs: { 'data-reach': t.activity === 'active' ? 'online' : 'idle' } },
@@ -1419,7 +1421,7 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
           ...(running.length
             ? [
                 h('h2', { class: 'label' }, 'Running'),
-                h('ul', { class: 'rows' }, ...running.map(session))
+                h('ul', { class: 'rows' }, ...running.map(entry))
               ]
             : [h('div', { class: 'empty' }, h('p', {}, 'Nothing is running here yet.'))]),
           h(
@@ -1466,14 +1468,27 @@ function workspace(row: Row, how: { start?: Kind; choose?: boolean } = {}) {
   })
 }
 
-// `running` is how many sessions the workspace had when this one was opened. With others beside
-// it, back leads to the choice between them, and otherwise to the list.
-function terminal(row: Row, info: TerminalInfo, running: number) {
+// How the connection to a session stands, in the words that both of its views use.
+function linked(state: Status) {
+  if (state.kind === 'connecting') return 'Connecting…'
+  if (state.kind === 'refused') return refusedLine
+  if (state.kind === 'waiting') return 'Connection lost. Trying again…'
+  if (state.kind !== 'ended') return ''
+  const code = (state.code ?? 'unavailable') as FaultCode
+  // These two are said the same way whatever else a workspace says about them.
+  const fixed = code === 'revoked' || code === 'not_found' ? sentences[code] : undefined
+  return fixed ?? words(new AccessFault(code, state.reason))
+}
+
+type View = 'chat' | 'terminal'
+// A running session has two views of the same thing: the conversation with its agent, where there
+// is one, and its terminal. `running` is how many sessions the workspace had when this one was
+// opened. With others beside it, back leads to the choice between them, and otherwise to the list.
+function session(row: Row, info: TerminalInfo, running: number) {
   screen((signal) => {
-    const line = h('p', { class: 'status', attrs: { role: 'status' } }, 'Connecting…')
+    const line = h('p', { class: 'status', attrs: { role: 'status' } })
     const notice = h('div', { class: 'notice' })
-    const host = h('main', { class: 'full' }, line, notice)
-    if (options.terminal === 'dark') host.dataset.theme = 'dark'
+    const host = h('main', { class: 'full' })
     const tabs = h('span', { class: 'tabs' }, String(running))
     const others = press('', tabs, () => switching(), 'count')
     const counted = (now: number) => {
@@ -1484,16 +1499,23 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
     counted(running)
     let menu = () => {}
     const out = () => (running > 1 ? workspace(row, { choose: true }) : list(row))
-    show(
-      top(
-        info.title,
-        `${row.label} · ${providers[row.provider]}`,
-        back(() => out()),
-        others,
-        press('More', icon('more'), () => menu())
-      ),
-      host
+    const views: View[] = ['chat', 'terminal']
+    const switches = views.map((view) =>
+      press(view === 'chat' ? 'Chat' : 'Terminal', icon(view), () => {
+        setOption('view', view)
+        use(view, true)
+      })
     )
+    const header = top(
+      info.title,
+      `${row.label} · ${providers[row.provider]}`,
+      back(() => out()),
+      ...switches,
+      others,
+      press('More', icon('more'), () => menu())
+    )
+    header.classList.add('views')
+    show(header, host)
     function switching() {
       const opened = sheet('Sessions', waiting('Loading…'))
       listTerminals(row, signal).then(
@@ -1508,8 +1530,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
               ...all.map((t) =>
                 item(
                   t.title,
-                  () =>
-                    t.terminal === info.terminal ? closeSheet() : terminal(row, t, all.length),
+                  () => (t.terminal === info.terminal ? closeSheet() : session(row, t, all.length)),
                   icon(kindIcon(t)),
                   t.terminal === info.terminal ? 'Open now' : doing(t)
                 )
@@ -1521,13 +1542,82 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
         (error) => opened.open && opened.fill(h('p', { class: 'problem' }, words(error)))
       )
     }
+    const common = () => [
+      item('Sessions', switching, icon('terminal'), count(running)),
+      item('Connection details', () => connection(row), icon('details'))
+    ]
     document.documentElement.classList.add('in-terminal')
     signal.addEventListener('abort', () => document.documentElement.classList.remove('in-terminal'))
     awake(signal)
-    void import('./terminal-view').then(({ terminalView }) => {
-      if (signal.aborted) return
+    // One quiet line under either view: how its connection stands and what can be done about it.
+    // Drawn again only when it says something else, so a button in it keeps the focus.
+    let lined: string | undefined
+    const stand = (state: Status, text: string, over: boolean, takeOver?: () => void) => {
+      const gone = state.kind === 'ended' && state.code === 'revoked'
+      const again = state.kind === 'refused' || gone
+      const now = JSON.stringify([text, !!takeOver, again, over])
+      if (now !== lined) {
+        lined = now
+        // Only the workspace itself, with its key proven, gets this far with that word.
+        if (gone) removal()
+        line.replaceChildren(
+          text,
+          ...(takeOver ? [button('Take over', takeOver, 'quiet')] : []),
+          ...(again ? [button('Connect again', () => welcome(), 'quiet')] : []),
+          ...(over && !again ? [button('Close', out, 'quiet')] : [])
+        )
+      }
+      line.toggleAttribute('hidden', !text)
+    }
+    // Leaves the view that is showing: its connection, and whatever it put on the screen.
+    let leaveView = () => {}
+    signal.addEventListener('abort', () => leaveView())
+    // `asked` is somebody choosing this view. It then keeps the focus where the finger is, and a
+    // session without a chat says so instead of showing its terminal.
+    function use(view: View, asked = false) {
+      leaveView()
+      const over = new AbortController()
+      leaveView = () => over.abort()
+      over.signal.addEventListener('abort', () => (resume = undefined))
+      switches.forEach((button, i) => (button.ariaPressed = String(views[i] === view)))
+      host.className = view === 'chat' ? 'full chat' : 'full'
+      if (view === 'terminal' && options.terminal === 'dark') host.dataset.theme = 'dark'
+      else delete host.dataset.theme
+      lined = undefined
+      stand({ kind: 'connecting' }, view === 'chat' ? '' : 'Connecting…', false)
+      host.replaceChildren(line, notice)
+      notice.replaceChildren()
+      const { signal } = over
+      if (view === 'chat') void import('./chat-view').then((loaded) => chat(signal, asked, loaded))
+      else void import('./terminal-view').then((loaded) => term(signal, asked, loaded))
+    }
+    // The chat never attaches to the terminal: it neither takes the keyboard from whoever types
+    // there nor changes its size.
+    type Chat = typeof import('./chat-view')
+    function chat(over: AbortSignal, asked: boolean, { chatView }: Chat) {
+      if (over.aborted) return
+      const view = chatView(info, {
+        open: () => network.runtime(row),
+        asked,
+        agent: kinds[info.kind],
+        terminal: () => use('terminal'),
+        status: (state, finished) =>
+          stand(
+            state,
+            linked(state) || (finished ? 'Finished' : ''),
+            finished || state.kind === 'ended'
+          )
+      })
+      host.prepend(view.element)
+      host.append(view.dock)
+      menu = () => sheet(info.title, h('div', { class: 'items' }, ...common()))
+      resume = view.reconnect
+      over.addEventListener('abort', view.dispose)
+    }
+    type Terminal = typeof import('./terminal-view')
+    function term(over: AbortSignal, asked: boolean, { terminalView }: Terminal) {
+      if (over.aborted) return
       let state: Status = { kind: 'connecting' }
-      let lined = ''
       // Floats over the terminal. A line of its own would change the terminal's size, and a
       // terminal that changes size lets go of what is selected in it.
       const copy = button(
@@ -1538,40 +1628,22 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
       copy.hidden = true
       const describeState = () => {
         const { writer, state: running, exitCode } = session.info
-        if (state.kind === 'ended')
-          return state.code === 'revoked'
-            ? 'This phone was removed. Its access has ended.'
-            : state.code === 'not_found'
-              ? 'This program is no longer there.'
-              : state.reason
-        if (running === 'exited') return `Finished with code ${exitCode ?? 'unknown'}.`
-        if (running === 'lost') return 'Cut off when its machine stopped.'
-        if (state.kind === 'connecting') return 'Connecting…'
-        if (state.kind === 'refused') return refusedLine
-        if (state.kind === 'waiting') return 'Connection lost. Trying again…'
-        return writer === 'you' ? '' : 'Someone else is typing on another device.'
+        if (state.kind !== 'ended' && running === 'exited')
+          return `Finished with code ${exitCode ?? 'unknown'}.`
+        if (state.kind !== 'ended' && running === 'lost') return 'Cut off when its machine stopped.'
+        return (
+          linked(state) || (writer === 'you' ? '' : 'Someone else is typing on another device.')
+        )
       }
       const render = () => {
-        const text = describeState()
         const mine = session.info.writer === 'you'
         const live = state.kind === 'live' && session.info.state === 'running'
-        const again =
-          state.kind === 'refused' || (state.kind === 'ended' && state.code === 'revoked')
-        const over = !again && (state.kind === 'ended' || session.info.state !== 'running')
-        // Drawn again only when it says something else, so a button in it keeps the focus.
-        const now = JSON.stringify([text, live && !mine, again, over])
-        if (now !== lined) {
-          lined = now
-          line.replaceChildren(
-            text,
-            ...(live && !mine
-              ? [button('Take over', () => void session.claim().catch(() => {}), 'quiet')]
-              : []),
-            ...(again ? [button('Connect again', () => welcome(), 'quiet')] : []),
-            ...(over ? [button('Close', out, 'quiet')] : [])
-          )
-        }
-        line.toggleAttribute('hidden', !text)
+        stand(
+          state,
+          describeState(),
+          state.kind === 'ended' || session.info.state !== 'running',
+          live && !mine ? () => void session.claim().catch(() => {}) : undefined
+        )
         view.editable(live && mine)
       }
       const view = terminalView({
@@ -1621,8 +1693,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
               },
               icon('keyboard')
             ),
-            item('Sessions', switching, icon('terminal'), count(running)),
-            item('Connection details', () => connection(row), icon('details'))
+            ...common()
           )
         )
       }
@@ -1635,7 +1706,6 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
         info: render,
         status: (next) => {
           state = next
-          if (next.kind === 'ended' && next.code === 'revoked') removal()
           render()
         },
         uncertain: () =>
@@ -1648,19 +1718,21 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
             button('OK', () => notice.replaceChildren(), 'quiet')
           )
       })
-      signal.addEventListener('abort', () => {
+      over.addEventListener('abort', () => {
         session.close()
         view.dispose()
       })
       resume = () => session.reconnect()
-      signal.addEventListener('abort', () => (resume = undefined))
       render()
       void session.run()
-      view.focus()
-    })
+      if (!asked) view.focus()
+    }
+    // Only an agent has a conversation. Chat first where there is one, and after that whichever
+    // view was chosen last on this phone.
+    use(info.kind === 'claude' || info.kind === 'codex' ? options.view : 'terminal')
   })
 }
-// Set while a terminal is open, so returning to the app reconnects it at once.
+// Set while a session is open, so returning to the app reconnects it at once.
 let resume: (() => void) | undefined
 // Keeps the screen on while a terminal is open, where the browser can and the person asked for it.
 // A lock ends whenever the app is hidden, so it is asked for again each time the app comes back.
