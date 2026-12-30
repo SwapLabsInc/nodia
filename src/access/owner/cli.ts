@@ -110,48 +110,60 @@ async function pair(args: string[]) {
   stdout.write(
     `\nInstall the app from ${new URL(started.link).origin}, open it, then scan this code inside the app.\n${started.code ? `No camera? Enter ${started.code}. ` : ''}Expires ${date(started.expiresAt)}.\n`
   )
-  for (;;) {
-    const status = await call({ method: 'access.pair.status', invitation })
-    if (status.state === 'verify' && status.candidate) {
-      const { label, platform, verification, account } = status.candidate
-      const prompt = createInterface({ input: process.stdin, output: stderr })
-      // The account is a hint from the network. The number is what proves who is on the other side.
-      stdout.write(
-        `\n${label} (${platform}) wants to connect. Its screen must show this number:\n\n    ${verification.slice(0, 3)} ${verification.slice(3)}\n\n${account ? `It is signed in to Tailscale as ${account}, like this computer.\n` : ''}`
-      )
-      const same = await prompt.question('Same number on the phone? [y/N] ')
-      prompt.close()
-      if (!/^y(es)?$/i.test(same.trim())) {
-        finished = true
-        await call({ method: 'access.pair.cancel', invitation })
-        throw new Error('Pairing cancelled.')
-      }
-      const attach = !values['list-only']
-      const approve = () =>
-        call({
-          method: 'access.pair.approve',
-          invitation,
-          verification,
-          scopes: attach ? ['inventory', 'attach'] : ['inventory'],
-          acceptShellAccess: attach ? true : undefined
+  // Open from now on, so that whatever is typed before there is a number to compare answers nothing.
+  const prompt = createInterface({ input: process.stdin, output: stderr })
+  prompt.on('SIGINT', cancel)
+  try {
+    return await compare()
+  } finally {
+    prompt.close()
+  }
+  async function compare() {
+    for (;;) {
+      const status = await call({ method: 'access.pair.status', invitation })
+      if (status.state === 'verify' && status.candidate) {
+        const { label, platform, verification, account } = status.candidate
+        // The account is a hint from the network. The number is what proves who is on the other side.
+        stdout.write(
+          `\n${label} (${platform}) wants to connect. Its screen must show this number:\n\n    ${verification.slice(0, 3)} ${verification.slice(3)}\n\n${account ? `It is signed in to Tailscale as ${account}, like this computer.\n` : ''}`
+        )
+        if (prompt.terminal) prompt.write(null, { ctrl: true, name: 'u' })
+        const same = await prompt
+          .question('Same number on the phone? [y/N] ')
+          // Nobody can answer any more. That is no yes.
+          .catch(() => '')
+        if (!/^y(es)?$/i.test(same.trim())) {
+          finished = true
+          await call({ method: 'access.pair.cancel', invitation })
+          throw new Error('Pairing cancelled.')
+        }
+        const attach = !values['list-only']
+        const approve = () =>
+          call({
+            method: 'access.pair.approve',
+            invitation,
+            verification,
+            scopes: attach ? ['inventory', 'attach'] : ['inventory'],
+            acceptShellAccess: attach ? true : undefined
+          })
+        // Another phone may be on its way in, which has been waited for already. Once more is enough.
+        const { replication } = await approve().catch(async (error: unknown) => {
+          const { state } = await call({ method: 'access.pair.status', invitation })
+          if (state !== 'verify') throw error
+          stdout.write((error instanceof Error ? error.message : 'That took too long.') + '\n')
+          await wait(5000)
+          return approve()
         })
-      // Another phone may be on its way in, which has been waited for already. Once more is enough.
-      const { replication } = await approve().catch(async (error: unknown) => {
-        const { state } = await call({ method: 'access.pair.status', invitation })
-        if (state !== 'verify') throw error
-        stdout.write((error instanceof Error ? error.message : 'That took too long.') + '\n')
-        await wait(5000)
-        return approve()
-      })
-      finished = true
-      stdout.write('Paired.\n')
-      return report(replication)
+        finished = true
+        stdout.write('Paired.\n')
+        return report(replication)
+      }
+      if (status.state !== 'waiting' && status.state !== 'verify') {
+        finished = true
+        throw new Error(status.reason ?? `Pairing ${status.state}.`)
+      }
+      await wait(1000)
     }
-    if (status.state !== 'waiting' && status.state !== 'verify') {
-      finished = true
-      throw new Error(status.reason ?? `Pairing ${status.state}.`)
-    }
-    await wait(1000)
   }
 }
 // What a person has to hear although nothing they asked for is about it.

@@ -13,7 +13,8 @@ export const policy = [
   "default-src 'none'",
   "script-src 'self'",
   "style-src-elem 'self' 'unsafe-inline'",
-  "style-src-attr 'none'",
+  // xterm paints 24-bit colours this way. Nothing here ever makes elements out of text.
+  "style-src-attr 'unsafe-inline'",
   "img-src 'self'",
   "media-src 'self' blob:",
   "manifest-src 'self'",

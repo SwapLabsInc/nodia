@@ -31,6 +31,12 @@ test('one machine known twice is one workspace, and a cloud listing alone adds n
   portable('cloud', 'a', { provider: 'luxor', instance: 'box1.sb1' }, 'paused')
   portable('box', 'b', { provider: 'docker', socket: 'unix:///s', container: 'c'.repeat(64) })
   portable('half', 'c', { provider: 'ssh', host: 'h' }, 'creating')
+  // The registry allows longer names than a phone's list, which one of them must not hold up.
+  portable('n'.repeat(128), 'f', {
+    provider: 'docker',
+    socket: 'unix:///s',
+    container: 'e'.repeat(64)
+  })
   // One local record of an Orca machine is what allows the fleet to be asked at all.
   mkdirSync(join(home, '.nodia', 'nodia-' + 'd'.repeat(24)), { recursive: true })
   const vm = (
@@ -76,6 +82,7 @@ test('one machine known twice is one workspace, and a cloud listing alone adds n
     ['box', 'running', 'registry', 'cli'],
     // The provider's reading replaces the registry's older one.
     ['cloud', 'running', 'provider', 'cli'],
+    ['n'.repeat(80), 'running', 'registry', 'cli'],
     // The name beside the machine is newer than the one it was paired under.
     ['Renamed since', 'paused', 'provider', 'orca']
   ])
@@ -86,18 +93,18 @@ test('one machine known twice is one workspace, and a cloud listing alone adds n
 
   const live = state as unknown as Parameters<typeof reconcile>[0]
   reconcile(live, found)
-  assert.equal(live.rows.length, 3)
+  assert.equal(live.rows.length, 4)
   // The provider cannot be asked: keep what was last known and call nothing deleted.
   const failed = await discover(state, async () => {
     throw new Error('offline')
   })
   assert.equal(failed.partial, true)
   reconcile(live, failed)
-  assert.deepEqual(live.rows.map((r) => r.workspace).sort(), [id('a'), id('b'), id('d')])
+  assert.deepEqual(live.rows.map((r) => r.workspace).sort(), [id('a'), id('b'), id('d'), id('f')])
   assert.equal(live.tombstones.length, 0)
 
   // A restore gives the same workspace a new machine. The old one is retired, not merged.
-  const before = targetFor(live, found.candidates[2])
+  const before = targetFor(live, found.candidates[3])
   const restored = await discover(state, async () => ({
     machines: [vm('a', 'box1.sb1', 'RUNNING'), vm('d', 'box9.sb9', 'RUNNING')]
   }))
