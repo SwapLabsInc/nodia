@@ -3039,6 +3039,39 @@ test('a terminal whose process is gone is not shown as live, and leaves no conne
   assert.equal(finished.open.size, 0)
 })
 
+test(
+  'an app that is still open from its first visit changes to a newer version when it is told to',
+  { skip },
+  async (t) => {
+    const site = await serveApp({ relay: null }, { pages: true })
+    t.after(site.close)
+    const profile = join(scratch(), 'profile')
+    t.after(() => sweep(join(profile, '..')))
+    const { page, context, problems } = await openPhone(profile)
+    t.after(() => context.close())
+    await page.goto(site.origin)
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+    const running = () =>
+      page.evaluate(() => document.querySelector<HTMLScriptElement>('script[type=module]')!.src)
+    const before = await running()
+    site.from = () => process.env.NODIA_TEST_APP_NEXT!
+    await page.evaluate(async () => {
+      await (await navigator.serviceWorker.getRegistration())!.update()
+    })
+    // What the Update button does, which only the list and the settings of a paired phone show.
+    await eventually(() =>
+      page.evaluate(async () => {
+        const { waiting } = (await navigator.serviceWorker.getRegistration())!
+        waiting?.postMessage('activate')
+        return waiting !== null
+      })
+    )
+    await eventually(async () => (await running().catch(() => before)) !== before)
+    await page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
+    assert.deepEqual(problems, [])
+  }
+)
+
 test('the publishing build refuses an origin that the app would have to share', async (t) => {
   const dir = scratch()
   t.after(() => sweep(dir))
