@@ -155,8 +155,9 @@ export class Network {
   private looked = new Map<string, number>()
   // When each workspace last answered, and whether at an address of its own. Only for showing.
   private heard = new Map<string, { at: number; own: boolean }>()
-  // Workspaces that have let this phone in since everything was last asked afresh.
-  private greeted = new Set<string>()
+  // Workspaces that have let this phone in, and in which round. That counts until the next look
+  // and no longer: one that is reached only through a relay may have stopped since.
+  private greeted = new Map<string, number>()
   private round = 0
   private waiting: { node: string; ways: string[] }[] = []
   private looking = 0
@@ -230,7 +231,7 @@ export class Network {
     if (this.atRelay?.has(row.node) || own === 'online') return 'online'
     if (own === 'refused') return own
     // Nobody has looked since, and it let this phone in.
-    if (!own && this.greeted.has(row.node)) return 'online'
+    if (!own && this.greeted.get(row.node) === this.round) return 'online'
     const asking = relayed(this.directory().view.routes).length > 0 && !this.atRelay
     return asking || (this.ways(row).length > 0 && !own) ? undefined : 'silent'
   }
@@ -544,7 +545,7 @@ export class Network {
       stop
     ).then(({ channel, own }) => {
       // Nothing says more surely that a workspace answers than its own greeting.
-      this.greeted.add(node)
+      this.greeted.set(node, this.round)
       this.heard.set(node, { at: Date.now(), own })
       this.onchange?.()
       stop?.addEventListener('abort', () => channel.close(), { once: true })
