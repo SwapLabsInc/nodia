@@ -1964,10 +1964,10 @@ function returning() {
   // A browser looks for a new version when it loads the app, and an app that stays open is not
   // loaded again.
   if (Date.now() < updateAskedAt + 86_400_000) return
-  updateAskedAt = Date.now()
   void navigator.serviceWorker
     ?.getRegistration()
     .then((registration) => registration?.update())
+    .then(() => (updateAskedAt = Date.now()))
     .catch(() => {})
 }
 // The on-screen keyboard covers the page on iOS. Terminals use only what is left visible.

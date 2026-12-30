@@ -304,11 +304,12 @@ async function relayed4(t: TestContext) {
   assert.equal((await pc.nodia([...set, one.workspaceId])).code, 0)
   const { workspace, incarnation, generation } = after.view.rows[0]
   const lease = { workspace, incarnation, generation, instance: 'box.vm', epoch: 0 }
-  writeFileSync(
-    join(pc.home, '.nodia', 'access', 'delegations.json'),
-    JSON.stringify({ version: 1, delegations: [{ ...lease, authority: service.me.key }] }),
-    { mode: 0o600 }
-  )
+  const held = join(pc.home, '.nodia', 'access', 'delegations.json')
+  const leases = JSON.stringify({
+    version: 1,
+    delegations: [{ ...lease, authority: service.me.key }]
+  })
+  writeFileSync(held, leases, { mode: 0o600 })
   const refused = await pc.nodia(['access', 'reset', '--confirm'])
   assert.notEqual(refused.code, 0)
   assert.match(refused.stderr, /authority remove/)
@@ -318,6 +319,11 @@ async function relayed4(t: TestContext) {
   assert.equal(reset.code, 0, reset.stderr)
   await last.channel.closed
   await assert.rejects(new Phone(kept).connect({ url, ticket: way.ticket }, node), code('revoked'))
+  // Without records there is no authority to remove, and a reset is the only way out.
+  writeFileSync(held, leases, { mode: 0o600 })
+  const again = await pc.nodia(['access', 'reset', '--confirm'])
+  assert.equal(again.code, 0, again.stderr)
+  assert.deepEqual(JSON.parse(readFileSync(held, 'utf8')).delegations, [])
 }
 
 async function relayed5(t: TestContext) {
