@@ -10,7 +10,7 @@ created them is off. `src/access/protocol/` is the executable form of this docum
 | Owner | Owner key, routing key, inventory, membership | On the owner's computer, on demand |
 | Runtime | Its own node key, one sealed copy of every envelope | In each enrolled, running workspace |
 | Phone | A device key it cannot export, its last directory | Only while in use |
-| Relay | Live routes, in memory | Where the operator hosts it |
+| Relay, optional | Live routes, in memory | Where the operator hosts it |
 | Lifecycle authority | Its own key, provider credential, leases, operations | Independently of the owner and phone |
 
 The owner key signs membership and inventory. Nothing else can admit a device, bind a workspace to an
@@ -62,14 +62,56 @@ default, 30 at most. Each owner publication renews it. Runtimes enforce it again
 runs backwards and re-check membership at least every 5 minutes on open attachments. Waking compute
 always needs the authority to verify current membership at that moment.
 
-Revocation removes the device, lists its key as revoked, and gives hosts a signed denial list for the
-relay. A runtime ends live access on receipt. Until every runtime has acknowledged the revision, the
+Revocation removes the device, lists its key as revoked, gives hosts a signed denial list, and moves the
+network to a new route. It goes out before anything else, over what is already known, and waits for no
+machine that has nothing to do with it. Older routes stay valid for a while, each with its denials, so
+that a phone that was closed at the time still gets in and the revoked one does not. A runtime ends live
+access on receipt. Until every runtime has acknowledged the revision, the
 owner shows the revocation as pending. That includes a workspace you excluded and that has not heard so
 yet. A sleeping runtime learns of it from the owner or a sibling after waking, usually at once and within
 about 20 minutes, and the window above bounds the rest. A machine that a restore replaced is no longer
 counted. Destroy it once you do not need it.
 
+## Addresses
+
+Every runtime runs a small server of its own: the relay code below, limited to that runtime. A phone
+dials it directly. It admits devices and the owner on any route its envelope still lists, siblings that
+come to compare directories (never listed, never forwarded to), and pairing mailboxes with a pass.
+
+| Workspace | Address | Made by |
+| --- | --- | --- |
+| Luxor VM | A public preview URL with a random name | Luxor `exposePort`. While the VM is paused it answers 404 |
+| Container on an SSH machine | `https://MACHINE.NETWORK.ts.net:PORT`, reachable in that Tailscale network only | Tailscale Serve on the machine, forwarding to the container's reserved port |
+| Local container | The same, on this computer and only while it is on | Tailscale Serve here |
+| Anything else | Your own | `nodia access direct ID --url URL --listen HOST:PORT` |
+
+- Addresses exist only while a phone is paired or being paired. What Nodia is about to make is written
+  down first, so that a crash cannot leave one behind unnoticed. They go when the last phone is revoked,
+  when a workspace is excluded, replaced or destroyed, and on `disable` and `reset`. One that cannot be
+  taken away now is tried again at every sync, and `nodia access status` counts them.
+- Nodia changes only what it made. A port that already serves something else is refused.
+- All Luxor VMs also share one **home** address, at the newest running one, so that a phone that knows
+  only paused VMs still finds the list. It is announced only while Luxor keeps its name the same.
+- Every new container, here or over SSH, reserves one port from 20000 to 29999 on `127.0.0.1` for this.
+  Nothing listens there until phone access is on. A container made before that has to be created again.
+- With a relay configured, no new addresses are made.
+- After signing in to another Luxor account, addresses in the old one can no longer be found or removed.
+  Run `nodia access disable --confirm` first.
+
+**What a public address exposes.** Anybody who finds it can open connections, and nothing more. Up to 64
+connections that have proven nothing are held for three seconds each, the oldest makes room, and a paired
+phone is never dropped for them. Whoever runs the proxy in front (Luxor, or Tailscale on your machine) sees
+what a relay operator sees. TLS ends there, the encrypted channel does not. A hostile address can make
+the computer that dials it hold one message of about 120 MB before it gives up.
+
+Runtimes compare directories when they start, after storing a newer one and about every 15 minutes: over a
+relay if there is one, else with three siblings at a time at their addresses, and never stay connected.
+
 ## Relay
+
+A relay is optional and off by default. It helps where workspaces cannot have an address, and brings the
+typed pairing code and the [lifecycle authority](access-authority.md). Host `dist/nodia-relay.cjs` yourself and pass
+`nodia pair --relay https://…` once.
 
 `nodia-relay` forwards ciphertext between peers of one route. It has no storage and no accounts.
 
@@ -81,8 +123,6 @@ counted. Destroy it once you do not need it.
 - Transport is WSS on `/v1/connect`. Where upgrades fail, the same frames go through ordered POSTs and a
   cursor-based long poll. Bearer values travel in headers, never in a URL.
 - A page may only register as a device, and only from a configured origin.
-- A **direct** route is the same relay code embedded in one runtime, limited to that runtime. It never
-  forwards for a sibling.
 
 The relay operator can see IP addresses, timing, sizes, the opaque route, peer keys and roles, and which
 peers talk. It can drop traffic. It cannot read content, add a member, impersonate a peer or wake
@@ -90,16 +130,30 @@ anything. Replicas see device and node keys, scopes and how many there are.
 
 ## Pairing
 
-1. `nodia pair` starts a local broker that outlives the command and exits when the invitation ends. It
-   registers a mailbox with the relay on a route of its own, which no phone or workspace can see.
-2. The QR code links to the app with the invitation in the URL fragment: relay, mailbox, owner key and a
-   one-time secret. The app scrubs the fragment immediately. The typed code derives the mailbox alone, so
-   that path relies on the comparison in step 4.
-3. The phone opens a channel to the owner key, commits to a nonce, receives the owner's nonce and then
+1. `nodia pair` chooses where to meet: a relay if one is configured, else the newest running Luxor VM, an
+   SSH machine whose Tailscale is ready, or this computer if its own Tailscale is. `--via NAME` decides
+   otherwise. A workspace is set up and given its address for this, and both are undone if nobody pairs.
+   Phones that are already paired learn nothing of it.
+2. A local broker, which outlives the command and exits when the invitation ends, registers a mailbox there
+   on a route of its own that no phone or workspace can see. A workspace accepts it only with a pass signed
+   by the owner key for exactly that route, peer and mailbox. Host and candidates reach each other and
+   nothing else.
+3. The QR code links to the app with the invitation in the URL fragment: where to meet, mailbox, owner key
+   and a one-time secret. The app scrubs the fragment immediately. The typed code exists only with a relay.
+   It derives the mailbox alone, so that path relies on the comparison in step 5.
+4. The phone opens a channel to the owner key, commits to a nonce, receives the owner's nonce and then
    reveals its own.
-4. Both screens show six digits derived from both nonces and both keys. Because the phone committed
+5. Both screens show six digits derived from both nonces and both keys. Because the phone committed
    first, neither side can search for a match. The owner confirms on the computer that started pairing.
-5. The first approved key consumes the invitation. The same key may ask again after a lost reply.
+6. The first approved key consumes the invitation. The same key may ask again after a lost reply. An
+   approval that fails or is cut off leaves no member. The next sync takes back whatever it wrote.
+
+Before the comparison Nodia says what the phone will be able to do. When phone and computer meet at this
+computer, it also shows the Tailscale account the phone came through. That is a hint, the digits are the
+check. A phone that was removed pairs again with new keys.
+
+Only a workspace that has proven a key from the signed list can tell a phone that it was removed. Any
+other refusal is shown as a hint, so that a stranger at an address cannot lock a phone out.
 
 ## Lifecycle
 
@@ -136,6 +190,10 @@ Node processes share.
 - Programs in a workspace run as the same user as its runtime. They can read its keys and pretend to be that
   one workspace, including its reports of work. They cannot act for another workspace or a phone.
 - A clock that was far ahead when a workspace started keeps access closed there until it is enrolled again.
-- Restarting a container ends its programs. They are shown as cut off, and Nodia starts the runtime again
-  the next time it syncs.
+- Restarting a container ends its programs. They are shown as cut off. The container starts its runtime
+  again by itself, so a phone can come back without this computer.
+- After a start that failed on a taken port, Docker 29 takes a container off its network, and its ports
+  stay closed. `nodia resume` puts it back, or names the command that does.
+- Nothing here has run against live Luxor, a real Tailscale network, iOS, Android or macOS yet. In particular
+  it has to be shown that dialling a paused VM's address does not wake it.
 - Right after a machine is paused the relay may list it for up to a minute, and opening it then waits.

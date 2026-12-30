@@ -1,7 +1,7 @@
 # Nodia
 
 Run a Git project in a disposable development workspace from a terminal, an IDE, or an agent.
-Start locally with Docker, bring a machine you already have over SSH, or provision a managed
+Start locally with Docker, use Docker on a machine you reach over SSH, or provision a managed
 Luxor VM through AgentBox. The same CLI and TypeScript client work across providers.
 Nodia keeps its registry on your machine. Docker and SSH work without an account or a Nodia server.
 You can also [keep working from your phone](#keep-working-from-your-phone).
@@ -9,7 +9,7 @@ You can also [keep working from your phone](#keep-working-from-your-phone).
 | Provider | Where the project runs | Pause and resume | Requirements |
 | --- | --- | --- | --- |
 | `docker` (default) | A new local Linux container | Freeze, unfreeze or start a stopped container | Docker CLI and a local Unix socket |
-| `ssh` | A private directory on an existing machine | Unavailable on a shared host | Trusted OpenSSH alias or `user@host`, Git, tar and a POSIX shell |
+| `ssh` | A new Linux container on that machine | The same as local Docker | Trusted OpenSSH alias or `user@host`, and Docker there that your account may use |
 | `luxor` | A paid Linux VM with AgentBox | Provider pause and resume | [Login and one-time setup](docs/luxor.md#connect-tenki), approved charges |
 
 ## Try it locally
@@ -63,10 +63,12 @@ nodia destroy --name build --confirm
 
 For SSH, first verify the host key and configure noninteractive authentication in OpenSSH.
 Use an alias for custom ports or usernames. Nodia checks the recorded host key and disables
-agent, X11 and port forwarding. Files live under `$HOME/.nodia-<workspaceId>/repo`.
-**SSH uses the remote account's permissions.** Choose an isolated account for untrusted work.
-Destroy verifies the ownership marker and deletes the workspace directory. It never shuts down
-the host or reverts changes made elsewhere on it.
+agent, X11 and port forwarding. The machine needs [Docker](https://docs.docker.com/engine/install/)
+with a local Unix socket. Nodia installs nothing there and never uses sudo.
+**Whoever may use Docker on a machine has full control of it**, so use an account and a machine
+where that is acceptable. A container there comes back after the machine restarts, unless you
+paused it. Workspaces that an older Nodia made over SSH are plain directories. They keep working and
+can be destroyed, but not paused. Create one again to get a container.
 
 For Luxor, [set up the provider](docs/luxor.md#connect-tenki) before creating a workspace.
 Image preparation, compute and storage can incur charges.
@@ -99,8 +101,9 @@ setup:
   - pnpm install --frozen-lockfile
 ```
 
-For Docker you can add the following top-level fields. The example uses the default
-image and limits, and publishes port 3000 on the host's loopback interface.
+For Docker, here or over SSH, you can add the following top-level fields. The example uses the
+default image and limits, and publishes port 3000 on the loopback interface of the machine that
+runs the container.
 
 ```yaml
 workspace:
@@ -120,8 +123,7 @@ provider, SSH destination, credential grant, host mount, or paid VM size.
 - Docker images need `/bin/sh`, `sleep`, Git, tar and a writable `/workspace`. Nodia overrides
   the entrypoint. CPU accepts 1–32, memory accepts 1GB–64GB, and up to 32 TCP ports can be
   mapped to the same local port. Bind services to `0.0.0.0` inside the container.
-- SSH and Luxor reject Docker settings. For a file shared across providers, use only `version`
-  and `setup`. Provider-specific lifecycle policies remain outside the repository.
+- Luxor rejects Docker settings. For a file shared across providers, use only `version` and `setup`. Provider-specific lifecycle policies remain outside the repository.
 
 ## Names, recovery and deletion
 
@@ -138,41 +140,49 @@ Luxor workspaces. Use `--name` with the portable CLI.
 
 Nodia reserves a record under `~/.nodia/workspaces/` before creating compute. A process
 interruption can leave a record in `creating` or `setting-up`. Inspect the provider before
-cleanup. Compare the ID with the Docker label `io.swaplabs.nodia.workspace`, the SSH directory
-marker, or the Luxor inventory. After saving work, use `destroy --name NAME --confirm`.
+cleanup. Compare the ID with the Docker label `io.swaplabs.nodia.workspace`, the owner file of an
+older SSH directory, or the Luxor inventory. After saving work, use `destroy --name NAME --confirm`.
 If ownership cannot be verified, resolve the mismatch first. Deleting a registry file by
 hand can leave resources running. The registry is local metadata, not a backup of guest files.
 
 ## Keep working from your phone
 
-Pair a phone once and it can open your workspaces while this computer is off. Each running workspace keeps
-an encrypted copy of your list and connects outward by itself, so no tunnel from this computer is involved.
+Pair a phone once and it can open your workspaces while this computer is off. Each running workspace
+keeps an encrypted copy of your list and answers the phone at an address of its own. There is no
+Nodia account and no Nodia server in between.
 
 ```sh
-nodia pair --relay https://relay.example.com/ --app https://nodia.example.com/
+nodia pair                  # shows a code to scan with the phone's camera
 nodia agent claude          # start something both this computer and your phone can rejoin
 nodia devices               # see phones, revoke one, or change what it may do
-nodia access status
+nodia access status         # how each workspace can be reached, and what is missing
 ```
 
-Nodia runs no service for this. Host [the app](apps/mobile/README.md) and `dist/nodia-relay.cjs` yourself.
-The relay forwards encrypted traffic, needs no storage, and can see addresses, timing and sizes only.
+`nodia pair` needs one running workspace that the phone can reach, and says so when there is none.
 
 | | Docker | SSH | Luxor |
 | --- | --- | --- | --- |
-| Open from a phone with this computer off | No, it runs here | Yes, while that machine is on | Yes, while the VM runs |
-| Pauses by itself | No | No | At its deadline, 15 minutes after the last activity seen here |
-| Stays up for an agent with this computer off | – | Always on | With a [lifecycle authority](docs/access-authority.md), not yet verified live |
-| Start a paused one from a phone | No | No | Not yet, see the same page |
+| Address for the phone | Tailscale on this computer | Tailscale on that machine | Its own public address |
+| Opens with this computer off | No, it runs here | Yes, while that machine is on | Yes, while the VM runs |
+| Pauses by itself | No | No | Yes, 4 hours after this computer goes away unless you [choose another time](docs/luxor.md#runtime-and-cost-controls) |
+| Start a paused one from the phone | No | No | [Not yet](docs/access-authority.md) |
 
 - **Opening a workspace gives the phone its shell.** It can run commands and use every login inside.
-- Workspaces need Linux on x64 or arm64 with Node.js 22.15 or newer and util-linux.
+  `nodia pair --list-only` makes a phone that may only look.
+- For Docker and SSH, install [Tailscale](https://tailscale.com/download) on that computer and on the
+  phone, in the same network. `nodia pair` checks this and walks you through what is missing. Nodia
+  never installs it.
+- A Luxor VM's address can be found by anybody, and only paired phones get past the first message.
+  Addresses exist only while a phone is paired, and go when you revoke the last one.
+- Workspaces need Linux on x64 or arm64 with Node.js 22.15 or newer and util-linux. A container made
+  before phone access existed has to be created again.
 - Only programs started with `nodia agent` or on the phone can be rejoined, not an existing terminal.
   Claude and `nodia agent -- COMMAND` report when they are working. Codex and plain shells do not.
 - A phone keeps its access for 7 days after this computer last published. Using Nodia here renews it.
 - `nodia access disable --confirm` revokes every phone and removes what Nodia added to your workspaces.
 
-[How it works and whom it trusts](docs/access.md).
+[The app](apps/mobile/README.md) is a static page. [How it works and whom it trusts](docs/access.md)
+also covers running a relay instead, which is optional.
 
 ## Embed in an IDE or agent
 

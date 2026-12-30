@@ -2,8 +2,9 @@
 
 `nodia-authority` holds the lease of the VMs you name while your computer is off. It keeps one running
 while real work is active, pauses it when the work ends, and can start one paused VM that you confirm on
-your phone. It is optional. Without it your VMs keep the deadline that Nodia already sets, which pauses
-them within 15 minutes of the last activity your computer saw, even if an agent is still working.
+your phone. It is optional and needs a [relay](access.md#relay). Without it your VMs keep the deadline that
+Nodia sets, which pauses them [4 hours](luxor.md#runtime-and-cost-controls) after your computer goes away
+unless you chose another time, even if an agent is still working then.
 
 ## Status
 
