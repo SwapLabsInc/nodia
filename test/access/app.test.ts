@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { createServer as createSite } from 'node:http'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -24,17 +28,25 @@ import type {
   Snapshot,
   Target
 } from '../../src/access/protocol/schema'
-import { forReader } from '../../src/access/protocol/snapshot'
+import { createSnapshot, forReader } from '../../src/access/protocol/snapshot'
 import { startRelay, type Relay } from '../../src/access/relay/server'
 import { chromiumPath, openPhone, serveApp } from './browser'
 import { bundle, eventually, localGuest, scratch, sweep } from './guest'
 import { computer } from './owner-computer'
-import { actor, network, targetOf, type Actor } from './network'
+import { actor, day, network, targetOf, type Actor } from './network'
 
 const skip = chromiumPath() ? false : 'Headless Chromium is not installed'
-const shots = join(homedir(), '.cache', 'nodia-access', 'app', 'shots')
+const shots = join(homedir(), '.cache', 'nodia-direct', 'shots')
 mkdirSync(shots, { recursive: true })
-const shot = (page: Page, name: string) => page.screenshot({ path: join(shots, name + '.png') })
+const shot = (page: Page, name: string, fullPage = false) =>
+  page.screenshot({ path: join(shots, name + '.png'), fullPage })
+// The same screen in both colour schemes, without opening the phone twice.
+async function shotBoth(page: Page, name: string, fullPage = false) {
+  await shot(page, name + '-light', fullPage)
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await shot(page, name + '-dark', fullPage)
+  await page.emulateMedia({ colorScheme: 'light' })
+}
 
 type Host = {
   target: Target
@@ -43,6 +55,74 @@ type Host = {
   home: string
   guest: ReturnType<typeof localGuest>
   label: string
+}
+type Net = Awaited<ReturnType<typeof network>>
+// The owner's half of pairing at `meet`, with the test deciding what the phone is told.
+async function pairAt(
+  page: Page,
+  input: { app: string; meet: string; net: Net },
+  first: (device: Actor) => Promise<Snapshot>
+) {
+  const { net, meet } = input
+  const secret = newNonce()
+  const me = await identity((await generateKeys(false)).sign)
+  let shown = ''
+  const link = await connectRelay({
+    url: meet,
+    identity: me,
+    ticket: await net.ticket(me.key, 'owner'),
+    mailbox: await mailboxForSecret(secret),
+    incoming: (pipe) => {
+      let begun: { commitment: string; seal: string; nonce: string }
+      let key = ''
+      void accept<'pairing'>(pipe, net.owner.me, (remote) => {
+        key = remote
+        return {
+          welcome: { software: 'test' },
+          callers: () => ['candidate'],
+          handlers: {
+            'pair.begin': ({ commitment, seal, secret: given }) => {
+              assert.equal(given, secret)
+              begun = { commitment, seal, nonce: newNonce() }
+              return { nonce: begun.nonce, network: net.id }
+            },
+            'pair.reveal': async ({ nonce }) => {
+              assert.equal(await commitmentTo(nonce), begun.commitment)
+              shown = await verificationDigits({
+                owner: net.owner.me.key,
+                device: key,
+                seal: begun.seal,
+                deviceNonce: nonce,
+                ownerNonce: begun.nonce
+              })
+              const device = { me: { key }, seal: begun.seal } as unknown as Actor
+              await new Promise((resolve) => setTimeout(resolve, 400))
+              return { owner: net.owner.me.key, snapshot: forReader(await first(device), key) }
+            }
+          }
+        }
+      }).catch(() => {})
+    }
+  })
+  const invitation = {
+    v: 1 as const,
+    meet,
+    mailbox: await mailboxForSecret(secret),
+    owner: net.owner.me.key,
+    secret,
+    expiresAt: Date.now() + 60_000
+  }
+  await page.goto(invitationLink(input.app, invitation))
+  // Opening a link only asks. Nothing has been sent to anybody yet.
+  await page.getByRole('button', { name: 'Connect' }).click()
+  await page.waitForFunction(() =>
+    /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
+  )
+  const digits = (await page.textContent('.digits'))!.replace(' ', '')
+  assert.equal(digits, shown)
+  await page.getByRole('heading', { name: 'Workspaces' }).waitFor()
+  link.close()
+  return { secret, digits }
 }
 async function world(t: TestContext, options: { websocket?: boolean; hosts?: string[] } = {}) {
   bundle()
@@ -99,68 +179,11 @@ async function world(t: TestContext, options: { websocket?: boolean; hosts?: str
       rows: rowsFor(on, change),
       authority
     })
-  // The owner's half of pairing, with the test deciding what the phone is told.
-  async function pair(page: Page, first: (revision: number) => Promise<Snapshot>) {
-    const secret = newNonce()
-    const me = await identity((await generateKeys(false)).sign)
-    let shown = ''
-    const link = await connectRelay({
-      url,
-      identity: me,
-      ticket: await net.ticket(me.key, 'owner'),
-      mailbox: await mailboxForSecret(secret),
-      incoming: (pipe) => {
-        let begun: { commitment: string; seal: string; nonce: string }
-        let key = ''
-        void accept<'pairing'>(pipe, net.owner.me, (remote) => {
-          key = remote
-          return {
-            welcome: { software: 'test' },
-            callers: () => ['candidate'],
-            handlers: {
-              'pair.begin': ({ commitment, seal, secret: given }) => {
-                assert.equal(given, secret)
-                begun = { commitment, seal, nonce: newNonce() }
-                return { nonce: begun.nonce, network: net.id }
-              },
-              'pair.reveal': async ({ nonce }) => {
-                assert.equal(await commitmentTo(nonce), begun.commitment)
-                shown = await verificationDigits({
-                  owner: net.owner.me.key,
-                  device: key,
-                  seal: begun.seal,
-                  deviceNonce: nonce,
-                  ownerNonce: begun.nonce
-                })
-                device = { me: { key }, seal: begun.seal } as unknown as Actor
-                await new Promise((resolve) => setTimeout(resolve, 400))
-                return { owner: net.owner.me.key, snapshot: forReader(await first(1), key) }
-              }
-            }
-          }
-        }).catch(() => {})
-      }
+  const pair = (page: Page, first: (revision: number) => Promise<Snapshot>) =>
+    pairAt(page, { app: site.origin, meet: url, net }, (paired) => {
+      device = paired
+      return first(1)
     })
-    const invitation = {
-      v: 1 as const,
-      meet: url,
-      mailbox: await mailboxForSecret(secret),
-      owner: net.owner.me.key,
-      secret,
-      expiresAt: Date.now() + 60_000
-    }
-    await page.goto(invitationLink(site.origin, invitation))
-    // Opening a link only asks. Nothing has been sent to anybody yet.
-    await page.getByRole('button', { name: 'Connect' }).click()
-    await page.waitForFunction(() =>
-      /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
-    )
-    const digits = (await page.textContent('.digits'))!.replace(' ', '')
-    assert.equal(digits, shown)
-    await page.getByRole('heading', { name: 'Workspaces' }).waitFor()
-    link.close()
-    return { secret, digits }
-  }
   async function phone(dark = false) {
     const p = await openPhone(profile, { dark })
     t.after(() => p.context.close().catch(() => {}))
@@ -350,6 +373,27 @@ test(
         )
     )
     await first.page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+    // What a phone stored before direct addresses existed still opens, and is rewritten once.
+    const record = (old: boolean) =>
+      first.page.evaluate(async (old) => {
+        const db = await new Promise<IDBDatabase>((resolve) => {
+          const r = indexedDB.open('nodia')
+          r.onsuccess = () => resolve(r.result)
+        })
+        const store = db.transaction('records', 'readwrite').objectStore('records')
+        const stored = await new Promise<Record<string, unknown>>((resolve) => {
+          const r = store.get('paired')
+          r.onsuccess = () => resolve(r.result)
+        })
+        const { v: _v, ...rest } = stored
+        if (old) store.put({ ...rest, relay: 'https://relay.example/' }, 'paired')
+        db.close()
+        return Object.keys(stored).sort()
+      }, old)
+    assert.deepEqual(await record(true), ['name', 'network', 'owner', 'pairedAt', 'v'])
+    await first.page.reload()
+    await first.page.getByRole('heading', { name: 'checkout-api' }).waitFor()
+    assert.deepEqual(await record(false), ['name', 'network', 'owner', 'pairedAt', 'v'])
     // A stranger's invitation for this same app, opened by mistake, changes nothing by itself.
     const stranger = await actor()
     await first.page.goto(
@@ -603,4 +647,401 @@ test('a real owner and a real phone: typed code, then the workspace', { skip }, 
   await page.getByText('This phone was removed').waitFor()
   await shot(page, 'revoked-light')
   await page.getByRole('button', { name: 'Back' }).click()
+})
+
+// Direct addresses ---------------------------------------------------------------------------------
+
+type Direct = Host & { url: string }
+async function freePort() {
+  const probe = createServer().listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address() as AddressInfo
+  await new Promise((resolve) => probe.close(resolve))
+  return port
+}
+// Workspaces that each answer at an address of their own, as behind a public address or Tailscale
+// Serve, and an app served the way GitHub Pages serves it. Nothing in the directory names a relay.
+async function directWorld(t: TestContext, labels: string[]) {
+  bundle()
+  const site = await serveApp({ relay: null }, { pages: true })
+  t.after(site.close)
+  const net = await network([])
+  const hosts: Direct[] = []
+  async function create(label: string) {
+    const home = scratch()
+    t.after(() => sweep(home))
+    const guest = localGuest(home, { PS1: '$ ' })
+    const target = targetOf(hosts.length + 1)
+    const port = await freePort()
+    const url = `http://127.0.0.1:${port}/`
+    const { node, seal } = await install(guest, {
+      network: net.id,
+      owner: net.owner.me.key,
+      target,
+      direct: { listen: { host: '127.0.0.1', port }, url, origins: [site.origin + '/'] }
+    })
+    const host: Direct = { target, me: { key: node }, seal, home, guest, label, url }
+    hosts.push(host)
+    return host
+  }
+  for (const label of labels) await create(label)
+  const profile = join(scratch(), 'profile')
+  t.after(() => sweep(join(profile, '..')))
+  let device: Actor | undefined
+  // Every route is a ticket alone, and every row carries the address of its own workspace.
+  async function snapshot(revision: number, extra: { home?: string; rows?: Row[] } = {}) {
+    const issuedAt = Date.now()
+    const until = issuedAt + day
+    const common = { network: net.id, epoch: 1, revision, issuedAt }
+    const scopes: Scope[] = ['inventory', 'attach']
+    const rows = [
+      ...hosts.map(
+        (host): Row => ({
+          ...host.target,
+          label: host.label,
+          provider: 'luxor',
+          origin: 'cli',
+          node: host.me.key,
+          direct: [host.url],
+          observed: { value: 'running', source: 'provider', at: issuedAt - 3 * 3_600_000 },
+          capabilities: { attach: true, wake: false, idle: 'provider-deadline' }
+        })
+      ),
+      ...(extra.rows ?? [])
+    ]
+    const audience: Parameters<typeof createSnapshot>[2] = []
+    if (device)
+      audience.push({
+        to: device.me.key,
+        seal: device.seal,
+        payload: {
+          kind: 'device',
+          ...common,
+          complete: true,
+          scopes,
+          until,
+          rows,
+          tombstones: [],
+          routes: [{ ticket: await net.ticket(device.me.key, 'device') }],
+          ...(extra.home ? { home: extra.home } : {})
+        }
+      })
+    for (const host of hosts)
+      audience.push({
+        to: host.me.key,
+        seal: host.seal,
+        payload: {
+          kind: 'node',
+          ...common,
+          target: host.target,
+          routes: [{ ticket: await net.ticket(host.me.key, 'node') }],
+          siblings: []
+        }
+      })
+    return createSnapshot(
+      net.owner.me,
+      {
+        ...common,
+        expiresAt: until,
+        devices: device ? [{ key: device.me.key, scopes, until }] : [],
+        nodes: hosts.map((host) => host.me.key),
+        revoked: []
+      },
+      audience
+    )
+  }
+  // A workspace's own server cannot hold the pairing mailbox yet. Until it can, the two meet at a
+  // server that exists for these few seconds only.
+  async function pair(page: Page, first: () => Promise<Snapshot>) {
+    const meet = await startRelay({ origins: [site.origin] })
+    try {
+      const at = { app: site.origin, meet: `http://127.0.0.1:${meet.port}/`, net }
+      return await pairAt(page, at, (paired) => {
+        device = paired
+        return first()
+      })
+    } finally {
+      await meet.close()
+    }
+  }
+  async function phone() {
+    const p = await openPhone(profile)
+    t.after(() => p.context.close().catch(() => {}))
+    return p
+  }
+  const stop = (host: Host) =>
+    host.guest.run(
+      `node "$HOME/.nodia-runtime/${host.target.workspace}/runtime.cjs" stop ${host.target.workspace}`
+    )
+  return { site, net, hosts, create, snapshot, pair, phone, stop }
+}
+const line = (page: Page, label: string) => page.locator('li', { hasText: label }).innerText()
+const ws = (url: string) => url.replace('http', 'ws')
+
+test(
+  'with no relay anywhere, a phone pairs, comes back later and opens a workspace at its own address',
+  { skip },
+  async (t) => {
+    const w = await directWorld(t, ['checkout-api', 'billing-worker'])
+    const [a, b] = w.hosts
+    const first = await w.phone()
+    // No relay is named, so there is no code to type. The link is the way in without a camera.
+    await first.page.goto(w.site.origin)
+    await first.page.getByText(/camera app/).waitFor()
+    assert.equal(await first.page.getByRole('button', { name: 'Enter a code instead' }).count(), 0)
+    await shotBoth(first.page, 'welcome-direct')
+    // Nor does a camera that cannot be used lead to a code form. It leads back to the link.
+    await first.page.getByRole('button', { name: 'Scan the code' }).click()
+    await first.page.getByRole('alert').waitFor()
+    await first.page.getByText(/camera app/).waitFor()
+    assert.equal(await first.page.getByLabel('Code').count(), 0)
+    await shotBoth(first.page, 'welcome-no-camera')
+    await w.pair(first.page, async () => {
+      const one = await w.snapshot(1, { home: a.url })
+      for (const host of w.hosts) await deliver(host.guest, host.target, one)
+      return one
+    })
+    await first.page.getByRole('heading', { name: 'billing-worker' }).waitFor()
+    // The link arrived while the app was already open, and its secret is gone from the address too.
+    assert.equal(first.page.url(), w.site.origin + '/')
+    await first.context.close()
+
+    // The server they met at is closed. From here on only the two workspaces listen anywhere.
+    const again = await w.phone()
+    await again.page.goto(w.site.origin)
+    for (const { label } of w.hosts)
+      await eventually(async () => /Online/.test(await line(again.page, label)))
+    await again.page.getByText('Up to date').waitFor()
+    await shotBoth(again.page, 'list-direct')
+    await again.page.getByRole('button', { name: 'Open billing-worker' }).click()
+    await again.page.getByRole('button', { name: 'Shell' }).click()
+    await sees(again.page, '$')
+    await typeLine(again.page, 'echo "direct $((6*7))"')
+    await sees(again.page, 'direct 42')
+    assert.deepEqual(again.problems, [])
+    const allowed = [w.site.origin + '/', ...w.hosts.flatMap((h) => [h.url, ws(h.url)])]
+    assert.deepEqual(
+      again.requests.filter((r) => !allowed.some((address) => r.startsWith(address))),
+      []
+    )
+    assert.ok(again.requests.includes(ws(b.url) + 'v1/connect'))
+    assert.ok(again.requests.every((r) => !r.includes('#') && !r.includes('?')))
+  }
+)
+
+test(
+  'one workspace gone and one silent: the third answers at once, and names one created meanwhile',
+  { skip },
+  async (t) => {
+    const w = await directWorld(t, ['checkout-api', 'billing-worker', 'storefront'])
+    const [gone, silent, alive] = w.hosts
+    // A machine in somebody's private network, which this phone is not connected to.
+    const private_: Row = {
+      ...targetOf(9),
+      label: 'build-box',
+      provider: 'ssh',
+      origin: 'cli',
+      node: (await actor()).me.key,
+      direct: ['https://build-box.tail0a1b2c.ts.net/'],
+      observed: { value: 'running', source: 'registry', at: Date.now() - 3_600_000 },
+      capabilities: { attach: true, wake: false, idle: 'none' }
+    }
+    const first = await w.phone()
+    await w.pair(first.page, async () => {
+      const one = await w.snapshot(1, { rows: [private_] })
+      for (const host of w.hosts) await deliver(host.guest, host.target, one)
+      return one
+    })
+    await first.context.close()
+
+    // While the phone is closed: one stops for good, one accepts connections and never says a word,
+    // and a new workspace is created. Only the third still answers.
+    await w.stop(gone)
+    await w.stop(silent)
+    const held: Socket[] = []
+    let askedAt = 0
+    const hole = await eventually(async () => {
+      const server = createServer((socket) => {
+        askedAt ||= Date.now()
+        held.push(socket)
+        socket.on('error', () => {})
+      })
+      server.listen(Number(new URL(silent.url).port), '127.0.0.1')
+      await once(server, 'listening')
+      return server
+    })
+    t.after(() => {
+      for (const socket of held) socket.destroy()
+      hole.close()
+    })
+    const created = await w.create('reports')
+    const two = await w.snapshot(2, { rows: [private_] })
+    for (const host of [alive, created]) await deliver(host.guest, host.target, two)
+
+    const again = await w.phone()
+    await again.page.goto(w.site.origin)
+    await again.page.getByRole('heading', { name: 'reports' }).waitFor()
+    const shownAt = Date.now()
+    // The silent one had been asked and nobody had given up on it yet. It held nothing up.
+    await eventually(() => askedAt)
+    assert.ok(shownAt - askedAt < 4000, `shown ${shownAt - askedAt} ms after asking`)
+    assert.ok(held.some((socket) => !socket.destroyed))
+    await eventually(async () =>
+      /Can't reach it right now/.test(await line(again.page, 'checkout'))
+    )
+    await eventually(async () => /Online/.test(await line(again.page, 'reports')))
+    // Nodia cannot know whether Tailscale is running. It only says what to check.
+    await eventually(async () => /Check that Tailscale is on/.test(await line(again.page, 'build')))
+    await shotBoth(again.page, 'list-partial', true)
+
+    await again.page.getByRole('button', { name: 'Open reports' }).click()
+    await again.page.getByRole('button', { name: 'Shell' }).click()
+    await sees(again.page, '$')
+    await typeLine(again.page, 'echo "new $((6*7))"')
+    await sees(again.page, 'new 42')
+    for (let i = 0; i < 2; i++) await again.page.getByRole('button', { name: 'Back' }).click()
+    // Waiting for the silent one ends too, and it is the only row that waited.
+    await eventually(async () => /Can't reach it right now/.test(await line(again.page, 'billing')))
+    assert.deepEqual(again.problems, [])
+  }
+)
+
+test(
+  'inside another page the app says so, and touches neither its storage nor the network',
+  { skip },
+  async (t) => {
+    // As on a host that cannot send the header which forbids framing.
+    const site = await serveApp({ relay: null }, { pages: true })
+    t.after(site.close)
+    const outer = createSite((_request, response) =>
+      response
+        .writeHead(200, { 'content-type': 'text/html' })
+        .end(
+          `<!doctype html><meta name="viewport" content="width=device-width"><title>Elsewhere</title><body style="margin:0"><iframe src="${site.origin}/" style="width:390px;height:844px;border:0"></iframe>`
+        )
+    ).listen(0, '127.0.0.1')
+    await once(outer, 'listening')
+    t.after(() => {
+      outer.closeAllConnections()
+      outer.close()
+    })
+    const profile = join(scratch(), 'profile')
+    t.after(() => sweep(join(profile, '..')))
+    const { page, context, requests, problems } = await openPhone(profile)
+    t.after(() => context.close())
+    await page.goto(`http://127.0.0.1:${(outer.address() as AddressInfo).port}/`)
+    await page.frameLocator('iframe').getByRole('heading', { name: 'Open Nodia' }).waitFor()
+    await shotBoth(page, 'framed')
+    await page.waitForTimeout(500)
+    const inner = page.frames().find((frame) => frame.url().startsWith(site.origin))!
+    const touched = await inner.evaluate(async () => ({
+      databases: (await indexedDB.databases()).length,
+      workers: (await navigator.serviceWorker.getRegistrations()).length,
+      caches: (await caches.keys()).length,
+      local: localStorage.length
+    }))
+    assert.deepEqual(touched, { databases: 0, workers: 0, caches: 0, local: 0 })
+    // Its own page, script and style were loaded, and nothing was asked for after them.
+    const asked = requests
+      .filter((r) => !r.startsWith('http://127.0.0.1:' + (outer.address() as AddressInfo).port))
+      .map((r) => r.replace(site.origin, ''))
+    assert.ok(asked.length >= 3, asked.join(' '))
+    assert.deepEqual(
+      asked.filter(
+        (path) => path !== '/' && !/^\/(app|part|style)-[A-Z0-9]+\.(js|css)$/.test(path)
+      ),
+      []
+    )
+    assert.deepEqual(problems, [])
+  }
+)
+
+test(
+  'half of a new release leaves the installed version running, and all of it takes over on the next launch',
+  { skip },
+  async (t) => {
+    const site = await serveApp({ relay: null }, { pages: true })
+    t.after(site.close)
+    const [installed, next] = [process.env.NODIA_TEST_APP!, process.env.NODIA_TEST_APP_NEXT!]
+    const profile = join(scratch(), 'profile')
+    t.after(() => sweep(join(profile, '..')))
+    const launch = async () => {
+      const phone = await openPhone(profile)
+      t.after(() => phone.context.close().catch(() => {}))
+      await phone.page.goto(site.origin)
+      await phone.page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
+      await phone.page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+      return phone
+    }
+    const running = (page: Page) =>
+      page.evaluate(() => document.querySelector<HTMLScriptElement>('script[type=module]')!.src)
+    // Asks the host for a newer version, as a browser does by itself, and says what became of it.
+    const update = (page: Page) =>
+      page.evaluate(async () => {
+        const registration = (await navigator.serviceWorker.getRegistration())!
+        const outcome = new Promise<string>((resolve) => {
+          registration.addEventListener('updatefound', () => {
+            const worker = registration.installing!
+            const settled = () =>
+              ['installed', 'redundant'].includes(worker.state) && resolve(worker.state)
+            worker.addEventListener('statechange', settled)
+            settled()
+          })
+          setTimeout(() => resolve('nothing newer'), 8000)
+        })
+        await registration.update()
+        return outcome
+      })
+    const first = await launch()
+    const before = await running(first.page)
+
+    // The host has the new worker and the new files, but still hands out the page of the release
+    // before, as from a cache that has not expired. That release's own files are already gone.
+    site.from = (path) =>
+      path === '/' ? installed : existsSync(join(next, path)) ? next : undefined
+    assert.equal(await update(first.page), 'redundant')
+    await first.page.reload()
+    await first.page.getByRole('heading', { name: 'Connect this phone' }).waitFor()
+    assert.equal(await running(first.page), before)
+    await first.context.close()
+    const second = await launch()
+    assert.equal(await running(second.page), before)
+    assert.deepEqual(second.problems, [])
+
+    // The whole release is there. It is fetched while the installed one keeps running.
+    site.from = () => next
+    assert.equal(await update(second.page), 'installed')
+    assert.equal(await running(second.page), before)
+    await second.context.close()
+    const third = await launch()
+    assert.notEqual(await running(third.page), before)
+    assert.deepEqual(third.problems, [])
+  }
+)
+
+test('the publishing build refuses an origin that the app would have to share', async (t) => {
+  const dir = scratch()
+  t.after(() => sweep(dir))
+  const out = join(dir, 'out')
+  const publish = (origin: string | null) => {
+    writeFileSync(join(dir, 'site.json'), JSON.stringify({ origin }))
+    return spawnSync(
+      process.execPath,
+      [join(process.env.NODIA_ROOT!, 'apps/mobile/pages.mjs'), out, join(dir, 'site.json')],
+      { encoding: 'utf8' }
+    )
+  }
+  // Not chosen yet, a shared github.io origin, and a folder of somebody else's origin.
+  for (const origin of [null, 'https://swaplabs.github.io', 'https://example.com/nodia']) {
+    assert.equal(publish(origin).status, 1)
+    assert.equal(existsSync(out), false)
+  }
+  const built = publish('https://nodia.example.com')
+  assert.equal(built.status, 0, built.stderr)
+  const read = (name: string) => readFileSync(join(out, name), 'utf8')
+  assert.equal(read('CNAME'), 'nodia.example.com\n')
+  assert.equal(read('.nojekyll'), '')
+  assert.equal(read('404.html'), read('index.html'))
+  assert.deepEqual(JSON.parse(read('config.json')), { relay: null })
+  assert.ok(read('_headers').includes("frame-ancestors 'none'"))
 })
