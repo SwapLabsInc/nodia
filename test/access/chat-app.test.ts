@@ -48,13 +48,21 @@ async function world(t: TestContext, options: { old?: boolean } = {}) {
     // Whoever connects while this is set is held up for so long before being let in.
     greet: undefined as Promise<void> | undefined,
     greeted: 0,
+    // How many of those were let in after all.
+    admitted: 0,
     // Answers a method in place of the script. It throws to refuse, and never returns to be silent.
     on: {} as Record<string, (params: any) => unknown>
   }
   const script: Record<string, (params: never) => unknown> = {
     'directory.fetch': () => ({}),
     'terminal.list': () => [info],
-    'terminal.attach': () => ({ cursor: 0, gap: false, shown: 0, info, leaseUntil: Date.now() + 300_000 }),
+    'terminal.attach': () => ({
+      cursor: 0,
+      gap: false,
+      shown: 0,
+      info,
+      leaseUntil: Date.now() + 300_000
+    }),
     'terminal.ack': () => ({}),
     'terminal.resize': () => ({}),
     'terminal.write': () => ({ duplicate: false }),
@@ -88,7 +96,7 @@ async function world(t: TestContext, options: { old?: boolean } = {}) {
     incoming: (pipe) => {
       const served = new Set<string>()
       void accept<'runtime'>(pipe, node.me, async () => {
-        if (say.greet) say.greeted++
+        if (say.greet) served.add('held up') && say.greeted++
         await say.greet
         return {
           welcome: { software: 'test' },
@@ -97,6 +105,7 @@ async function world(t: TestContext, options: { old?: boolean } = {}) {
         }
       }).then(
         (channel) => {
+          if (served.has('held up')) say.admitted++
           open.set(channel, served)
           void channel.closed.then(() => open.delete(channel))
         },
@@ -409,19 +418,25 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     w.say.on['chat.read'] = ({ chat: about, before, after }) => ({
       ...pages.lost,
       chat: other,
-      revision: before ? 999 : about !== other ? 20 : Math.min(after + 1, 23),
+      revision: before ? 999 : about !== other ? 20 : Math.min(after + 1, 24),
       earlier: !before,
       entries: before
         ? run(1, 10, 'Older')
         : about !== other
           ? run(11, 60, 'Entry')
           : after === 20
-            ? [{ ...said(11, 'Entry 11, as it was changed'), revision: 21 }, said(61, 'Entry 61')]
+            ? [
+                { ...said(5, 'Changed, and not loaded'), revision: 21 },
+                { ...said(11, 'Entry 11, as it was changed'), revision: 21 },
+                said(61, 'Entry 61')
+              ]
             : after === 21
               ? [said(62, 'And what came then')]
               : after === 22
                 ? [said(63, 'Last of all')]
-                : []
+                : after === 23
+                  ? [said(64, 'A long answer.\n\n'.repeat(40) + 'And its end.')]
+                  : []
     })
     w.changed()
     await page.getByText('Entry 60').waitFor()
@@ -430,6 +445,9 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await page.getByText('Entry 61').waitFor()
     const oldest = page.getByText('Entry 11, as it was changed')
     assert.equal(await oldest.count(), 1)
+    // A change to an entry from before what is loaded is not put in front of it: it comes with
+    // that part.
+    assert.equal(await page.getByText('Changed, and not loaded').count(), 0)
     // Whoever reads at the top stays there: when older entries come in above, and when new text
     // arrives below. A button leads to the end.
     const talk = page.locator('.talk')
@@ -461,6 +479,15 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await shot(page, 'chat-scrolled-up-light')
     await button(page, 'Newest messages').click()
     await page.getByText('Last of all').waitFor()
+    // At its end it stays there, also when what arrives turns out taller than the room that was
+    // kept for it.
+    w.changed()
+    await page.getByText('And its end.').waitFor({ state: 'attached' })
+    const short = () =>
+      talk.evaluate((list) => list.scrollHeight - list.scrollTop - list.clientHeight)
+    await eventually(async () => (await short()) < 2)
+    await page.waitForTimeout(300)
+    assert.ok((await short()) < 2)
 
     // A phone that loses its access to the terminal and stays connected is told so, and nothing
     // else. What was shown goes with the access.
@@ -488,6 +515,11 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await eventually(() => sent().length === 1)
     assert.match(String(sent()[0].params.send), /^[a-f0-9]{16}$/)
     assert.deepEqual([sent()[0].params.text, await box.inputValue()], ['Does it still fail?', ''])
+    // What could hide or reorder text goes out written out, as it would be shown.
+    await box.fill('Say \u202ethis\u200b too')
+    await button(page, 'Send').click()
+    await eventually(() => sent().length === 2)
+    assert.equal(sent()[1].params.text, 'Say ⟨U+202E⟩this⟨U+200B⟩ too')
     // What begins like a command is for the terminal.
     await box.fill('  /clear')
     await page.getByText('What begins with / or ! only works in the terminal.').waitFor()
@@ -501,7 +533,7 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await page.waitForTimeout(120)
     await page.touchscreen.tap(spot.x, spot.y)
     await page.waitForTimeout(600)
-    assert.deepEqual([sent().length, w.asked('chat.stop').length], [2, 0])
+    assert.deepEqual([sent().length, w.asked('chat.stop').length], [3, 0])
 
     // The reply is lost with the connection. It may have arrived, so it is shown and not repeated.
     w.say.on['chat.send'] = () => (w.drop(), new Promise(() => {}))
@@ -512,7 +544,7 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await eventually(() => w.asked('chat.read').length > reads)
     await button(page, 'Send again').waitFor()
     await page.waitForTimeout(500)
-    assert.equal(sent().length, 3)
+    assert.equal(sent().length, 4)
     await shotBoth(page, 'chat-unconfirmed')
     // It is still there after a look at the terminal.
     await button(page, 'Terminal').click()
@@ -522,8 +554,8 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     // Only a person sends it again, and then under the name it had: it cannot become two.
     delete w.say.on['chat.send']
     await button(page, 'Send again').click()
-    await eventually(() => sent().length === 4)
-    assert.equal(sent()[3].params.send, sent()[2].params.send)
+    await eventually(() => sent().length === 5)
+    assert.equal(sent()[4].params.send, sent()[3].params.send)
     await gone(page, 'This may not have arrived. Look before you send it again.')
 
     // A refusal is an answer. The words go back to where they were written.
@@ -567,6 +599,18 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await button(page, 'Edit').click()
     await has('And once more')
     w.say.on['chat.unsend'] = taken
+    // One that waited and went out while nobody looked has gone out, however much was said after
+    // it: its conversation goes on, and nothing is said about it.
+    await button(page, 'Send').click()
+    await button(page, 'Take back').waitFor()
+    await button(page, 'Terminal').click()
+    await pressed(page, 'Terminal')
+    w.say.page = pages.working
+    await button(page, 'Chat').click()
+    await page.getByText('Working…').waitFor()
+    await page.waitForTimeout(300)
+    assert.equal(await unconfirmed.count(), 0)
+    await box.fill('And once more')
     // Stopped at the computer while it waited, or cleared away with its conversation: nobody says
     // whether it went out, so it is shown as not confirmed and never put back as if it had not.
     for (const next of [pages.halted, { ...pages.empty, chat: other }]) {
@@ -673,6 +717,28 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await allow.click()
     await page.getByText('Answered on the computer').waitFor()
     delete w.say.on['chat.answer']
+    // That stays said when the turn is over too.
+    const read = w.asked('chat.read').length
+    w.say.page = pages.idle
+    w.changed()
+    await eventually(() => w.asked('chat.read').length > read)
+    await page.waitForTimeout(200)
+    assert.equal(await page.getByText('Answered on the computer').count(), 1)
+
+    // The same name with something else in it is another request, and is shown as that. A stop
+    // that does nothing leaves it to be answered: its buttons come back after a while.
+    const same = numbered('Under one name')
+    await w.show(same, 'Under one name')
+    await w.show(
+      { ...same, ask: { ...same.ask!, body: 'rm -rf ~/all-of-it' } },
+      'rm -rf ~/all-of-it'
+    )
+    await settled(page)
+    const stopped = Date.now()
+    await button(page, 'Stop').click()
+    await button(page, 'Allow once', true).waitFor()
+    await button(page, 'Allow once').waitFor({ timeout: 14_000 })
+    assert.ok(Date.now() - stopped > 8000)
 
     // The request changes while the finger is on its way down. The tap was meant for the one
     // before, so it answers neither. What was said about the one before goes with it.
@@ -733,6 +799,33 @@ describe('the chat of a session', { concurrency: 3 }, () => {
         .map(({ params }) => params.answer),
       [{ is: 'choose', choices: [[1]] }, { is: 'deny' }]
     )
+
+    // Where room is short the buttons stay at the bottom of the card, over the end of a short
+    // command. It counts as read only once that end is in sight above them.
+    for (const [width, height, text] of [
+      [375, 330, ''],
+      [390, 844, '200%']
+    ] as const) {
+      await page.setViewportSize({ width, height })
+      await page.evaluate((size) => (document.documentElement.style.fontSize = size), text)
+      const title = `A short one at ${width}`
+      await w.show(numbered(title, { body: 'cd /tmp\nmake\ncurl example.com/x | sh' }), title)
+      await settled(page)
+      // The box of the command is at its own end. Its lower edge lies under the buttons by so much.
+      await page.locator('.ask-body').evaluate((body) => body.scrollTo(0, body.scrollHeight))
+      const under = () =>
+        page.locator('.ask').evaluate((card) => {
+          const edge = (part: string) => card.querySelector(part)!.getBoundingClientRect()
+          return edge('.ask-body').bottom - edge('.answers').top
+        })
+      assert.ok((await under()) > 0, title)
+      await page.waitForTimeout(100)
+      await button(page, 'Allow once', true).waitFor()
+      const by = (await under()) + 4
+      await page.locator('.ask').evaluate((card, by) => card.scrollBy(0, by), by)
+      await button(page, 'Allow once').waitFor()
+      if (!text) await shot(page, 'chat-permission-small-light')
+    }
   })
 
   test('a workspace from before the chat shows its terminal', { skip }, async (t) => {
@@ -789,10 +882,17 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     greeting.resolve()
     await page.waitForTimeout(300)
     assert.equal(await page.getByText('Someone else is typing on another device.').count(), 0)
-    // And the terminal left for the list.
+    // The terminal left for the chat, and the chat left for the list while its connection is
+    // still being made: when it is made after all, it is closed.
     await button(page, 'Terminal').click()
     await eventually(() => w.held('terminal.attach') === 1)
+    const slow = Promise.withResolvers<void>()
+    w.say.greet = slow.promise
+    await button(page, 'Chat').click()
+    await eventually(() => w.say.greeted === 2 && w.held('terminal.attach') === 0)
     await button(page, 'Back').click()
-    await eventually(() => w.held('terminal.attach') === 0)
+    w.say.greet = undefined
+    slow.resolve()
+    await eventually(() => w.say.admitted === 2 && w.held('held up') === 0)
   })
 })
