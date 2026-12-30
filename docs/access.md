@@ -171,6 +171,37 @@ digits are the check. A phone that was removed pairs again with new keys.
 Only a workspace that has proven a key from the signed list can tell a phone that it was removed. Any
 other refusal is shown as a hint, so that a stranger at an address cannot lock a phone out.
 
+## Chat
+
+A phone can show a running Claude session as a conversation. It is the session that the terminal shows,
+not a second one: nothing is typed into the terminal and no transcript is read.
+
+- `nodia agent claude` and a start from the phone load a small extension into Claude Code for that
+  session, with `--plugin-dir`. It reports what is said and done to the process that holds the terminal,
+  and passes on messages and answers from a phone. Nothing is installed or written into Claude's settings.
+- It needs Claude Code 2.1.339 or newer, extensions switched on and a trusted folder. Otherwise the
+  terminal works as before and the phone says why there is no chat. A session that began before this
+  version has none until it is started again. Codex has none yet.
+- **Kept in memory only,** by the process that holds the terminal: the last 400 entries, about 1 MB of
+  text and 1 MB of what tools were given and said. It is gone an hour after the program ended. Nothing of
+  it is written to a disk, here or on the phone. Clearing, resuming, branching or rewinding in the
+  terminal begins another conversation.
+- **Permission.** Reading, sending and answering need the permission to open the workspace, and every
+  call is judged again. A phone that may only look sees no conversation.
+- **Requests.** A phone may answer a permission, a plan or a question once, with what was shown. It
+  allows once and never adds a rule. The computer shows the same request and the first answer counts. A
+  request that is too long to show whole, one of a helper agent, and one that nobody answered within ten
+  minutes are left to the computer. Characters that could hide or reorder text are written out, as
+  `⟨U+202E⟩`.
+- **Messages** are plain text and may not begin with `/` or `!`. One waits in the workspace while the
+  agent works. It is withdrawn when its phone is revoked or stops the agent. One that the agent did not
+  confirm within ten seconds may have arrived, and is never repeated by itself. After somebody stops the
+  agent at the computer it takes nothing from a phone until somebody types there.
+- **The agent view.** When Claude's own list of agents puts another session on the screen, the chat stops
+  following and can only be read, until somebody types into the first session again.
+- Not shown: thinking, slash commands, and the conversation of a helper agent.
+- It takes about 80 MB of memory for each Claude session.
+
 ## Lifecycle
 
 The authority owns one lease per generation, with an epoch that fences every writer. It records an

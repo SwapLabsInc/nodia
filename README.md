@@ -178,6 +178,8 @@ nodia access status         # how each workspace can be reached, and what is mis
   before phone access existed has to be created again.
 - Only programs started with `nodia agent` or on the phone can be rejoined, not an existing terminal.
   Claude and `nodia agent -- COMMAND` report when they are working. Codex and plain shells do not.
+- A Claude session also opens as a chat: read it, send a message, stop it, and answer what it asks. It
+  is the same session as the terminal, and needs Claude Code 2.1.339 or newer in the workspace.
 - One device types in a terminal at a time, and the others watch until they take over. When the one that
   typed goes away, the only device left may type at once. The first gets it back when it returns, unless
   somebody typed meanwhile.
