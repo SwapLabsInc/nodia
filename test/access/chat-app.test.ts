@@ -826,6 +826,28 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       await button(page, 'Allow once').waitFor()
       if (!text) await shot(page, 'chat-permission-small-light')
     }
+    // Where the buttons are higher than the card itself they come after the command, so that it can
+    // be read and allowed at all.
+    const long = { body: 'cd /tmp\nmake\ncurl example.com/x | sh' }
+    await page.setViewportSize({ width: 844, height: 390 })
+    await page.evaluate(() => (document.documentElement.style.fontSize = '200%'))
+    await w.show(numbered('Lying down', long), 'Lying down')
+    await settled(page)
+    await button(page, 'Allow once', true).waitFor()
+    await page.locator('.ask').evaluate((card) => card.scrollBy(0, card.scrollHeight))
+    await page.locator('.ask-body').evaluate((body) => body.scrollTo(0, body.scrollHeight))
+    await eventually(async () => {
+      await page.locator('.ask-body').evaluate((body) => body.scrollIntoView({ block: 'end' }))
+      return (await button(page, 'Allow once').count()) === 1
+    })
+    // One that arrives while the keyboard opens is judged by the room there is afterwards.
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''))
+    await page.setViewportSize({ width: 375, height: 667 })
+    await w.show(numbered('While typing', long), 'While typing')
+    await page.setViewportSize({ width: 375, height: 330 })
+    await settled(page)
+    await page.waitForTimeout(150)
+    await button(page, 'Allow once', true).waitFor()
   })
 
   test('a workspace from before the chat shows its terminal', { skip }, async (t) => {

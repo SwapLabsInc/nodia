@@ -160,9 +160,9 @@ export class ChatSession {
     if (!over) [this.chat, this.revision] = [page.chat, page.revision]
     this.merge(page.entries, false)
     const before = this.page
-    // What was said about the turn before says nothing about this one, except that an answer
-    // came too late.
-    if (before && before.turn !== page.turn && this.note !== late) this.note = ''
+    // What was said about the turn before says nothing about this one. That an answer came too late
+    // stays until the next turn begins.
+    if (before && before.turn !== page.turn && (this.note !== late || page.turn)) this.note = ''
     const was = before?.ask
     // The same request stays the same object, so that whoever shows it can tell when it is another.
     if (was && JSON.stringify(was) === JSON.stringify(page.ask)) page.ask = was

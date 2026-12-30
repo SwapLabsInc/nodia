@@ -95,12 +95,16 @@ export function card(ask: Ask, around: Around) {
   const seen = () => {
     if (!body) return true
     const [box, card] = [body.getBoundingClientRect(), element.getBoundingClientRect()]
-    const floor = answers?.getBoundingClientRect().top ?? card.bottom
+    const floor = Math.min(card.bottom, answers?.getBoundingClientRect().top ?? card.bottom)
     const inside = body.scrollTop + body.clientHeight >= body.scrollHeight - 4
     return box.height > 0 && inside && box.bottom > card.top && box.bottom <= floor + 1
   }
   const sync = () => {
-    if (!covered && seen()) read = true
+    // Where the buttons leave no room beside them, they come after the request, not over it.
+    answers?.classList.toggle('after', element.clientHeight < answers.clientHeight + 16)
+    // Not in the first moment: the keyboard may be opening, or the phone be turned, and what is in
+    // sight at the first drawing is not what a person gets to see.
+    if (settled && !covered && seen()) read = true
     more.hidden = read
     if (!settled) return
     const off = !around.open() || around.answered()
