@@ -824,6 +824,30 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     assert.equal(jumped.state, 'RUNNING')
   },
 
+  // A laptop that wakes for a moment every half hour must not carry an idle VM through the night.
+  async naps(w) {
+    const [quiet, worker, extended] = [1, 2, 3].map(w.machine)
+    await w.power({ method: 'power.set', awayMs: 12 * hour })
+    await w.tick()
+    const { deadline, updates } = quiet
+    w.pass(5 * hour)
+    let last = await w.tick()
+    assert.equal(row(last, quiet).deadline, Date.now() + 2 * minute)
+    assert.equal(row(last, quiet).warning, 'limit')
+    // It moves nothing at the provider, so there is nothing that could fail and be tried for ever.
+    assert.deepEqual([quiet.updates, quiet.deadline], [updates, deadline])
+    // The warning offers more time, and that counts from now.
+    last = await w.act('extend', extended, row(last, extended).limitAt)
+    assert.equal(row(last, extended).limitAt, Date.now() + 4 * hour)
+    w.pass(30 * minute)
+    last = await w.tick(worker)
+    assert.equal(row(last, quiet).state, 'PAUSED')
+    assert.equal(row(last, worker).deadline, Date.now() + idle)
+    // Work earns a new lease, and with it the next grace.
+    w.pass(2 * hour)
+    assert.equal(row(await w.tick(), worker).deadline, Date.now() + 2 * minute)
+  },
+
   async returned(w) {
     const m = w.machine(1)
     await w.tick()
@@ -832,7 +856,8 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     await w.power({ method: 'power.set', awayMs: 8 * hour })
     await w.tick()
     w.pass(5 * hour)
-    assert.equal(m.state, 'RUNNING')
+    // The heartbeat that comes first gives it two minutes and takes nothing from the person.
+    assert.equal(row(await w.tick(), m).deadline, Date.now() + 2 * minute)
     const result = await w.act('reconnect', m)
     assert.deepEqual(result.failures, [])
     assert.equal(row(result, m).state, 'RUNNING')
@@ -892,6 +917,7 @@ const titles = {
   paused: 'a hub that never answers for a paused machine costs nothing',
   gaveup: 'a look that a tick gave up on does not pause the machine afterwards',
   closed: 'a look that outlives its tick asks the provider nothing more',
+  naps: 'a computer that wakes again and again spares an idle VM once, and moves nothing',
   returned: 'a person who reconnects to a VM that ran past its window starts a new one'
 }
 for (const [name, title] of Object.entries(titles))

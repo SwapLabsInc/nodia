@@ -13,7 +13,7 @@ export const windowMs = 4 * 60 * 60_000
 export const policy = { idleMs, windowMs, warningMs: 120_000, heartbeatMs: 30_000 }
 // A lease that ran out longer ago than `missedMs` was watched by nobody: this computer slept or was
 // off. Its chats need a moment to reconnect and say that they are at work.
-export const back = { missedMs: 3 * 60_000, graceMs: 2 * 60_000 }
+export const back = { missedMs: 90_000, graceMs: 2 * 60_000 }
 export const defaultSize = 'medium'
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 // `label` and `summary` are what a client shows for a size, so that it need not know the parts.
@@ -38,7 +38,20 @@ export function hourly(cpu: number, memoryGb: number, diskGb: number) {
   return 60 * (cpu * 0.00084 + memoryGb * 0.00027 + Math.max(0, diskGb - 5) * 0.0000018)
 }
 
-export type Lease = { boxId: string; sandboxId: string; limitAt: number; idleAt: number }
+// `graceUntil` is written when a lease ran out unwatched. It moves no deadline, and only activity,
+// which earns a new lease, removes it: a VM at which nobody is at work gets one grace, not many.
+export type Lease = {
+  boxId: string
+  sandboxId: string
+  limitAt: number
+  idleAt: number
+  graceUntil?: number
+}
+// When a lease ends. A grace further away than its own length can only come from a clock that jumped.
+export function endOf({ limitAt, idleAt, graceUntil = 0 }: Lease, now = Date.now()) {
+  const end = Math.min(limitAt, idleAt)
+  return graceUntil - now <= back.graceMs ? Math.max(end, graceUntil) : end
+}
 
 export function readLease(dir: string, boxId: string, sandboxId: string): Lease | undefined {
   const data = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
@@ -47,7 +60,10 @@ export function readLease(dir: string, boxId: string, sandboxId: string): Lease 
   if (data.limitAt === undefined && data.idleAt === undefined) return
   if (!Number.isSafeInteger(data.limitAt) || !Number.isSafeInteger(data.idleAt))
     throw new Error('Invalid saved deadlines')
-  return { boxId, sandboxId, limitAt: data.limitAt, idleAt: data.idleAt }
+  const { limitAt, idleAt, graceUntil } = data
+  if (graceUntil !== undefined && !Number.isSafeInteger(graceUntil))
+    throw new Error('Invalid saved deadlines')
+  return { boxId, sandboxId, limitAt, idleAt, graceUntil }
 }
 
 export function saveState(dir: string, data: object) {
@@ -186,7 +202,7 @@ export async function arm(
   if (reason === 'resume' && now >= limitAt) limitAt = now + windowMs
   // Only live activity can carry work past the unattended limit, one idle interval at a time.
   if (reason === 'active') limitAt = Math.max(limitAt, earned)
-  if (reason === 'extend') limitAt += windowMs
+  if (reason === 'extend') limitAt = Math.max(limitAt, now) + windowMs
   if (now >= limitAt)
     throw new Error('Runtime limit reached. Pause and resume to start another session.')
   const next: Lease = {

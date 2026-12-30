@@ -16,13 +16,13 @@ import {
   arm,
   back,
   bound,
+  endOf,
   exclusive,
   hourly,
   policy,
   readLabel,
   readLease,
-  saveState,
-  type Lease
+  saveState
 } from './policy'
 import { awayFor } from './power'
 import { reconcile, localRecords, type Candidate } from './recovery'
@@ -192,10 +192,9 @@ async function updateLease(
         ? undefined
         : 'refresh'
   let since: number | undefined
-  let spared: Lease | undefined
   if (previous && !reason) {
     const now = Date.now()
-    const until = Math.min(previous.limitAt, previous.idleAt)
+    const until = endOf(previous, now)
     const expired = until <= now
     // Ask the machine only near its deadline. After this computer was away that deadline can be
     // long past while an agent or somebody on a phone is still at work there.
@@ -203,7 +202,7 @@ async function updateLease(
       // A build defers the idle deadline and never the limit. Both questions are put at once. A
       // build that cannot be asked about is reported while there is time to ask again, and after
       // that it defers nothing.
-      const idle = previous.limitAt !== until && previous.limitAt > now
+      const idle = previous.limitAt > until && previous.limitAt > now
       const [seen, built] = await Promise.all([
         seenAt(session, dir, vm),
         idle && building(session).catch((error: unknown) => !expired && (error ?? new Error()))
@@ -213,11 +212,12 @@ async function updateLease(
         since = seen
       } else if (built === true) reason = 'refresh'
       else if (built) throw built
-      else if (now - until > back.missedMs) {
-        // Both, or the limit would end at once what the idle deadline has just spared.
-        const soon = now + back.graceMs
-        spared = { ...previous, idleAt: soon, limitAt: Math.max(previous.limitAt, soon) }
-      } else if (expired) {
+      else if (!previous.graceUntil && now - until > back.missedMs) {
+        // The provider's own deadline stays as it is, so nothing here can fail and come again.
+        saveState(dir, { ...previous, graceUntil: now + back.graceMs })
+        return
+      } else if (!expired && previous.graceUntil) return
+      else if (expired) {
         // A look that took so long that it was given up on has asked a provider too slow to be
         // believed: a question that got lost on the way is not a machine with nobody at work.
         // The next look decides, with its own time.
@@ -252,10 +252,7 @@ async function updateLease(
       unreadable = error
     }
   if (reason) saveState(dir, await arm(session, box, away, previous, reason, since))
-  else {
-    await bound(session, spared ?? previous!, away)
-    if (spared) saveState(dir, spared)
-  }
+  else await bound(session, previous!, away)
   vm.timeoutAt = session.timeoutAt.getTime()
   return unreadable
 }
@@ -435,7 +432,7 @@ function describe(vm: Candidate) {
   const memoryGb = memoryMb / 1024
   const deadline =
     vm.state === 'RUNNING'
-      ? Math.min(vm.timeoutAt ?? Infinity, lease?.idleAt ?? Infinity, lease?.limitAt ?? Infinity)
+      ? Math.min(vm.timeoutAt ?? Infinity, lease ? endOf(lease) : Infinity)
       : undefined
   return {
     ...(managed(vm)
