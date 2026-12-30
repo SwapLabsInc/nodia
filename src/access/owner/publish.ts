@@ -1002,16 +1002,15 @@ export async function forgetEverything(
   return locked(
     'sync',
     async () => {
+      try {
+        read()
+      } catch {
+        // Records that cannot be read are what a reset is for, and name nothing to take away.
+        await erase()
+        return []
+      }
       for (let round = 0; ; round++) {
-        let ended: string[]
-        try {
-          ended = await disown()
-        } catch {
-          // Records that cannot be read are what a reset is for, and name nothing to take away.
-          await erase()
-          return []
-        }
-        for (const invitation of ended) await end(invitation).catch(() => {})
+        for (const invitation of await disown()) await end(invitation).catch(() => {})
         const waiting = setTimeout(() => say('Waiting for a pairing that is being set up.'), 2000)
         const free = await idle().finally(() => clearTimeout(waiting))
         if (!free || round === 3)
