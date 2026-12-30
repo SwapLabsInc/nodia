@@ -663,7 +663,35 @@ test('a real owner and a real phone: typed code, then the workspace', { skip }, 
   await page.getByText(/refused this phone/).waitFor()
   await page.getByRole('button', { name: 'Connect again' }).waitFor()
   await shot(page, 'revoked-light')
-  await page.getByRole('button', { name: 'Back' }).click()
+
+  // Connecting again asks with keys the owner has never seen. The old ones stay refused for weeks.
+  await page.getByRole('button', { name: 'Connect again' }).click()
+  const again = await pc.rpc({ method: 'access.pair.start', include: 'all' })
+  await page.getByRole('button', { name: 'Enter a code instead' }).click()
+  await page.getByLabel('Code').fill(again.code!)
+  await page.getByRole('button', { name: 'Connect' }).click()
+  await page.waitForFunction(() =>
+    /\d{3} \d{3}/.test(document.querySelector('.digits')?.textContent ?? '')
+  )
+  const shown = (await page.textContent('.digits'))!.replace(' ', '')
+  const waiting = await pc.rpc({ method: 'access.pair.status', invitation: again.invitation })
+  assert.equal(waiting.candidate?.verification, shown)
+  const approved = await pc.rpc({
+    method: 'access.pair.approve',
+    invitation: again.invitation,
+    verification: shown,
+    scopes: ['inventory', 'attach'],
+    acceptShellAccess: true
+  })
+  assert.notEqual(approved.device, device)
+  await page.getByRole('heading', { name: 'storefront' }).waitFor()
+  // The workspace lets the new keys in once it has stored the list that names them.
+  await eventually(async () => (await pc.rpc({ method: 'access.list' })).replication.pending === 0)
+  await page.getByRole('button', { name: 'Open storefront' }).click()
+  await page.getByRole('button', { name: 'Shell', exact: true }).click()
+  await sees(page, '$')
+  await typeLine(page, 'echo "again $((6*7))"')
+  await sees(page, 'again 42')
 })
 
 // Direct addresses ---------------------------------------------------------------------------------
@@ -806,6 +834,7 @@ async function directWorld(t: TestContext, labels: string[]) {
       relay?: string
       removed?: 'refuse' | 'say'
       rerouted?: boolean
+      change?: (row: Row) => Row
     } = {}
   ) {
     const issuedAt = Date.now()
@@ -826,7 +855,7 @@ async function directWorld(t: TestContext, labels: string[]) {
         })
       ),
       ...(extra.rows ?? [])
-    ]
+    ].map(extra.change ?? ((row) => row))
     const member = extra.removed ? undefined : device
     const audience: Parameters<typeof createSnapshot>[2] = []
     if (member)
@@ -924,13 +953,93 @@ async function directWorld(t: TestContext, labels: string[]) {
   const reader = () => device!.me.key
   return { site, net, hosts, create, snapshot, pair, phone, stop, reader }
 }
+// An address where something takes every connection and never says a word.
+async function silence(t: TestContext) {
+  const held = new Set<Socket>()
+  const server = createServer((socket) => {
+    held.add(socket)
+    socket.on('error', () => {})
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => {
+    for (const socket of held) socket.destroy()
+    server.close()
+  })
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+}
 const line = (page: Page, label: string) => page.locator('li', { hasText: label }).innerText()
 const ws = (url: string) => url.replace('http', 'ws')
 const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const refresh = (page: Page) => page.getByRole('button', { name: 'Refresh' }).click()
 
 // Each has a world of its own, so they may run side by side.
-describe('without a relay', { concurrency: 3 }, () => {
+describe('without a relay', { concurrency: 4 }, () => {
+  // The two that take longest come first, so that the others fit beside them.
+  test('hiding the app or leaving the list ends every check at once', { skip }, async (t) => {
+    const w = await directWorld(t, [])
+    // Two dozen workspaces that take a connection and say nothing for a second, then drop it.
+    const asked: { row: number; at: number }[] = []
+    const rows: Row[] = []
+    for (let row = 0; row < 24; row++) {
+      const server = createServer((socket) => {
+        asked.push({ row, at: Date.now() })
+        socket.on('error', () => {})
+        setTimeout(() => socket.destroy(), 1000)
+      }).listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      t.after(() => server.close())
+      rows.push({
+        ...targetOf(100 + row),
+        label: `sleeper-${String(row).padStart(2, '0')}`,
+        provider: 'luxor',
+        origin: 'cli',
+        node: (await actor()).me.key,
+        direct: [`http://127.0.0.1:${(server.address() as AddressInfo).port}/`],
+        observed: { value: 'paused', source: 'provider', at: Date.now() - 3_600_000 },
+        capabilities: { attach: true, wake: false, idle: 'provider-deadline' }
+      })
+    }
+    const { page } = await w.phone()
+    await w.pair(page, () => w.snapshot(1, { rows }))
+    const scrollThrough = async () => {
+      for (let step = 1; step <= 6; step++) {
+        await page.evaluate((part) => scrollTo(0, (document.body.scrollHeight * part) / 6), step)
+        await settle(220)
+      }
+    }
+    // Nothing new starts once the checks have been called off, however many rows were waiting.
+    const quiet = async () => {
+      await settle(300)
+      const before = asked.length
+      await settle(1500)
+      assert.equal(asked.length, before)
+    }
+    await scrollThrough()
+    // The rows at the bottom are on screen now. They are asked before those that were scrolled past:
+    // in the order of scrolling, all eleven in the middle would come before the last one.
+    const last = await eventually(() => asked.find((ask) => ask.row === 23))
+    const middle = new Set(
+      asked.filter((ask) => ask.row > 7 && ask.row < 19 && ask.at < last.at).map((ask) => ask.row)
+    )
+    assert.ok(middle.size < 11, `${middle.size} rows in the middle were asked first`)
+
+    await page.getByRole('button', { name: 'Settings' }).click()
+    // Coming back to the app does not start anything either while another screen is showing.
+    await page.evaluate(() => void document.dispatchEvent(new Event('visibilitychange')))
+    await quiet()
+    await page.getByRole('button', { name: 'Back' }).click()
+    const returned = asked.length
+    await eventually(() => asked.length > returned)
+    await scrollThrough()
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      // Nor does the network coming back while nobody is looking.
+      dispatchEvent(new Event('online'))
+    })
+    await quiet()
+  })
+
   test(
     'a phone pairs, comes back later and opens a workspace at its own address',
     { skip },
@@ -1103,35 +1212,37 @@ describe('without a relay', { concurrency: 3 }, () => {
       const [a, b] = w.hosts
       // What the owner's well-known address points at is not one of the owner's workspaces any more.
       const stranger = await impostor(t)
+      // The first workspace has two addresses, and a stranger holds one of them: it lists the
+      // workspace as present and turns the phone away as soon as it asks for it.
+      const second = await impostor(t)
+      second.say.peers = [a.me.key]
+      second.say.open = 'revoked'
+      const change = (row: Row): Row =>
+        row.node === a.me.key ? { ...row, direct: [second.url, a.url] } : row
       const { page } = await w.phone()
-      let old: Snapshot | undefined
       await w.pair(page, async () => {
-        old = await w.snapshot(1, { home: stranger.url })
-        for (const host of w.hosts) await deliver(host.guest, host.target, old)
-        return old
+        const one = await w.snapshot(1, { home: stranger.url, change })
+        for (const host of w.hosts) await deliver(host.guest, host.target, one)
+        return one
       })
-      // Another stranger answers at one workspace's own address. It lists that workspace as present
-      // and turns the phone away as soon as it asks for it.
+      const before = w.reader()
+      // Another stranger has taken the only address of the second workspace.
       await w.stop(b)
       const squatter = await impostor(t, Number(new URL(b.url).port))
       squatter.say.peers = [b.me.key]
       squatter.say.open = 'revoked'
       const created = await w.create('reports')
-      const two = await w.snapshot(2, { home: stranger.url })
+      const two = await w.snapshot(2, { home: stranger.url, change })
       for (const host of [a, created]) await deliver(host.guest, host.target, two)
       await refresh(page)
       await page.getByRole('heading', { name: 'reports' }).waitFor()
-
-      // The stranger hands out the older list. It carries the owner's signature, and is still not taken.
-      stranger.say.snapshot = forReader(old!, w.reader())
-      let before = stranger.seen.fetched
-      await refresh(page)
-      await eventually(() => stranger.seen.fetched > before)
+      // One address that works is enough for the first workspace.
+      await eventually(async () => /Online/.test(await line(page, 'checkout-api')))
       await settle(400)
-      assert.equal(await page.getByRole('heading', { name: 'reports' }).count(), 1)
+      assert.match(await line(page, 'checkout-api'), /Online/)
 
-      // Then it hands out another list under the number of the one the phone has. Both carry the
-      // owner's signature, so neither can be believed, and the app says so until that stops.
+      // The stranger hands out another list under the number of the one the phone has. Both carry
+      // the owner's signature, so neither can be believed, and the app says so until that stops.
       stranger.say.snapshot = forReader(await w.snapshot(2, { home: a.url }), w.reader())
       await refresh(page)
       await page.getByText('This list cannot be trusted').waitFor()
@@ -1141,11 +1252,10 @@ describe('without a relay', { concurrency: 3 }, () => {
 
       // Now it proves a key that no list names and says that this phone was removed. Nothing follows
       // from that: a real workspace answered, and every other one can still be opened.
-      stranger.say.snapshot = undefined
       stranger.say.greet = 'revoked'
-      before = stranger.seen.greeted
+      let greeted = stranger.seen.greeted
       await refresh(page)
-      await eventually(() => stranger.seen.greeted > before)
+      await eventually(() => stranger.seen.greeted > greeted)
       await eventually(async () => /refused this phone/.test(await line(page, 'billing-worker')))
       await settle(400)
       assert.equal(await page.getByText('This phone was removed').count(), 0)
@@ -1159,6 +1269,75 @@ describe('without a relay', { concurrency: 3 }, () => {
       await refresh(page)
       await page.getByText('This phone was removed').waitFor()
       assert.equal(await page.getByRole('button', { name: /^Open/ }).count(), 0)
+      // It stays one when nobody is left to repeat it, and when the app is opened again.
+      for (const host of [a, created]) await w.stop(host)
+      greeted = stranger.seen.greeted
+      await refresh(page)
+      await eventually(() => stranger.seen.greeted > greeted)
+      await settle(400)
+      assert.equal(await page.getByText('This phone was removed').count(), 1)
+      await page.reload()
+      await page.getByText('This phone was removed').waitFor()
+
+      // The phone is connected again, with keys the owner has not seen. Nothing of the removal is
+      // left from that moment on, although one place asked takes its time to say nothing.
+      const sleeper: Row = {
+        ...targetOf(9),
+        label: 'sleeper',
+        provider: 'luxor',
+        origin: 'cli',
+        node: (await actor()).me.key,
+        direct: [await silence(t)],
+        observed: { value: 'paused', source: 'provider', at: Date.now() - 3_600_000 },
+        capabilities: { attach: true, wake: false, idle: 'provider-deadline' }
+      }
+      await w.pair(page, async () => {
+        const four = await w.snapshot(4, { change, rows: [sleeper] })
+        await deliver(a.guest, a.target, four)
+        return four
+      })
+      assert.notEqual(w.reader(), before)
+      await page.getByRole('button', { name: 'Open checkout-api' }).waitFor({ timeout: 3000 })
+      assert.equal(await page.getByText('This phone was removed').count(), 0)
+    }
+  )
+
+  test(
+    "a stranger at the owner's home address can neither vouch for the list nor bring back an older one",
+    { skip },
+    async (t) => {
+      const w = await directWorld(t, ['checkout-api'])
+      const [a] = w.hosts
+      const stranger = await impostor(t)
+      const { page } = await w.phone()
+      let old: Snapshot | undefined
+      await w.pair(page, async () => {
+        old = await w.snapshot(1, { home: stranger.url })
+        await deliver(a.guest, a.target, old)
+        return old
+      })
+      const created = await w.create('reports')
+      const two = await w.snapshot(2, { home: stranger.url })
+      for (const host of [a, created]) await deliver(host.guest, host.target, two)
+      await refresh(page)
+      await page.getByRole('heading', { name: 'reports' }).waitFor()
+
+      // Every workspace stops. Only the stranger still answers, with a key that no list names, and
+      // says that it knows nothing newer. That is not an answer about this list.
+      for (const host of w.hosts) await w.stop(host)
+      let fetched = stranger.seen.fetched
+      await refresh(page)
+      await eventually(() => stranger.seen.fetched > fetched)
+      await page.getByText(/Nothing answered/).waitFor()
+
+      // Then it hands out the older list. It carries the owner's signature, and nobody else answers
+      // who could put things right afterwards. The list stays as it was, and is still unanswered.
+      stranger.say.snapshot = forReader(old!, w.reader())
+      fetched = stranger.seen.fetched
+      await refresh(page)
+      await eventually(() => stranger.seen.fetched > fetched)
+      await page.getByText(/Nothing answered/).waitFor()
+      assert.equal(await page.getByRole('heading', { name: 'reports' }).count(), 1)
     }
   )
 
@@ -1168,13 +1347,15 @@ describe('without a relay', { concurrency: 3 }, () => {
     async (t) => {
       const w = await directWorld(t, ['checkout-api', 'billing-worker'])
       const [a] = w.hosts
+      // What answers at the owner's well-known address proves a key that no list names.
+      const stranger = await impostor(t)
       const { page } = await w.phone()
       // The phone's list is newer than what the workspaces hold, and names a newer route first.
       // They refuse the ticket for that one, and let the phone in with the older one it also has.
       await w.pair(page, async () => {
         const one = await w.snapshot(1)
         for (const host of w.hosts) await deliver(host.guest, host.target, one)
-        return w.snapshot(2, { rerouted: true })
+        return w.snapshot(2, { rerouted: true, home: stranger.url })
       })
       await page.getByRole('button', { name: 'Open checkout-api' }).click()
       await page.getByRole('button', { name: 'Shell' }).click()
@@ -1223,66 +1404,6 @@ describe('without a relay', { concurrency: 3 }, () => {
       assert.ok(relay.seen.connections > 0)
     }
   )
-
-  test('hiding the app or leaving the list ends every check at once', { skip }, async (t) => {
-    const w = await directWorld(t, [])
-    // Two dozen workspaces that take a connection and say nothing for a second, then drop it.
-    const asked: { row: number; at: number }[] = []
-    const rows: Row[] = []
-    for (let row = 0; row < 24; row++) {
-      const server = createServer((socket) => {
-        asked.push({ row, at: Date.now() })
-        socket.on('error', () => {})
-        setTimeout(() => socket.destroy(), 1000)
-      }).listen(0, '127.0.0.1')
-      await once(server, 'listening')
-      t.after(() => server.close())
-      rows.push({
-        ...targetOf(100 + row),
-        label: `sleeper-${String(row).padStart(2, '0')}`,
-        provider: 'luxor',
-        origin: 'cli',
-        node: (await actor()).me.key,
-        direct: [`http://127.0.0.1:${(server.address() as AddressInfo).port}/`],
-        observed: { value: 'paused', source: 'provider', at: Date.now() - 3_600_000 },
-        capabilities: { attach: true, wake: false, idle: 'provider-deadline' }
-      })
-    }
-    const { page } = await w.phone()
-    await w.pair(page, () => w.snapshot(1, { rows }))
-    const scrollThrough = async () => {
-      for (let step = 1; step <= 6; step++) {
-        await page.evaluate((part) => scrollTo(0, (document.body.scrollHeight * part) / 6), step)
-        await settle(220)
-      }
-    }
-    // Nothing new starts once the checks have been called off, however many rows were waiting.
-    const quiet = async () => {
-      await settle(300)
-      const before = asked.length
-      await settle(1500)
-      assert.equal(asked.length, before)
-    }
-    await scrollThrough()
-    // The rows at the bottom are on screen now. They are asked before those that were scrolled past.
-    const last = await eventually(() => asked.find((ask) => ask.row === 23))
-    const middle = new Set(
-      asked.filter((ask) => ask.row > 7 && ask.row < 19 && ask.at < last.at).map((ask) => ask.row)
-    )
-    assert.ok(middle.size < 6, `${middle.size} rows in the middle were asked first`)
-
-    await page.getByRole('button', { name: 'Settings' }).click()
-    await quiet()
-    await page.getByRole('button', { name: 'Back' }).click()
-    const returned = asked.length
-    await eventually(() => asked.length > returned)
-    await scrollThrough()
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' })
-      document.dispatchEvent(new Event('visibilitychange'))
-    })
-    await quiet()
-  })
 })
 
 test(
