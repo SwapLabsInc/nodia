@@ -1020,3 +1020,63 @@ test('reinstalling with another address, another name or none takes effect and e
   assert.equal((await status(node.guest, node.target)).running, true)
   process.kill(Number(pid), 0)
 })
+
+test('a phone that leaves or loses its access while a terminal is being opened gets none', async () => {
+  const { Session } = await import('../../src/access/runtime/session')
+  const [owner, phone] = [await actor(), await actor()]
+  const net = await network([])
+  const target = targetOf(1)
+  const saved = { owner: owner.me.key, network: net.id, target }
+  const signedFor = (scopes: ('inventory' | 'attach')[]) =>
+    net.snapshot(1, { devices: [{ ...phone, scopes }] })
+  const verified = async (scopes: ('inventory' | 'attach')[]) =>
+    verifySnapshot(await signedFor(scopes), net.owner.me.key, phone.me.key)
+  const replica = {
+    saved,
+    current: await verified(['inventory', 'attach']),
+    clock: { now: () => Date.now() },
+    retired: false
+  }
+  const terminal = { terminal: 'tm-0123456789abcdef', life: 'lf-0123456789abcdef' }
+  // The first host takes its time to answer the door.
+  const begin = async (meanwhile: (session: InstanceType<typeof Session>) => unknown) => {
+    const opening = Promise.withResolvers<unknown>()
+    const peer = { closed: 0, asked: [] as string[], close: () => void peer.closed++ }
+    const host = {
+      ...peer,
+      close: () => void peer.closed++,
+      ask: async ({ do: what }: { do: string }) => (peer.asked.push(what), { info: {} })
+    }
+    const session = new Session(
+      replica as never,
+      { open: () => opening.promise } as never,
+      phone.me.key,
+      () => {},
+      () => {}
+    )
+    const channel = { open: true, close: () => void (channel.open = false) }
+    session.channel = channel as never
+    const { handlers } = session.accept({
+      protocol: 1,
+      surface: 'runtime',
+      audience: owner.me.key
+    })
+    const attached = Promise.resolve(handlers['terminal.attach']!({ ...terminal, stream: 1 }))
+    attached.catch(() => {})
+    await meanwhile(session)
+    opening.resolve(host)
+    await assert.rejects(attached)
+    assert.deepEqual([peer.closed, peer.asked], [1, []])
+  }
+  // Its connection ends.
+  await begin((session) => {
+    session.channel!.close('closed')
+    session.detachAll()
+  })
+  // It may only see the list from now on, and stays connected.
+  await begin(async (session) => {
+    replica.current = await verified(['inventory'])
+    session.recheck()
+    assert.equal(session.channel!.open, true)
+  })
+})

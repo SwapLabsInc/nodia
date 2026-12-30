@@ -2898,6 +2898,58 @@ test('a terminal that this phone already types in gets its size with every conne
   assert.deepEqual([left, sent.length], [1, 2])
 })
 
+test('a long paste arrives whole, or stops where it was refused and says so', async () => {
+  const { TerminalSession } = await import('../../apps/mobile/src/session')
+  const info = {
+    terminal: 'tm-0123456789abcdef',
+    life: 'lf-0123456789abcdef',
+    writer: 'you',
+    state: 'running'
+  } as never
+  let refuseAt = Infinity
+  let serving = 0
+  let taken = ''
+  // As a workspace does it: more than 32 requests at once are refused.
+  const call = async (method: string, { data }: { data: string }) => {
+    if (method !== 'terminal.write') return { cursor: 0, gap: false, info }
+    if (serving >= 32 || taken.length >= refuseAt) throw new AccessFault('limit')
+    serving++
+    taken += Buffer.from(data, 'base64url').toString()
+    await new Promise((resolve) => setTimeout(resolve, 1))
+    serving--
+  }
+  let live = false
+  let uncertain = 0
+  const session = new TerminalSession(
+    {} as never,
+    info,
+    async () => ({ open: true, closed: new Promise(() => {}), close() {}, call }) as never,
+    {
+      output() {},
+      skipped() {},
+      info() {},
+      status: ({ kind }) => void (live = kind === 'live'),
+      uncertain: () => void uncertain++
+    }
+  )
+  void session.run()
+  await eventually(() => live)
+  const paste = Array.from({ length: 250_000 }, (_, i) => String(i)).join(' ')
+  assert.ok(paste.length > 40 * 32_768)
+  assert.ok(session.type(paste))
+  await eventually(() => taken.length >= paste.length)
+  assert.ok(taken === paste && uncertain === 0)
+
+  taken = ''
+  refuseAt = 10 * 32_768
+  session.type(paste)
+  await eventually(() => uncertain > 0)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  // Nothing behind the gap came through.
+  assert.equal(taken, paste.slice(0, taken.length))
+  session.close()
+})
+
 test('the publishing build refuses an origin that the app would have to share', async (t) => {
   const dir = scratch()
   t.after(() => sweep(dir))

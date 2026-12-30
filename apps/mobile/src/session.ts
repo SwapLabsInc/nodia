@@ -23,6 +23,7 @@ export class TerminalSession {
   info: TerminalInfo
   private channel?: Channel<'runtime'>
   private stream = 0
+  private outbox: { write: string; data: string }[] = []
   private unconfirmed = new Set<string>()
   private closed = false
   private wakeUp?: () => void
@@ -58,8 +59,9 @@ export class TerminalSession {
         refused = error instanceof Refused
       }
       this.channel = undefined
-      if (this.unconfirmed.size) {
+      if (this.unconfirmed.size || this.outbox.length) {
         this.unconfirmed.clear()
+        this.outbox = []
         if (!this.closed) this.listener.uncertain()
       }
       if (this.closed) return
@@ -122,29 +124,36 @@ export class TerminalSession {
       this.channel?.call('terminal.ack', { ...this.target, cursor }).catch(() => {})
   }
   type(text: string) {
-    const channel = this.channel
-    if (!channel?.open) return false
+    if (!this.channel?.open) return false
     const bytes = utf8(text)
-    for (let i = 0; i < bytes.length; i += 32_768) {
-      const write = hex(random(8))
-      this.unconfirmed.add(write)
-      channel
-        .call('terminal.write', {
-          ...this.target,
-          write,
-          data: toBase64(bytes.subarray(i, i + 32_768))
-        })
-        .then(
-          () => this.unconfirmed.delete(write),
-          (error: unknown) => {
-            // A refusal is an answer: it did not run. Silence is not.
-            if (error instanceof AccessFault && error.code !== 'unavailable')
-              this.unconfirmed.delete(write)
-            else channel.close()
-          }
-        )
-    }
+    for (let i = 0; i < bytes.length; i += 32_768)
+      this.outbox.push({ write: hex(random(8)), data: toBase64(bytes.subarray(i, i + 32_768)) })
+    this.flush(this.channel)
     return true
+  }
+  // A few at a time: a workspace refuses more than 32 requests at once, and a paste can be longer.
+  private flush(channel: Channel<'runtime'>) {
+    while (this.channel === channel && channel.open && this.unconfirmed.size < 8) {
+      const next = this.outbox.shift()
+      if (!next) return
+      this.unconfirmed.add(next.write)
+      channel.call('terminal.write', { ...this.target, ...next }).then(
+        () => {
+          this.unconfirmed.delete(next.write)
+          this.flush(channel)
+        },
+        (error: unknown) => {
+          // Silence is no answer. A refusal is one: it did not run, and what was to follow must not
+          // run without it.
+          if (!(error instanceof AccessFault) || error.code === 'unavailable')
+            return channel.close()
+          this.unconfirmed.delete(next.write)
+          if (this.channel !== channel) return
+          this.outbox = []
+          this.listener.uncertain()
+        }
+      )
+    }
   }
   resize(size: { cols: number; rows: number }) {
     this.size = size

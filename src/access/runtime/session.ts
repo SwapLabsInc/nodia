@@ -48,12 +48,15 @@ export class Session {
   // Closes the channel, or only its terminals, as soon as a new revision or the clock takes access away.
   recheck() {
     try {
-      const callers = this.callers()
-      if (!callers.includes('attach') && !callers.includes('owner')) this.detachAll()
+      if (!this.mayAttach()) this.detachAll()
     } catch (error) {
       this.detachAll()
       this.channel?.close(error instanceof AccessFault ? error.code : 'closed')
     }
+  }
+  private mayAttach() {
+    const callers = this.callers()
+    return callers.includes('attach') || callers.includes('owner')
   }
   detachAll() {
     for (const { peer } of this.attachments.values()) peer.close()
@@ -111,6 +114,16 @@ export class Session {
       'terminal.attach': async ({ terminal, life, stream, cursor }) => {
         this.attachments.get(terminal)?.peer.close()
         const peer = await terminals.open(terminal, life)
+        // That took a moment, in which this phone can have gone, lost its access or asked again. What
+        // ends its attachments then found none here.
+        try {
+          if (!this.channel?.open) throw new AccessFault('unavailable')
+          if (!this.mayAttach()) throw new AccessFault('unauthorized')
+        } catch (error) {
+          peer.close()
+          throw error
+        }
+        this.attachments.get(terminal)?.peer.close()
         const attachment = { peer, stream }
         this.attachments.set(terminal, attachment)
         const live = () => this.attachments.get(terminal) === attachment
