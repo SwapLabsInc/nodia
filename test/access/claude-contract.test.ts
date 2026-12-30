@@ -726,6 +726,8 @@ test(
       process
         .getActiveResourcesInfo()
         .filter((kind) => /^(Timeout|ProcessWrap|PipeWrap)$/.test(kind))
+    // Once the one before is quite gone.
+    await sleep(300)
     const idle = held()
     began = Date.now()
     assert.deepEqual(await start(700), { chat: { why: 'old' } })

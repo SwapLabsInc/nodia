@@ -69,7 +69,7 @@ function asked<T>(shell: string, script: string, at: Probe, read: (said: string)
     child.on('exit', () => {
       clearTimeout(late)
       // What it printed last may still be on its way, and a job may hold the pipe open for good.
-      if (child.stdout.readableEnded) return answer()
+      if (answered || child.stdout.readableEnded) return answer()
       child.stdout.once('end', () => answer())
       setTimeout(answer, 200)
     })
