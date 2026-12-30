@@ -625,3 +625,40 @@ test('strangers crowding a workspace keep no paired phone out and disturb no ter
     Array.from({ length: lines().length }, (_, i) => i + 1)
   )
 })
+
+test('runtimes with only addresses of their own pass a directory on at once, past a sibling that never answers', async (t) => {
+  const w = await alone(t, 3)
+  // Takes the connection and says nothing, like a machine that was paused a moment ago.
+  const held = new Set<Tcp>()
+  const silent = createServer((socket) => {
+    held.add(socket)
+    socket.on('error', () => {})
+  }).listen(0, '127.0.0.1')
+  await once(silent, 'listening')
+  t.after(() => {
+    for (const socket of held) socket.destroy()
+    silent.close()
+  })
+  const { port } = silent.address() as AddressInfo
+  const absent = [{ key: (await actor()).me.key, direct: [`http://127.0.0.1:${port}/`] }]
+  const one = await w.snapshot(1, { absent })
+  for (const n of w.nodes) await deliver(n.guest, n.target, one)
+  // Whom a runtime asks is left to chance, so one publication proves little. Several do.
+  for (let revision = 2; revision <= 9; revision++) {
+    const at = w.nodes[revision % 3]
+    await deliver(at.guest, at.target, await w.snapshot(revision, { absent }))
+    const started = Date.now()
+    await eventually(async () => {
+      const all = await Promise.all(w.nodes.map((n) => status(n.guest, n.target)))
+      return all.every((s) => s.version?.revision === revision)
+    })
+    assert.ok(Date.now() - started < 2000, `revision ${revision} took ${Date.now() - started} ms`)
+  }
+  assert.ok(held.size > 0)
+  // Nobody stayed connected for this. Each address is left with the runtime it belongs to.
+  for (const n of w.nodes)
+    await eventually(async () => {
+      const health = (await (await fetch(n.url + 'healthz')).json()) as { connections: number }
+      return health.connections === 1
+    })
+})

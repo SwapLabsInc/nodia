@@ -1,0 +1,148 @@
+import { connect } from '../protocol/channel'
+import type { Pipe } from '../protocol/pipe'
+import { connectRelay, type RelayLink } from '../protocol/relay-client'
+import { AccessFault, directly } from '../protocol/schema'
+import type { Replica } from './replica'
+
+// One round may take this long however many siblings are paused, and one sibling this long of it.
+const roundMs = 15_000
+const attemptMs = 5000
+const together = 3
+
+type Opened = { pipe: Pipe; close: () => void }
+type Way = { peer: string; open: (signal: AbortSignal) => Promise<Opened> }
+
+const shuffled = <T>(items: T[]) =>
+  items
+    .map((item) => ({ item, order: Math.random() }))
+    .sort((a, b) => a.order - b.order)
+    .map(({ item }) => item)
+
+// Stops waiting when `signal` fires. What arrives after that is handed to `discard`.
+async function within<T>(signal: AbortSignal, task: Promise<T>, discard?: (late: T) => void) {
+  const gone = Promise.withResolvers<never>()
+  const stop = () => gone.reject(new AccessFault('unavailable'))
+  if (signal.aborted) stop()
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    return await Promise.race([task, gone.promise])
+  } finally {
+    signal.removeEventListener('abort', stop)
+    if (signal.aborted) task.then(discard, () => {})
+  }
+}
+
+// Dials one address of a sibling with this runtime's own ticket, and asks for the sibling there.
+async function dial(replica: Replica, url: string, peer: string, signal: AbortSignal) {
+  const [route] = directly(replica.mine?.routes ?? [], url)
+  if (!route) throw new AccessFault('unavailable')
+  const { relay, ticket, denials } = route
+  const link = await connectRelay({ url: relay, identity: replica.me, ticket, denials, signal })
+  const close = () => link.close()
+  // Closing the link is what ends a wait for the circuit.
+  signal.addEventListener('abort', close, { once: true })
+  try {
+    signal.throwIfAborted()
+    return { pipe: await link.open(peer), close }
+  } catch (error) {
+    close()
+    throw error
+  } finally {
+    signal.removeEventListener('abort', close)
+  }
+}
+
+// Siblings that a relay says are there come first. The rest are tried at their own addresses.
+async function ways(replica: Replica, links: RelayLink[], signal: AbortSignal): Promise<Way[]> {
+  const listed = new Map<string, Way>()
+  await Promise.all(
+    links.map(async (link) => {
+      const peers = await within(signal, link.peers()).catch(() => [])
+      for (const { peer, role } of peers)
+        if (role === 'node' && !listed.has(peer))
+          listed.set(peer, {
+            peer,
+            open: async (signal) => {
+              const pipe = await within(signal, link.open(peer), (late) => late.close())
+              return { pipe, close: () => pipe.close() }
+            }
+          })
+    })
+  )
+  const direct = (replica.mine?.siblings ?? [])
+    .filter((s) => s.key !== replica.me.key && !listed.has(s.key))
+    .map(
+      (s): Way => ({
+        peer: s.key,
+        open: async (signal) => {
+          const tries = s.direct.map((url) => dial(replica, url, s.key, signal))
+          const first = await Promise.any(tries)
+          for (const other of tries)
+            other.then(
+              (opened) => opened !== first && opened.close(),
+              () => {}
+            )
+          return first
+        }
+      })
+    )
+  return [...shuffled([...listed.values()]), ...shuffled(direct)]
+}
+
+async function compare(replica: Replica, way: Way, signal: AbortSignal, stored: () => void) {
+  const { pipe, close } = await way.open(signal)
+  signal.addEventListener('abort', close, { once: true })
+  try {
+    signal.throwIfAborted()
+    const channel = await within(
+      signal,
+      connect(pipe, replica.me, {
+        surface: 'runtime',
+        audience: way.peer,
+        network: replica.saved.network
+      })
+    )
+    const theirs = await channel.call('directory.version', {})
+    const ours = replica.version
+    if (theirs.epoch !== ours.epoch) return
+    if (theirs.revision > ours.revision) {
+      const { snapshot } = await channel.call('directory.fetch', { have: ours })
+      if (snapshot && (await replica.store(snapshot))) stored()
+    } else if (theirs.revision < ours.revision)
+      await channel.call('directory.publish', { snapshot: replica.share()! })
+  } finally {
+    signal.removeEventListener('abort', close)
+    close()
+  }
+}
+
+// Compares revisions with at most three siblings that answer, side by side, and lets go of each one.
+// Nobody stays connected for this. A sibling that is paused costs one of the three a few seconds.
+export async function compareWithSiblings(
+  replica: Replica,
+  links: RelayLink[],
+  cancel: AbortSignal,
+  stored: () => void
+) {
+  if (!replica.current || replica.retired) return
+  const round = AbortSignal.any([cancel, AbortSignal.timeout(roundMs)])
+  const each = () => AbortSignal.any([round, AbortSignal.timeout(attemptMs)])
+  const queue = await ways(replica, links, each())
+  await Promise.all(
+    Array.from({ length: together }, async () => {
+      while (queue.length && !round.aborted) {
+        const way = queue.shift()!
+        const done = new AbortController()
+        try {
+          await compare(replica, way, AbortSignal.any([each(), done.signal]), stored)
+          return
+        } catch {
+          /* The next one may answer. */
+        } finally {
+          // Ends whatever was still dialling another address of the same sibling.
+          done.abort()
+        }
+      }
+    })
+  )
+}
