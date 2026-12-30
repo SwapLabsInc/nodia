@@ -16,11 +16,12 @@ import { createInterface } from 'node:readline'
 import { text as readAll } from 'node:stream/consumers'
 import { z } from 'zod'
 import { Fault } from '../../errors'
+import { serveHere } from '../address'
 import { durable } from '../local/files'
 import { dial, LocalPeer } from '../local/peer'
 import { accept } from '../protocol/channel'
 import { generateKeys, identity, routeId } from '../protocol/keys'
-import { limits } from '../protocol/limits'
+import { limits, retryDelay } from '../protocol/limits'
 import {
   commitmentTo,
   mailboxForCode,
@@ -34,23 +35,39 @@ import {
   AccessFault,
   invitation as invitationSchema,
   relayUrl,
+  target,
   type Scope,
   type Snapshot
 } from '../protocol/schema'
 import { sign } from '../protocol/signed'
 import { checkSealKey, forReader } from '../protocol/snapshot'
+import { startRelay, type Relay } from '../relay/server'
 import { accessResults, type AccessResult } from '../contract'
 import { discover } from './inventory'
-import { isTaken, publish, reconcile, replication, windowMs } from './publish'
+import { conclude, isTaken, publish, reconcile, replication, tell, windowMs } from './publish'
+import { endPairing, within } from './reach'
 import { scheduleSync } from './schedule'
-import { change, newToken, ownerKeys, read, root } from './state'
+import { change, newToken, ownerKeys, pairingGraceMs, read, root } from './state'
 
 type Status = AccessResult<'access.pair.status'>
 const parameters = z.strictObject({
   id: z.string().regex(/^iv-[a-f0-9]{32}$/),
-  relay: relayUrl,
+  // A relay the person configured. It is remembered once a phone is paired.
+  relay: relayUrl.optional(),
+  // Where the phone and this computer meet: a relay, the address of a workspace whose runtime was
+  // set up for it, or a server of this process's own behind an address on this computer.
+  meet: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('relay'), url: relayUrl }),
+    z.strictObject({
+      kind: z.literal('workspace'),
+      url: relayUrl,
+      workspace: target.shape.workspace
+    }),
+    z.strictObject({ kind: z.literal('here'), app: relayUrl })
+  ]),
   secret: invitationSchema.shape.secret,
-  code: accessResults['access.pair.start'].shape.code.unwrap(),
+  // Only with a relay. A short code has no room for the address of a workspace.
+  code: accessResults['access.pair.start'].shape.code,
   expiresAt: z.number().int().positive(),
   include: z.enum(['all', 'selected']),
   selected: z.array(z.string())
@@ -60,7 +77,8 @@ const directory = join(root, 'invitations')
 const socketOf = (id: string) => join(root, id.slice(0, 15) + '.sock')
 const outcomeOf = (id: string) => join(directory, id + '.json')
 // How long an approved phone may come back for a reply that got lost.
-const graceMs = 2 * 60_000
+const graceMs = pairingGraceMs
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 type Candidate = {
   key: string
@@ -83,7 +101,12 @@ export async function runBroker() {
   let winner: { key: string; seal: string; snapshot: Snapshot } | undefined
   // The phone being let in right now. It may come back before that has finished.
   let entering: { key: string; seal: string; done: Promise<Snapshot> } | undefined
-  const links: RelayLink[] = []
+  // While a phone is being let in, nothing else may decide how this invitation ends.
+  let approving = false
+  let deferred: (() => void) | undefined
+  let closing = false
+  let own: Relay | undefined
+  const links = new Set<RelayLink>()
 
   const status = (): Status => ({
     invitation: input.id,
@@ -99,6 +122,8 @@ export async function runBroker() {
   const ended = () => ['expired', 'cancelled', 'failed'].includes(state)
   function end(next: Status['state'], why?: string) {
     if (ended() || state === 'paired') return
+    // The time running out, or a signal, waits for the approval and then counts only if it failed.
+    if (approving) return void (deferred = () => end(next, why))
     state = next
     reason = why
     candidate?.approved.reject(new AccessFault('unavailable', 'Pairing was cancelled'))
@@ -173,10 +198,11 @@ export async function runBroker() {
 
   async function approve(verification: string, scopes: Scope[]) {
     const chosen = candidate
-    if (state !== 'verify' || !chosen) throw new Fault('invitation')
+    if (state !== 'verify' || !chosen || approving) throw new Fault('invitation')
     if (verification !== chosen.digits) throw new Fault('verification')
-    // From here on no other phone can take the place of the one whose number was confirmed.
-    state = 'approving' as Status['state']
+    // From here on no other phone can take the place of the one whose number was confirmed, and
+    // nothing ends the invitation under it.
+    approving = true
     const device = chosen.key
     entering = { key: device, seal: chosen.seal, done: chosen.approved.promise }
     try {
@@ -189,7 +215,7 @@ export async function runBroker() {
         s.enabled = true
         if (input.include === 'all') s.include = 'all'
         s.selected = [...new Set([...s.selected, ...input.selected])]
-        s.relay = input.relay
+        if (input.relay) s.relay = input.relay
         s.devices = [
           ...s.devices.filter((d) => d.key !== device),
           {
@@ -212,18 +238,110 @@ export async function runBroker() {
       if (found) await change((s) => reconcile(s, found))
       const snapshot = await publish(true)
       if (!snapshot) throw new Fault('access')
+      // The workspace the phone is at right now is the first one it will ask, and a runtime that
+      // has not stored this directory turns the phone away. So that one hears it first, if it is
+      // quick about it. Everybody else follows in the background.
+      const { meet } = input
+      const host =
+        meet.kind === 'workspace' && read().nodes.find((n) => n.workspace === meet.workspace)
+      if (host) await within(5000, tell(snapshot, new Set([host.key])))
       winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }
     } catch (error) {
       // Half let in would be the worst outcome: a member that nobody believes exists.
       entering = undefined
       await change((s) => void (s.devices = s.devices.filter((d) => d.key !== device)))
+      approving = false
+      deferred?.()
       throw error
     }
+    approving = false
     chosen.approved.resolve(winner.snapshot)
     candidate = undefined
     end('paired')
     scheduleSync()
     return { device, replication: replication(read()) }
+  }
+  function cancel() {
+    // The phone is in or it is not. A cancel that came in between could not say which.
+    if (approving) throw new Fault('busy')
+    end('cancelled')
+    return status()
+  }
+
+  // One mailbox, held by a key and on a route that were made up for it. At a workspace or at this
+  // process's own server the owner's pass for exactly that route, key and mailbox comes with it.
+  async function lodge(url: string, mailbox: string, withSecret: boolean, passed: boolean) {
+    const me = await identity((await generateKeys(false)).sign)
+    // Not the network's own route, whose members could list this and open it without an invitation.
+    const signer = await identity((await generateKeys(false)).sign)
+    const issued = {
+      route: await routeId(signer.key),
+      peer: me.key,
+      issuedAt: Date.now(),
+      expiresAt: input.expiresAt + graceMs
+    }
+    const ticket = await sign('route-ticket', { ...issued, role: 'owner' }, signer)
+    const pass = passed ? await sign('mailbox-pass', { ...issued, mailbox }, owner) : undefined
+    const hold = async () => {
+      const link = await connectRelay({
+        url,
+        identity: me,
+        ticket,
+        mailbox,
+        pass,
+        incoming: (pipe) => serve(pipe, withSecret)
+      })
+      links.add(link)
+      link.onclose = async () => {
+        links.delete(link)
+        if (closing) return
+        // A runtime starts again when its address changes, and takes the same mailbox back. A
+        // relay that hung up has forgotten it.
+        for (let attempt = 0; passed && attempt < 6 && !closing && !ended(); attempt++) {
+          await wait(200 + retryDelay(attempt))
+          if (
+            await hold()
+              .then(() => true)
+              .catch(() => false)
+          )
+            return
+        }
+        end('failed', 'The connection to the meeting place ended')
+      }
+    }
+    await hold()
+  }
+  // Where the phone is sent. Everything that is made for it is on record before it exists.
+  async function meetingPlace(): Promise<string> {
+    const { meet } = input
+    const secret = await mailboxForSecret(input.secret)
+    if (meet.kind === 'relay') {
+      // Two mailboxes need two registrations. Neither uses the owner's own key at the relay.
+      await lodge(meet.url, secret, true, false)
+      if (input.code) await lodge(meet.url, await mailboxForCode(input.code), false, false)
+      return meet.url
+    }
+    if (meet.kind === 'workspace') {
+      await lodge(meet.url, secret, true, true)
+      return meet.url
+    }
+    // A server that can hold this one mailbox and nothing else: it is on no route at all.
+    own = await startRelay({
+      host: '127.0.0.1',
+      origins: [new URL(meet.app).origin],
+      only: { host: owner.key, owner: owner.key, routes: () => [] }
+    })
+    const { port } = own
+    const at = `127.0.0.1:${port}`
+    await change((s) => {
+      const mine = s.pairings?.find((p) => p.invitation === input.id)
+      if (!mine) throw new Fault('invitation')
+      mine.here = port
+    })
+    const { url } = await serveHere(port).ensure()
+    own.core.names = [new URL(url).host, at]
+    await lodge(`http://${at}/`, secret, true, true)
+    return url
   }
 
   mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -231,41 +349,29 @@ export async function runBroker() {
     if (Date.now() - statSync(join(directory, name)).mtimeMs > 24 * 60 * 60_000)
       rmSync(join(directory, name), { force: true })
 
+  // From now on this process looks after the invitation, and whoever finds it gone cleans up.
+  const known = await change((s) => {
+    const mine = s.pairings?.find((p) => p.invitation === input.id)
+    if (mine) mine.pid = process.pid
+    return mine !== undefined
+  })
+  const say = (line: object) =>
+    new Promise<void>((resolve) =>
+      process.stdout.write(JSON.stringify(line) + '\n', () => resolve())
+    )
+  // Whoever started this may have gone meanwhile. Then nobody holds the link to this invitation.
+  process.stdout.on('error', () => end('cancelled'))
+  let meet: string
   try {
-    for (const [mailbox, withSecret] of [
-      [await mailboxForSecret(input.secret), true],
-      [await mailboxForCode(input.code), false]
-    ] as const) {
-      // Two mailboxes need two registrations. Neither uses the owner's own key at the relay.
-      const me = await identity((await generateKeys(false)).sign)
-      // Nor the network's own route, whose members could list this and open it without an invitation.
-      const signer = await identity((await generateKeys(false)).sign)
-      const route = await routeId(signer.key)
-      const ticket = await sign(
-        'route-ticket',
-        {
-          route,
-          peer: me.key,
-          role: 'owner',
-          issuedAt: Date.now(),
-          expiresAt: input.expiresAt + graceMs
-        },
-        signer
-      )
-      const link = await connectRelay({
-        url: input.relay,
-        identity: me,
-        ticket,
-        mailbox,
-        incoming: (pipe) => serve(pipe, withSecret)
-      })
-      link.onclose = () => end('failed', 'The connection to the relay ended')
-      links.push(link)
-    }
-  } catch {
-    process.stdout.write(JSON.stringify({ error: 'relay' }) + '\n')
+    if (!known) throw new Fault('invitation')
+    meet = await meetingPlace()
+  } catch (error) {
+    closing = true
     for (const link of links) link.close()
-    return
+    await own?.close()
+    // Only words that were written for a person leave this process.
+    const reason = error instanceof AccessFault ? error.message.slice(0, 200) : undefined
+    return say({ error: input.meet.kind, reason })
   }
 
   const server = createServer((socket) => {
@@ -276,11 +382,10 @@ export async function runBroker() {
           message.do === 'approve'
             ? await approve(String(message.verification), message.scopes as Scope[])
             : message.do === 'cancel'
-              ? (end('cancelled'), status())
+              ? cancel()
               : status()
         peer.send({ result, re: message.id })
       } catch (error) {
-        if ((state as string) === 'approving') state = candidate ? 'verify' : state
         peer.send({ fault: error instanceof Fault ? error.code : 'failed', re: message.id })
       }
     }
@@ -295,17 +400,20 @@ export async function runBroker() {
   setTimeout(() => end('expired'), Math.max(0, input.expiresAt - Date.now()))
   process.once('SIGTERM', () => end('cancelled'))
   process.once('SIGINT', () => end('cancelled'))
-  process.stdout.write(JSON.stringify({ ready: true }) + '\n')
+  await say({ ready: true, meet })
   await ending.promise
-  for (const link of links) {
-    link.onclose = undefined
-    link.close()
-  }
+  closing = true
+  for (const link of links) link.close()
   server.close()
   rmSync(path, { force: true })
+  await own?.close()
+  // With a phone paired, only a server that was this invitation's own is left to take away.
+  if ((state as Status['state']) === 'paired' && !own) await change((s) => endPairing(s, input.id))
+  else await conclude(input.id)
 }
 
-export async function startBroker(input: BrokerInput) {
+// Starts the process that holds one invitation, and returns the address the phone is sent to.
+export async function startBroker(input: BrokerInput): Promise<string> {
   if (process.platform === 'win32')
     throw new Fault('platform', 'Pair a phone from Linux, macOS or WSL.')
   const child = spawn(process.execPath, [process.argv[1], 'access', 'broker'], {
@@ -315,7 +423,8 @@ export async function startBroker(input: BrokerInput) {
   })
   child.stdin.end(JSON.stringify(parameters.parse(input)))
   const answer = await new Promise<string | undefined>((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), 30_000)
+    // An address on this computer may take most of a minute to appear.
+    const timer = setTimeout(() => resolve(undefined), 75_000)
     createInterface({ input: child.stdout }).once(
       'line',
       (line) => (clearTimeout(timer), resolve(line))
@@ -324,10 +433,20 @@ export async function startBroker(input: BrokerInput) {
   })
   child.stdout.destroy()
   child.unref()
-  if (!answer || !JSON.parse(answer).ready) {
-    child.kill('SIGTERM')
-    throw new Fault('access', 'Could not reach the relay. Check its address and try again.')
+  const reply = (answer ? JSON.parse(answer) : {}) as {
+    ready?: true
+    meet?: string
+    reason?: string
   }
+  if (reply.ready && reply.meet) return reply.meet
+  child.kill('SIGTERM')
+  throw new Fault(
+    'access',
+    reply.reason ??
+      (input.meet.kind === 'relay'
+        ? 'Could not reach the relay. Check its address and try again.'
+        : 'This computer could not reach the place where your phone would meet it. Run nodia access status, then try again.')
+  )
 }
 
 const codes = ['invitation', 'verification', 'access', 'busy', 'vault'] as const
