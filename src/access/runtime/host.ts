@@ -106,8 +106,9 @@ const notConfirmed =
 
 // The conversation of the agent in one terminal: what its adapter reports is kept here, and phones
 // read it, send into it and answer its requests through the daemon. `typed` counts as a person's input,
-// and `cutOff` is a turn that somebody stopped: the agent's own hooks say nothing about that.
-function chatOf(spec: Launch, typed: () => void, cutOff: () => void) {
+// and `rested` is the agent saying that neither it nor a helper works: its hooks say nothing when
+// somebody stopped a turn.
+function chatOf(spec: Launch, typed: () => void, rested: () => void) {
   const planned = spec.chat !== undefined && spec.chat.why === undefined
   let journal = new Journal()
   let adapter: Viewer | undefined
@@ -326,6 +327,7 @@ function chatOf(spec: Launch, typed: () => void, cutOff: () => void) {
       }
       if (said.status === 'idle' && status !== 'idle') idleAt = Date.now()
       status = said.status
+      if (status === 'idle') rested()
       turn = status === 'idle' ? undefined : (said.turn ?? turn)
       if (said.turn !== undefined && said.turn !== stopped) stopped = undefined
       if (status !== 'idle') halted = false
@@ -338,7 +340,6 @@ function chatOf(spec: Launch, typed: () => void, cutOff: () => void) {
       if (ordered) stopped = undefined
       else if (said.how === 'aborted') halted = true
       if (said.turn === undefined || said.turn === turn) turn = undefined
-      if (said.how === 'aborted') cutOff()
       if (said.text) journal.upsert({ kind: 'note', text: said.text }, Date.now())
     } else sent(said.send, said.how)
     pair()

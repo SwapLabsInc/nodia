@@ -20,7 +20,7 @@ export async function hook(state: string) {
   if (event.source === 'compact') return
   // A helper that works on beside it begins another turn when it is done.
   const tasks = Array.isArray(event.background_tasks) ? event.background_tasks : []
-  if (tasks.some((task) => loose(task).type === 'subagent')) state = 'active'
+  if (tasks.some((task) => /^(subagent|workflow)$/.test(String(loose(task).type)))) state = 'active'
   const session = words(event.session_id)?.slice(0, 200)
   // Sessions in the background of this terminal have the same hooks and the same socket, and a folder
   // for their job.
