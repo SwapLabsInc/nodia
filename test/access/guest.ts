@@ -4,8 +4,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, type AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { TestContext } from 'node:test'
 import { WebSocket as Socket } from 'ws'
-import type { Guest } from '../../src/access/enroll'
+import { install, type Guest } from '../../src/access/enroll'
 import { connect, type Channel } from '../../src/access/protocol/channel'
 import { hex, random, toBase64, utf8 } from '../../src/access/protocol/bytes'
 import type { Identity } from '../../src/access/protocol/keys'
@@ -22,7 +23,8 @@ import {
 } from '../../src/access/protocol/schema'
 import { sign } from '../../src/access/protocol/signed'
 import { createSnapshot } from '../../src/access/protocol/snapshot'
-import { day, type Actor, type network } from './network'
+import { startRelay } from '../../src/access/relay/server'
+import { day, network, targetOf, type Actor } from './network'
 
 export function bundle() {
   const program = readFileSync(process.env.NODIA_TEST_RUNTIME!, 'utf8')
@@ -295,4 +297,42 @@ export function knock(url: string, who: Identity, ticket: Signed, name: string) 
       ws.send(JSON.stringify({ t: 'hello', ticket, proof }))
     })
   }).finally(() => ws.terminate())
+}
+
+export type Node = { guest: Guest; home: string; target: Target; me: { key: string }; seal: string }
+
+// The real runtime in homes of their own, and phones that reach them through a relay.
+export async function world(t: TestContext, count = 1, options: { websocket?: boolean } = {}) {
+  bundle()
+  const relay = await startRelay({ origins: ['https://app.example'], ...options })
+  t.after(() => relay.close())
+  const url = `http://127.0.0.1:${relay.port}/`
+  const net = await network([url])
+  const nodes: Node[] = []
+  for (let i = 1; i <= count; i++) {
+    const home = scratch()
+    t.after(() => sweep(home))
+    const guest = localGuest(home)
+    const target = targetOf(i)
+    const installed = await install(guest, { network: net.id, owner: net.owner.me.key, target })
+    nodes.push({ guest, home, target, me: { key: installed.node }, seal: installed.seal })
+  }
+  const asActors = (list: Node[]) => list as unknown as (Actor & { target: Target })[]
+  const snapshot = (
+    revision: number,
+    input: Parameters<typeof net.snapshot>[1] & { on?: Node[] }
+  ) => {
+    const { on = nodes, ...rest } = input
+    return net.snapshot(revision, { ...rest, nodes: asActors(on) })
+  }
+  const phones: Phone[] = []
+  t.after(() => phones.forEach((p) => p.close()))
+  async function phone(who: Actor, node = nodes[0], target?: Target) {
+    const p = new Phone(who)
+    phones.push(p)
+    const ticket = await net.ticket(who.me.key, 'device')
+    // The runtime registers itself, so a phone may simply have to wait for it.
+    return reached(() => p.connect({ url, ticket }, node.me.key, target))
+  }
+  return { relay, net, nodes, snapshot, phone, url }
 }
