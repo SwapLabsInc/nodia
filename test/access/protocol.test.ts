@@ -13,7 +13,16 @@ import {
   verificationDigits
 } from '../../src/access/protocol/pairing'
 import { pipePair } from '../../src/access/protocol/pipe'
-import { AccessFault, invitation, relayUrl, type Caller } from '../../src/access/protocol/schema'
+import { chatMethods, chatPage, clipped, legible } from '../../src/access/protocol/chat'
+import {
+  AccessFault,
+  events,
+  invitation,
+  relayUrl,
+  terminalInfo,
+  type Caller
+} from '../../src/access/protocol/schema'
+import { pages } from './chat-fixtures'
 import { open, sign } from '../../src/access/protocol/signed'
 import {
   forReader,
@@ -275,4 +284,71 @@ test('invitation links open only in their own app, and typed codes forgive look-
   )
   assert.equal(await mailboxForCode('o1il-0000'), await mailboxForCode('0111 0000'))
   assert.throws(() => normalizeCode('U234-5678'), code('invalid'))
+})
+
+test('what a person reads in a chat cannot hide anything, and is never taken for something else', () => {
+  // Colours go. Whatever would hide or turn text around is written out.
+  assert.equal(legible('\u001b[31mred\u001b[0m\r\nnext\ttab'), 'red\nnext\ttab')
+  assert.equal(legible('rm \u202ecod.txt'), 'rm ⟨U+202E⟩cod.txt')
+  assert.equal(legible('a\u200bb\u0000\ud800'), 'a⟨U+200B⟩b⟨U+0000⟩⟨U+D800⟩')
+  // A family is one picture, and its joiners stay.
+  const family = '👨‍👩‍👧'
+  assert.equal(legible(family), family)
+  assert.deepEqual(clipped('ab👍', 3), { text: 'ab', cut: true })
+  assert.deepEqual(clipped('ab👍', 4), { text: 'ab👍' })
+
+  const { params } = chatMethods['chat.send']
+  const send = {
+    terminal: 'tm-0123456789abcdef',
+    life: 'lf-0123456789abcdef',
+    chat: 'ch-0123456789abcdef',
+    send: '0123456789abcdef'
+  }
+  const takes = (text: string) => params.safeParse({ ...send, text }).success
+  assert.ok(takes('two\nlines') && takes('see src/a.ts') && takes(family))
+  for (const text of ['', ' \n', '/clear', '  !rm -rf .', 'a\u202eb', 'x'.repeat(8_001)])
+    assert.equal(takes(text), false, JSON.stringify(text.slice(0, 20)))
+  const body = (text: string) => ({
+    ...pages.permission,
+    ask: { ...pages.permission.ask, body: text }
+  })
+  assert.equal(chatPage.safeParse(body('rm \u202ecod.txt')).success, false)
+  assert.equal(chatPage.safeParse(body(legible('rm \u202ecod.txt'))).success, true)
+})
+
+test('a chat reply of a later version is read as far as it is known, and an older app is left alone', () => {
+  for (const [name, page] of Object.entries(pages))
+    assert.deepEqual(chatPage.parse(page), page, name)
+  const later = chatPage.parse({
+    ...pages.idle,
+    status: 'dreaming',
+    why: 'weather',
+    mood: 'fine',
+    entries: [{ ...pages.idle.entries[0], kind: 'picture', state: 'upside down', extra: 1 }]
+  })
+  assert.deepEqual([later.status, later.why, later.entries[0].kind], ['none', undefined, 'note'])
+  // These are strict, and an older side refuses the whole message for one more field.
+  const info = {
+    terminal: 'tm-0123456789abcdef',
+    life: 'lf-0123456789abcdef',
+    title: 'Claude',
+    kind: 'claude',
+    state: 'running',
+    createdAt: 1,
+    cols: 80,
+    rows: 24,
+    writer: 'none',
+    activity: 'idle'
+  }
+  assert.deepEqual(
+    Object.keys(terminalInfo.shape).sort(),
+    [...Object.keys(info), 'exitCode'].sort()
+  )
+  const { terminal, life } = info
+  assert.ok(events.safeParse({ event: 'chat.changed', terminal, life }).success)
+  // The event names a terminal and says nothing about what was said there.
+  assert.equal(
+    events.safeParse({ event: 'chat.changed', terminal, life, text: 'x' }).success,
+    false
+  )
 })
