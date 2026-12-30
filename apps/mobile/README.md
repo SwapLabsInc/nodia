@@ -89,7 +89,12 @@ allowed. Inline scripts, `eval` and style attributes are not.
   relay says before that is a hint, because anybody who answers there could say it: the app shows
   "This workspace refused this phone. It may have been removed on your computer." with Connect again,
   keeps what it has stored and goes on asking. Once every address that answers refuses and none
-  accepts, it says so once at the top as well.
+  accepts, it says so once at the top as well. A proven removal stays on screen, also after the app
+  is opened again, until a workspace accepts the phone or it is connected again.
+- The same goes for the list itself. An answer counts when it comes from a workspace that the signed
+  list names. Anything else that answers, at the owner's well-known address for instance, counts only
+  if it brings a list that the owner signed and that is newer than the one on the phone.
+- A row with several addresses is usable as soon as one of them works.
 - An address ending in `.ts.net` answers only while Tailscale is connected on the phone. When such a
   workspace does not answer, the app says "Check that Tailscale is on". It cannot know whether it is.
 - Starting a paused workspace from the phone needs a relay, because the service that does it has no
@@ -102,6 +107,10 @@ sealed. The service worker holds only the app's own files. "Forget this phone" e
 running from this origin could still *use* the keys, which is why the origin matters. A phone that
 paired with an earlier version stays paired. If what it stored cannot be read, it says so and asks you
 to connect it again.
+
+Connecting a phone that has been connected before makes new keys, because the owner goes on refusing
+the keys of a removed phone for weeks. The new keys, list and record replace the old ones in one step
+and only after the owner has approved. Until then, and if you cancel, the old connection is untouched.
 
 A new version installs in the background and takes over on the next launch or when you tap Update.
 
@@ -125,7 +134,8 @@ Automated checks run in headless Chromium at 390 × 844. These need a person and
       seconds, nothing starts, and the other rows are no slower.
 - [ ] Remove the phone on the computer while a terminal is open on it, with and without a relay: the
       terminal and the list say that the phone may have been removed and offer Connect again.
-      Reopening the app shows the same list and the same sentence, not the first screen.
+      Reopening the app shows the same list and the same sentence, not the first screen. Connect
+      again, approve on the computer, and open a terminal.
 - [ ] The published site inside a frame on another page: only the sentence about opening it by itself.
 - [ ] Right after publishing a release: the installed app still opens. Close it and open it again:
       Settings shows the new version.
