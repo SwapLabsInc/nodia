@@ -87,6 +87,16 @@ function fill(body: HTMLElement, ...parts: Part[]) {
   body.replaceChildren(...(parts.filter(Boolean) as Node[]))
   if (lost) root.querySelector('h1')?.focus({ preventScroll: true })
 }
+// Code that is fetched when it is first needed. Where it cannot be, the screen says so and what
+// waited for it goes on waiting, instead of a line that says "Connecting…" for ever.
+const part = <T>(loading: Promise<T>, line: HTMLElement) =>
+  loading.catch(() => {
+    line.replaceChildren(
+      'This part of the app could not be loaded.',
+      button('Load the app again', () => location.reload(), 'quiet')
+    )
+    return new Promise<T>(() => {})
+  })
 const heading = (text: string) => h('h1', { attrs: { tabindex: '-1' } }, text)
 const back = (run: () => void) => press('Back', icon('back'), run, 'round')
 const capsule = (...buttons: Part[]) => h('div', { class: 'capsule' }, ...buttons)
@@ -1540,7 +1550,7 @@ function terminal(row: Row, info: TerminalInfo, running: number) {
     document.documentElement.classList.add('in-terminal')
     signal.addEventListener('abort', () => document.documentElement.classList.remove('in-terminal'))
     awake(signal)
-    void import('./terminal-view').then(({ terminalView }) => {
+    void part(import('./terminal-view'), line).then(({ terminalView }) => {
       if (signal.aborted) return
       let state: Status = { kind: 'connecting' }
       let lined = ''
