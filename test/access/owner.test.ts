@@ -1,5 +1,6 @@
 import { relayed } from '../../src/access/protocol/schema'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -1130,6 +1131,67 @@ describe('without a relay', { concurrency: true }, () => {
       assert.equal(existsSync(join(pc.home, '.nodia', 'access', 'state.json')), false)
     }
     await Promise.all([later(), off(), reset(true), reset(false)])
+  })
+
+  test('nodia pair walks a person through Tailscale on a machine, and runs no installer itself', async (t) => {
+    const { pc } = alone(t)
+    await pc.up('first', 'one')
+    // Without a terminal it says what cannot be opened yet and goes on, here to a plain refusal.
+    const unattended = await pc.nodia(['pair'])
+    assert.notEqual(unattended.code, 0)
+    assert.match(unattended.stderr, /first cannot be opened from your phone yet/)
+    assert.match(unattended.stderr, /Start a workspace that your phone can reach first/)
+
+    // With one, in a terminal of its own. What would be the browser writes down what it was given.
+    const opened = join(pc.root, 'opened')
+    const browser = join(pc.root, 'bin', 'browser')
+    writeFileSync(browser, `#!/bin/sh\necho "$1" >> "${opened}"\n`)
+    chmodSync(browser, 0o755)
+    const child = spawn(
+      'script',
+      ['-qec', `${process.execPath} ${process.env.NODIA_TEST_CLI} pair`, '/dev/null'],
+      { cwd: pc.home, env: { ...pc.env, BROWSER: browser }, stdio: ['pipe', 'pipe', 'ignore'] }
+    )
+    t.after(() => child.kill('SIGKILL'))
+    let screen = ''
+    child.stdout.on('data', (chunk) => (screen += chunk))
+    const sees = (text: string | RegExp) =>
+      eventually(
+        () => (typeof text === 'string' ? screen.includes(text) : text.test(screen)),
+        30_000
+      )
+    const visited = () =>
+      existsSync(opened) ? readFileSync(opened, 'utf8').trim().split('\n') : []
+
+    // Not installed: one command to run elsewhere, from Tailscale's own page, and a wait for Enter.
+    await sees("ssh -t one 'curl -fsSL https://tailscale.com/install.sh | sh'")
+    assert.match(screen, /one has no Tailscale.*press Enter/)
+    const signIn = 'https://login.tailscale.com/a/1a2b3c'
+    const ts = pc.tailscale('one', { backend: 'NeedsLogin', authUrl: signIn })
+    assert.deepEqual(ts.calls(), [])
+    child.stdin.write('\n')
+    // Not signed in: the address is shown, opened here, and waited for.
+    await sees(signIn)
+    await eventually(() => visited().includes(signIn))
+    const allow = 'https://login.tailscale.com/f/serve?node=nABC123CNTRL'
+    ts.set({ backend: 'Running', authUrl: '', https: false, consent: allow })
+    // HTTPS not allowed for the network yet: the same, with the address that asking to serve gives.
+    await sees(allow)
+    await eventually(() => visited().includes(allow))
+    assert.deepEqual(ts.served(), [])
+    ts.set({ https: true, consent: '' })
+    // Ready. It says what the phone may do before anybody compares anything, and asks nothing more.
+    await sees('scan this code inside the app')
+    assert.match(screen, /may open them[\s\S]*gives this phone its shell[\s\S]*--list-only/)
+    assert.doesNotMatch(screen, /Allow it to open workspaces|No camera/)
+    assert.deepEqual(visited(), [signIn, allow])
+    assert.ok(screen.indexOf('install.sh') < screen.indexOf(signIn))
+    assert.ok(screen.indexOf(signIn) < screen.indexOf(allow))
+    assert.equal(ts.served().length, 1)
+    // Ctrl-C ends the invitation, and what was set up for it goes.
+    child.stdin.write('\x03')
+    await new Promise((resolve) => child.once('close', resolve))
+    await eventually(() => !ts.served().length && !runtimes(pc, 'one').length, 30_000)
   })
 
   test('a pairing that loses its process half way is undone by the next command that syncs', async (t) => {

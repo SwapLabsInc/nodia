@@ -177,8 +177,10 @@ async function freePort(guest: Guest) {
 }
 
 type Plan = { made: Exposure; listen: Address['listen']; beside?: () => Guest }
-// Decides what would serve this workspace, without making anything yet.
-async function plan(candidate: Candidate, before?: Address): Promise<Plan> {
+// Decides what would serve this workspace, without making anything yet. Asking to serve where
+// HTTPS is not allowed yet does nothing but say where to allow it, which is what a person who is
+// `asked` to do so needs to know. Nobody else is to wait for that.
+async function plan(candidate: Candidate, before?: Address, asked = false): Promise<Plan> {
   const { place } = candidate
   switch (place.kind) {
     case 'luxor': {
@@ -206,8 +208,9 @@ async function plan(candidate: Candidate, before?: Address): Promise<Plan> {
         listen = { host: '127.0.0.1', port: kept ?? (await freePort(candidate.guest())) }
       }
       const beside = () => place.beside()
-      const absent = notReady(await patiently(() => tailscaleThere(beside())), 'machine')
-      if (absent) throw new Missing(absent)
+      const tailscale = await patiently(() => tailscaleThere(beside()))
+      const absent = notReady(tailscale, 'machine')
+      if (absent && !(asked && tailscale.state === 'consent')) throw new Missing(absent)
       return { made: { kind: 'machine', host: place.host, port: listen.port }, listen, beside }
     }
     case 'here': {
@@ -227,7 +230,7 @@ async function plan(candidate: Candidate, before?: Address): Promise<Plan> {
 export async function expose(candidate: Candidate, asked = false): Promise<string | undefined> {
   const { workspace } = candidate
   const before = read().addresses?.[workspace]
-  const { made, listen, beside } = await plan(candidate, before)
+  const { made, listen, beside } = await plan(candidate, before, asked)
   const recorded = await change((s) => {
     if (!asked && !keeps(s, workspace, s.addresses?.[workspace] !== undefined)) return false
     const old = s.addresses?.[workspace]
