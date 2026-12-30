@@ -1,5 +1,5 @@
 import { planLaunch, prepareAndVerify, registryStatus } from './launch'
-import { Fault } from './errors'
+import { failure, Fault } from './errors'
 import { defaultSize, sizes, policy } from './policy'
 import { homedir } from 'node:os'
 import { LuxorSandbox, SnapshotNotFoundError, UnauthorizedError } from '@tenkicloud/sandbox'
@@ -74,7 +74,55 @@ export function capabilities() {
   }
 }
 
-export function discovery(result: Awaited<ReturnType<typeof status>>) {
+type Status = Awaited<ReturnType<typeof status>>
+
+// Why there is no plan for a new VM, and what the person can do about it. The first cause that
+// applies is the one to fix first. `unplanned` is what kept a plan from being made.
+function remedy({ hub, source, tenki, image, reauthRequired }: Status, unplanned?: unknown) {
+  if (hub === 'external' && source === 'keychain')
+    return (
+      'Another program started the local service that Luxor needs, so it cannot be used from ' +
+      'here. Stop that service in AgentBox, the program that runs it, then check again.'
+    )
+  if (hub === 'unavailable')
+    return (
+      'The local service that Luxor needs is running but does not answer. Check again in a ' +
+      'moment. If nothing changes, restart this computer.'
+    )
+  if (tenki === 'missing')
+    return hub === 'managed'
+      ? 'The local service that Luxor needs is running, but its key is no longer saved on this ' +
+          'computer. Unlock your keychain, then check again. If the key is gone, restart this ' +
+          'computer and sign in again.'
+      : 'The local service that Luxor needs is running, but no Luxor key is available here. Add ' +
+          'the key to the AgentBox settings on this computer, then check again.'
+  if (tenki === 'unverified') {
+    if (!reauthRequired)
+      return 'Your Luxor key could not be checked. Check your internet connection, then check again.'
+    if (source === 'agentbox')
+      return (
+        'Luxor rejected the key saved in the AgentBox settings on this computer. Replace it ' +
+        'there, then check again.'
+      )
+    return source === 'environment'
+      ? 'Luxor rejected the key that this app was started with. Replace it, then check again.'
+      : 'Your Luxor key expired or was revoked. Sign in again.'
+  }
+  if (unplanned instanceof Fault) return failure(unplanned, true).remediation
+  if (unplanned !== undefined)
+    return (
+      'Luxor did not say what a new VM would need. Check your internet connection, then check ' +
+      'again.'
+    )
+  if (image === 'unavailable')
+    return (
+      'Luxor could not confirm the image that new VMs start from. It may still be building. ' +
+      'Check again in a moment.'
+    )
+  return 'Luxor is not ready on this computer. Check again.'
+}
+
+export function discovery(result: Status, unplanned?: unknown) {
   const { hub, source, image, tenki } = result
   const hubUsable = hub === 'managed' || (hub === 'external' && source !== 'keychain')
   const renew = result.reauthRequired && source === 'keychain'
@@ -87,9 +135,13 @@ export function discovery(result: Awaited<ReturnType<typeof status>>) {
       else if (hubUsable && image === 'missing') nextAction = 'prepare'
     }
   }
+  // A plan follows only for a verified key that is not asked to try again. Everybody else, except
+  // a person who is asked to sign in, is told why there is none.
+  const planned = tenki === 'verified' && nextAction !== 'retry'
   return {
     ...result,
     nextAction,
+    remediation: planned || nextAction === 'login' ? undefined : remedy(result, unplanned),
     hubUsable,
     canLogout: source === 'keychain' && hub !== 'unavailable',
     disconnectRequired: hub === 'managed',
@@ -212,10 +264,10 @@ export async function onboard(mode: string, args: string[], rpc?: { token?: stri
     if (result.tenki !== 'verified')
       throw new Fault(
         'key',
-        'Could not verify Tenki credentials. Check the key and network connection.'
+        'Could not verify the Luxor key. Check the key and network connection.'
       )
     if (result.hub === 'stopped') {
-      if (!json) console.error('Installing AgentBox and starting the local hub…')
+      if (!json) console.error('Installing the local Luxor tools and starting the local service…')
       startHub(account.key)
       result = await status(account)
     }
@@ -229,7 +281,7 @@ export async function onboard(mode: string, args: string[], rpc?: { token?: stri
       throw new Fault('image', 'Could not verify the recorded image. Check Luxor before retrying.')
     }
     if (flags.has('--prepare') && result.image === 'missing') {
-      if (!json) console.error('Preparing the Tenki image…')
+      if (!json) console.error('Preparing the Luxor image…')
       const job = await localHub().preparation()
       if (!job && result.hub === 'managed') ensureRuntime()
       await prepareAndVerify(account.key, job, (line) => {
@@ -249,8 +301,8 @@ export async function onboard(mode: string, args: string[], rpc?: { token?: stri
     try {
       const launch = await planLaunch(account.key, result.hub)
       return { ...info, launch }
-    } catch {
-      return { ...info, ready: false, nextAction: 'retry', image: 'unavailable' }
+    } catch (error) {
+      return discovery({ ...result, ready: false, image: 'unavailable' }, error)
     }
   }
   if (json) console.log(JSON.stringify(result))

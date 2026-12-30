@@ -3,17 +3,27 @@ import type { Session } from '@tenkicloud/sandbox'
 import { randomUUID } from 'node:crypto'
 import { existsSync, linkSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { z } from 'zod'
+import { durable } from './access/local/files'
+import { label } from './access/protocol/schema'
 import { id } from './hub'
 
 export const idleMs = 15 * 60_000
 export const windowMs = 4 * 60 * 60_000
 export const policy = { idleMs, windowMs, warningMs: 120_000, heartbeatMs: 30_000 }
 export const defaultSize = 'medium'
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+// `label` and `summary` are what a client shows for a size, so that it need not know the parts.
 export const sizes = [
-  { id: 'small', cpu: 2, memoryGb: 4, diskGb: 20 },
-  { id: 'medium', cpu: 4, memoryGb: 8, diskGb: 20 },
-  { id: 'large', cpu: 8, memoryGb: 16, diskGb: 40 }
-].map((size) => ({ ...size, hourlyUsd: hourly(size.cpu, size.memoryGb, size.diskGb) }))
+  { id: 'small', name: 'Small', cpu: 2, memoryGb: 4, diskGb: 20 },
+  { id: 'medium', name: 'Medium', cpu: 4, memoryGb: 8, diskGb: 20 },
+  { id: 'large', name: 'Large', cpu: 8, memoryGb: 16, diskGb: 40 }
+].map(({ name, ...size }) => {
+  const hourlyUsd = hourly(size.cpu, size.memoryGb, size.diskGb)
+  const rate = `~${usd.format(hourlyUsd)}/hr`
+  const parts = `${size.cpu} vCPU · ${size.memoryGb} GB RAM · ${size.diskGb} GB disk`
+  return { ...size, hourlyUsd, label: `${name} · ${rate}`, summary: `${name} · ${parts} · ${rate}` }
+})
 
 export function resources(size = defaultSize) {
   const shape = sizes.find((item) => item.id === size)
@@ -41,6 +51,23 @@ export function saveState(dir: string, data: object) {
   const file = join(dir, 'state.json')
   writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600 })
   renameSync(file + '.tmp', file)
+}
+
+const named = z.strictObject({ version: z.literal(1), label })
+
+// The name that a person gave a workspace, kept beside the record of its machine.
+export function saveLabel(dir: string, value: string) {
+  durable(join(dir, 'label.json'), JSON.stringify(named.parse({ version: 1, label: value })))
+}
+
+// Only ever shown. A name that cannot be read is no name: the machine is listed all the same, and
+// nothing about what may be done with it depends on this.
+export function readLabel(dir: string): string | undefined {
+  try {
+    return named.parse(JSON.parse(readFileSync(join(dir, 'label.json'), 'utf8'))).label
+  } catch {
+    return
+  }
 }
 
 // A heartbeat and an explicit resume can come from different processes.

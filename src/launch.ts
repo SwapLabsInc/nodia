@@ -14,9 +14,17 @@ import { join } from 'node:path'
 import { agentHome, readCredential } from './auth'
 import { Fault } from './errors'
 import { exclusive, defaultSize, sizes } from './policy'
-import { hubState, startHub, snapshotId, ensureRuntime, stopManagedHub, needsRelayUpdate } from './runtime'
+import {
+  hubState,
+  startHub,
+  snapshotId,
+  ensureRuntime,
+  stopManagedHub,
+  needsRelayUpdate
+} from './runtime'
 import { acceleration, setChoice } from './acceleration'
 import { localHub } from './hub'
+import { awayMs, words, type Away } from './power'
 
 type Release = { ref: string; owner: string; imageId: string; snapshotId: string }
 declare const NODIA_RELEASE_IMAGE: Release | null
@@ -135,7 +143,65 @@ async function imageFor(client: LuxorSandbox, workspace: string, managed: boolea
   return { kind: 'build' } as const
 }
 
+type Image = Awaited<ReturnType<typeof imageFor>>
+
+// What a person is told before a VM is started, in the order it is shown. Nothing here is charged
+// for or installed without having been said first.
+function wording(plan: {
+  image: Image
+  network: 'restricted' | 'observed' | 'unknown'
+  install: boolean
+  relayUpdate: boolean
+  issue?: 'base' | 'quota'
+  awayMs: number
+}) {
+  const { image } = plan
+  const made = (at: string) =>
+    new Date(at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })
+  const notes = [
+    'Create starts a VM that is billed at the selected rate.',
+    `It can run, and be billed, for up to ${words(plan.awayMs)} after this computer goes away, ` +
+      'for example when it sleeps or is switched off.'
+  ]
+  if (image.kind === 'prebuilt') notes.push('Create uses the prebuilt Luxor image.')
+  if (plan.network === 'restricted')
+    notes.push('Luxor reports restricted networking. Git or agent connections may fail.')
+  if (plan.network === 'unknown') notes.push('Luxor has not confirmed network access for this VM.')
+  const consent = [
+    plan.install &&
+      'Allow the local tools that Luxor needs to be installed on this computer, and to access ' +
+        'local files and credentials.',
+    image.kind === 'build' &&
+      'Allow an image to be built and stored in Luxor, which is paid for. The image includes ' +
+        'the agent settings and plugins of this computer.',
+    image.kind === 'recover' &&
+      `Trust the image found in your Luxor account, with the settings saved in it (${image.id}, ` +
+        `made ${made(image.createdAt)}).`
+  ].filter((part): part is string => typeof part === 'string')
+  const blocked = plan.relayUpdate
+    ? ({
+        text:
+          'The local service that Luxor needs has to be restarted before VMs can find branches ' +
+          'and publish from worktrees. This briefly interrupts everything that is connected.',
+        label: 'Restart',
+        method: 'setup.updateRelay'
+      } as const)
+    : plan.issue
+      ? ({
+          text:
+            plan.issue === 'quota'
+              ? 'No VM size fits your current Luxor capacity. Pause a VM or review your limits.'
+              : 'This Luxor account does not offer the base image that a VM image is built from.',
+          label: plan.issue === 'quota' ? 'Refresh capacity' : 'Check again',
+          method: 'setup.status'
+        } as const)
+      : undefined
+  return { notes, consent: consent.length ? consent.join(' ') : undefined, blocked }
+}
+
 export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hubState>>) {
+  // First, and before the provider is asked anything: a VM that cannot be bounded is not planned.
+  const away = awayMs()
   const client = new LuxorSandbox({ authToken: key, baseUrl: 'https://api.luxor.ai' })
   const deadline = setTimeout(() => client.close(), 15000)
   try {
@@ -170,8 +236,10 @@ export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hub
           : undefined
     const install = hub === 'stopped'
     const relayUpdate = hub === 'managed' && needsRelayUpdate()
+    // Whoever approves this has been told how long the VM may run unattended, so that is part of
+    // what was approved.
     const approval = createHash('sha256')
-      .update(JSON.stringify([base.workspaceId, image, hub, network, relayUpdate]))
+      .update(JSON.stringify([base.workspaceId, image, hub, network, relayUpdate, away]))
       .digest('hex')
     return {
       approval,
@@ -182,7 +250,9 @@ export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hub
       available,
       install,
       issue,
-      acceleration: hub === 'external' ? undefined : acceleration(base.workspaceId)
+      acceleration: hub === 'external' ? undefined : acceleration(base.workspaceId),
+      awayMs: away,
+      ...wording({ image, network, install, relayUpdate, issue, awayMs: away })
     }
   } finally {
     clearTimeout(deadline)
@@ -193,7 +263,7 @@ export async function planLaunch(key: string, hub: Awaited<ReturnType<typeof hub
 export async function updateRelay(approval: string) {
   return exclusive(join(root, 'setup'), async () => {
     const { key } = readCredential()
-    if (!key || await hubState() !== 'managed') throw new Fault('hub')
+    if (!key || (await hubState()) !== 'managed') throw new Fault('hub')
     const plan = await planLaunch(key, 'managed')
     if (!plan.relayUpdate || plan.approval !== approval || readCredential().key !== key)
       throw new Fault('plan_changed')
@@ -205,28 +275,34 @@ export async function updateRelay(approval: string) {
   })
 }
 
+// The Luxor workspace that a key belongs to. Nothing on this computer knows it without asking.
+export async function workspaceOf(key: string, limitMs = 15000) {
+  const client = new LuxorSandbox({ authToken: key, baseUrl: 'https://api.luxor.ai' })
+  const deadline = setTimeout(() => client.close(), limitMs)
+  try {
+    return (await client.getBaseImageDefaults()).workspaceId
+  } finally {
+    clearTimeout(deadline)
+    client.close()
+  }
+}
+
 export async function configureAcceleration(revision: string, enabled: boolean) {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   return exclusive(join(root, 'setup'), async () => {
     const { key } = readCredential()
     if (!key) throw new Fault('key')
-    const client = new LuxorSandbox({ authToken: key, baseUrl: 'https://api.luxor.ai' })
-    const deadline = setTimeout(() => client.close(), 15000)
-    try {
-      const { workspaceId } = await client.getBaseImageDefaults()
-      if (
-        !workspaceId ||
-        readCredential().key !== key ||
-        acceleration(workspaceId).revision !== revision
-      )
-        throw new Fault('plan_changed')
-      setChoice(workspaceId, enabled)
-    } finally {
-      clearTimeout(deadline)
-      client.close()
-    }
+    const workspaceId = await workspaceOf(key)
+    if (
+      !workspaceId ||
+      readCredential().key !== key ||
+      acceleration(workspaceId).revision !== revision
+    )
+      throw new Fault('plan_changed')
+    setChoice(workspaceId, enabled)
   })
 }
+
 function adopt(
   image: Extract<Awaited<ReturnType<typeof imageFor>>, { kind: 'prebuilt' | 'recover' }>
 ) {
@@ -271,7 +347,15 @@ export async function prepareAndVerify(
   throw failure ?? new Fault('image')
 }
 
-export async function launchSetup(approval: string, size = defaultSize) {
+// Makes the plan again and refuses unless it is the one that was shown: `approval` names a whole
+// plan, and may only be left out for a plan that asks for no consent. `shown` is the running time
+// the person saw. Returns the running time that was approved, for the create that follows: the
+// setting may change again before that create starts, and what it would read then nobody saw.
+export async function launchSetup(
+  approval: string | undefined,
+  size = defaultSize,
+  shown?: number
+): Promise<{ awayMs: Away }> {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   return exclusive(join(root, 'setup'), async () => {
     report('Checking Luxor account, capacity and image')
@@ -282,13 +366,15 @@ export async function launchSetup(approval: string, size = defaultSize) {
       throw new Fault('hub')
     const plan = await planLaunch(key, hub)
     if (plan.relayUpdate) throw new Fault('hub', 'Restart the managed hub to update Git support.')
-    if (plan.approval !== approval) throw new Fault('plan_changed')
+    if (approval === undefined ? plan.consent !== undefined : plan.approval !== approval)
+      throw new Fault('plan_changed')
+    if (shown !== undefined && shown !== plan.awayMs) throw new Fault('plan_changed')
     if (plan.issue === 'base') throw new Fault('base')
     if (!plan.available.includes(size)) throw new Fault('quota')
     if (plan.network === 'restricted')
       report('Luxor reports restricted networking. Git and agent connections may fail.')
     if (plan.install) {
-      report('Installing AgentBox and starting the local hub')
+      report('Installing the local Luxor tools and starting the local service')
       startHub(key)
     }
     if (hub !== 'external' && (await hubState()) !== 'managed') throw new Fault('hub')
@@ -318,5 +404,6 @@ export async function launchSetup(approval: string, size = defaultSize) {
     if (!id || (plan.image.kind !== 'build' && id !== plan.image.id)) throw new Fault('image')
     if (readCredential().key !== key) throw new Fault('plan_changed')
     report('Creating the workspace')
+    return { awayMs: plan.awayMs }
   })
 }
