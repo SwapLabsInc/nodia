@@ -9,7 +9,8 @@ export type Status =
   | { kind: 'connecting' | 'live' | 'waiting' | 'refused' }
   | { kind: 'ended'; reason: string; code?: string }
 type Listener = {
-  output: (bytes: Bytes) => void
+  // `again` is output that some terminal has drawn before.
+  output: (bytes: Bytes, again: boolean) => void
   skipped: () => void
   info: (info: TerminalInfo) => void
   status: (status: Status) => void
@@ -133,10 +134,18 @@ export class TerminalSession {
     const stream = ++this.stream
     const early: [number, Bytes][] = []
     let ready = false
+    let shown = 0
     const receive = (at: number, bytes: Bytes) => {
       if (at !== this.cursor) this.listener.skipped()
-      this.cursor = at + bytes.length
-      this.listener.output(bytes)
+      const old = Math.min(bytes.length, Math.max(0, shown - at))
+      const draw = (part: Bytes, again: boolean) => {
+        if (!part.length) return
+        this.cursor = (this.cursor ?? at) + part.length
+        this.listener.output(part, again)
+      }
+      this.cursor = at
+      draw(bytes.subarray(0, old), true)
+      draw(bytes.subarray(old), false)
     }
     channel.ondata = (id, at, bytes) => {
       if (id !== stream) return
@@ -155,11 +164,13 @@ export class TerminalSession {
       )
         channel.close()
     }
-    const { cursor, gap, info } = await channel.call('terminal.attach', {
+    const attached = await channel.call('terminal.attach', {
       ...this.target,
       stream,
       cursor: this.cursor
     })
+    const { cursor, gap, info } = attached
+    shown = attached.shown
     // Left while the answer was on its way. Nobody else knows of this connection.
     if (this.closed) return channel.close()
     if (gap && this.cursor !== undefined) this.listener.skipped()

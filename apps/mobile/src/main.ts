@@ -54,11 +54,13 @@ if (app && 'serviceWorker' in navigator)
           if (installing.state === 'installed') ready(installing)
         })
       })
-      const controlled = navigator.serviceWorker.controller !== null
-      navigator.serviceWorker.addEventListener(
-        'controllerchange',
-        () => controlled && location.reload()
-      )
+      // The first worker of a first visit takes over the version that is running. Every later one
+      // brings another version, and has removed the files of this one.
+      let controlled = navigator.serviceWorker.controller !== null
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (controlled) location.reload()
+        controlled = true
+      })
     },
     () => {}
   )

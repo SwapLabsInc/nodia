@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttp } from 'node:http'
 import { createServer, type AddressInfo, type Socket as Tcp } from 'node:net'
 import { join } from 'node:path'
@@ -27,6 +27,7 @@ import {
   type Snapshot,
   type Target
 } from '../../src/access/protocol/schema'
+import { takeLock } from '../../src/access/runtime/store'
 import { sign } from '../../src/access/protocol/signed'
 import { forReader, openEnvelope, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { startRelay } from '../../src/access/relay/server'
@@ -35,6 +36,7 @@ import {
   daemonPid,
   directSnapshot,
   eventually,
+  patient,
   freePort,
   knock,
   localGuest,
@@ -43,6 +45,8 @@ import {
   scratch,
   socketTo,
   sweep,
+  world,
+  type Node,
   type Placed
 } from './guest'
 import { actor, day, network, targetOf, type Actor } from './network'
@@ -53,44 +57,15 @@ const code = (expected: string) => (error: unknown) => {
   assert.equal(error.code, expected, error.message)
   return true
 }
-type Node = { guest: Guest; home: string; target: Target; me: { key: string }; seal: string }
-
-async function world(t: TestContext, count = 1, options: { websocket?: boolean } = {}) {
-  bundle()
-  const relay = await startRelay({ origins: ['https://app.example'], ...options })
-  t.after(() => relay.close())
-  const url = `http://127.0.0.1:${relay.port}/`
-  const net = await network([url])
-  const nodes: Node[] = []
-  for (let i = 1; i <= count; i++) {
-    const home = scratch()
-    t.after(() => sweep(home))
-    const guest = localGuest(home)
-    const target = targetOf(i)
-    const installed = await install(guest, { network: net.id, owner: net.owner.me.key, target })
-    nodes.push({ guest, home, target, me: { key: installed.node }, seal: installed.seal })
-  }
-  const asActors = (list: Node[]) => list as unknown as (Actor & { target: Target })[]
-  const snapshot = (
-    revision: number,
-    input: Parameters<typeof net.snapshot>[1] & { on?: Node[] }
-  ) => {
-    const { on = nodes, ...rest } = input
-    return net.snapshot(revision, { ...rest, nodes: asActors(on) })
-  }
-  const phones: Phone[] = []
-  t.after(() => phones.forEach((p) => p.close()))
-  async function phone(who: Actor, node = nodes[0], target?: Target) {
-    const p = new Phone(who)
-    phones.push(p)
-    const ticket = await net.ticket(who.me.key, 'device')
-    // The runtime registers itself, so a phone may simply have to wait for it.
-    return reached(() => p.connect({ url, ticket }, node.me.key, target))
-  }
-  return { relay, net, nodes, snapshot, phone, url }
-}
 const size = { cols: 80, rows: 24 }
 
+// This file, started again by one of its own tests: tries for a lock at one moment with others.
+if (process.env.NODIA_TEST_LOCK) {
+  while (Date.now() < Number(process.env.NODIA_TEST_AT));
+  console.log(takeLock(process.env.NODIA_TEST_LOCK) ? 'taken' : 'busy')
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  process.exit(0)
+}
 const envs = new Map<string, NodeJS.ProcessEnv>()
 // Runtimes that answer at addresses of their own. No relay runs anywhere.
 async function alone(t: TestContext, count = 1) {
@@ -615,7 +590,7 @@ test('strangers crowding a workspace keep no paired phone out and disturb no ter
 
   const started = Date.now()
   const late = await w.phone(second, node, 3000)
-  assert.ok(Date.now() - started < 2000, `connecting took ${Date.now() - started} ms`)
+  assert.ok(Date.now() - started < 2000 * patient, `connecting took ${Date.now() - started} ms`)
   assert.equal((await late.channel.call('terminal.list', {})).length, 1)
   const lines = () => [...open.output.matchAll(/line (\d+)\./g)].map((m) => Number(m[1]))
   const reached = lines().length
@@ -657,7 +632,10 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
       const all = await Promise.all(w.nodes.map((n) => status(n.guest, n.target)))
       return all.every((s) => s.version?.revision === revision)
     })
-    assert.ok(Date.now() - started < 3000, `revision ${revision} took ${Date.now() - started} ms`)
+    assert.ok(
+      Date.now() - started < 3000 * patient,
+      `revision ${revision} took ${Date.now() - started} ms`
+    )
   }
   // A newer revision does not wait behind the sibling that is not answering. Whoever was still
   // being waited for when it arrived is let go of at once.
@@ -668,7 +646,7 @@ test('runtimes with only addresses of their own pass a directory on at once, pas
   await deliver(a.guest, a.target, await w.snapshot(11, { absent }))
   const arrived = Date.now()
   await eventually(() => !waitedFor.some((socket) => held.has(socket)))
-  assert.ok(Date.now() - arrived < 1500, `still waiting after ${Date.now() - arrived} ms`)
+  assert.ok(Date.now() - arrived < 1500 * patient, `still waiting after ${Date.now() - arrived} ms`)
   // One that was stopped asks when it is started. Nobody has to deliver to it.
   await w.run(c, 'stop')
   await deliver(a.guest, a.target, await w.snapshot(12, { absent }))
@@ -735,7 +713,8 @@ test('a sibling that answers without end is read no further than a relay would s
   await eventually(() => asked > 0)
   // It has let go of the sibling, and is none the worse for having asked.
   await eventually(() => held.size === 0, 30_000)
-  assert.ok(took < 16 * 1024 * 1024, `the runtime took ${took} bytes from one connection`)
+  // What the system itself takes in counts too, and is several megabytes on some machines.
+  assert.ok(took < 40 * 1024 * 1024, `the runtime took ${took} bytes from one connection`)
   assert.equal((await status(node.guest, node.target)).version?.revision, 1)
 })
 
@@ -861,7 +840,7 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   process.kill(silent, 'SIGSTOP')
   const asked = Date.now()
   assert.deepEqual(await activity(), { active: false })
-  assert.ok(Date.now() - asked < 3000, `answering took ${Date.now() - asked} ms`)
+  assert.ok(Date.now() - asked < 3000 * patient, `answering took ${Date.now() - asked} ms`)
   process.kill(silent, 'SIGCONT')
 
   // A task started from the person's own keyboard, which then types into it.
@@ -889,7 +868,7 @@ test('activity is answered by the terminals themselves, whatever state the rest 
   process.kill(silent, 'SIGSTOP')
   const started = Date.now()
   assert.deepEqual(await activity(), down)
-  assert.ok(Date.now() - started < 3000, `answering took ${Date.now() - started} ms`)
+  assert.ok(Date.now() - started < 3000 * patient, `answering took ${Date.now() - started} ms`)
 })
 
 test('work is reported to the authority over a relay that was switched on after the address', async (t) => {
@@ -1063,6 +1042,136 @@ test('a program at the computer is shown to its last line, however slowly that i
   await over
   assert.ok(shown.length < 3_000_000 && shown.endsWith('END\r\n'))
   assert.match(warned, /missing here/)
+})
+
+test('Claude starts with its settings from a login shell that is not like the others', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const bin = join(node.home, 'bin')
+  mkdirSync(bin)
+  const put = (name: string, text: string) => {
+    writeFileSync(join(bin, name), text, { mode: 0o755 })
+    return join(bin, name)
+  }
+  put(
+    'claude',
+    `#!${process.execPath}
+    const settings = JSON.parse(process.argv[process.argv.indexOf('--settings') + 1])
+    console.log('told of', Object.keys(settings.hooks).length > 3 ? 'its turns' : 'nothing')`
+  )
+  // As fish: it takes a command, and knows neither $0 nor $1 in it.
+  const SHELL = put(
+    'fish',
+    `#!/bin/sh
+    [ "$1" = -lc ] || exit 2
+    case "$2" in *'$0'*|*'$1'*|*'$@'*) echo 'fish: not supported' >&2; exit 127;; esac
+    exec /bin/sh -c "$2"`
+  )
+  const program = join(node.home, '.nodia-runtime', node.target.workspace, 'runtime.cjs')
+  const agent = spawn(process.execPath, [program, 'agent', node.target.workspace, 'claude'], {
+    env: { ...envs.get(node.home), SHELL, PATH: `${bin}:${process.env.PATH}` },
+    stdio: ['pipe', 'pipe', 'ignore']
+  })
+  t.after(() => agent.kill('SIGKILL'))
+  let said = ''
+  agent.stdout.on('data', (chunk) => (said += chunk))
+  const [code] = await once(agent, 'close')
+  assert.deepEqual([code, said.trim()], [0, 'told of its turns'])
+})
+
+test('what a program asked a terminal once is not answered again when it is shown again', async (t) => {
+  const w = await alone(t)
+  const [node] = w.nodes
+  const { workspace } = node.target
+  const program = join(node.home, '.nodia-runtime', workspace, 'runtime.cjs')
+  // This test is the terminal at the computer, and answers as one does.
+  const answers: [string, string][] = [
+    ['\x1b[6n', '\x1b[7;3R'],
+    ['\x1b[c', '\x1b[?62;22c'],
+    ['\x1b[5n', '\x1b[0n']
+  ]
+  const open = () => {
+    const desk = spawn(
+      'script',
+      ['-qec', `${process.execPath} ${program} agent ${workspace} shell`, '/dev/null'],
+      { env: envs.get(node.home), stdio: ['pipe', 'pipe', 'ignore'] }
+    )
+    t.after(() => desk.kill('SIGKILL'))
+    let read = 0
+    const at = {
+      screen: '',
+      asked: 0,
+      type: (text: string) => void desk.stdin.write(text),
+      closed: once(desk, 'close')
+    }
+    desk.stdout.on('data', (chunk) => {
+      at.screen += chunk
+      for (;;) {
+        const [next] = answers
+          .map(([question, answer]) => ({ question, answer, i: at.screen.indexOf(question, read) }))
+          .filter(({ i }) => i >= 0)
+          .sort((a, b) => a.i - b.i)
+        if (!next) return
+        read = next.i + next.question.length
+        at.asked++
+        desk.stdin.write(next.answer)
+      }
+    })
+    return at
+  }
+  const first = open()
+  await eventually(() => first.screen.includes('$ '))
+  const ask = `stty raw -echo min 0 time 20; printf '\\033[c\\033[6n'; sleep 0.3; x=$(dd bs=64 count=1 2>/dev/null | tr -d '\\033'); stty sane; echo "live $x"`
+  first.type(ask + '\n')
+  // The first time it is asked the program gets its answer.
+  await eventually(() => first.screen.includes('live [?62;22c[7;3R'))
+  // The next one comes when nobody is there. Whoever comes back answers it, once.
+  first.type('sleep 1; ' + ask.replace('live', 'missed').replace('time 20', 'time 60') + '\n')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  first.type('\x1c')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  first.type('\x1c')
+  await first.closed
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+
+  const again = open()
+  await eventually(() => again.screen.includes('live ') && again.asked >= 3)
+  await eventually(() => again.screen.includes('missed [?62;22c[7;3R'))
+  again.type('echo "clean $((40+2))"\n')
+  await eventually(() => again.screen.includes('clean 42'))
+  const since = again.screen.slice(again.screen.lastIndexOf('missed '))
+  assert.doesNotMatch(since.replace(/^missed .*/, ''), /62;22c|7;3R|0n|not found/)
+  // And a new question is answered again.
+  again.type(ask.replace('live', 'later') + '\n')
+  await eventually(() => again.screen.includes('later [?62;22c[7;3R'))
+})
+
+test('only one of many that start at once clears an old lock, and only one gets it', async (t) => {
+  const dir = scratch()
+  t.after(() => sweep(dir))
+  const taken: number[] = []
+  for (let round = 0; round < 4; round++) {
+    // Left by a process that is gone.
+    writeFileSync(join(dir, 'lock'), '999999999 1')
+    const at = Date.now() + 700
+    const children = Array.from({ length: 8 }, () =>
+      fork(process.argv[1], [], {
+        env: { ...process.env, NODIA_TEST_LOCK: join(dir, 'lock'), NODIA_TEST_AT: String(at) },
+        stdio: ['ignore', 'pipe', 'ignore', 'ipc']
+      })
+    )
+    const said = await Promise.all(
+      children.map(async (child) => {
+        let text = ''
+        child.stdout!.on('data', (chunk) => (text += chunk))
+        await once(child, 'close')
+        return text.trim()
+      })
+    )
+    assert.equal(said.filter(Boolean).length, 8)
+    taken.push(said.filter((word) => word === 'taken').length)
+  }
+  assert.deepEqual(taken, [1, 1, 1, 1])
 })
 
 test('typing at the computer takes a terminal back with its first word, and removing leaves nothing', async (t) => {

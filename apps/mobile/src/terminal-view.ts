@@ -1,3 +1,4 @@
+import { withoutReplies } from '../../../src/access/protocol/replies'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import type { Bytes } from '../../../src/access/protocol/bytes'
@@ -65,7 +66,8 @@ const theme = () => (options.terminal === 'dark' || isDark() ? dark : light)
 export type TerminalView = {
   element: HTMLElement
   keys: HTMLElement
-  write: (bytes: Bytes, drawn: () => void) => void
+  // `again`: some terminal has drawn this before, and has answered whatever was asked in it.
+  write: (bytes: Bytes, again: boolean, drawn: () => void) => void
   note: (text: string) => void
   fit: () => { cols: number; rows: number } | undefined
   editable: (on: boolean) => void
@@ -131,7 +133,12 @@ export function terminalView(events: Events): TerminalView {
     }
     events.type(text)
   }
-  terminal.onData(send)
+  let again = 0
+  terminal.onData((text) => {
+    // Only answers are left out. What a person types meanwhile never looks like one.
+    const typed = again ? withoutReplies(text) : text
+    if (typed) send(typed)
+  })
   // Keys that move. With a modifier they are sent the way xterm programs expect them.
   const moving = (plain: string, letter: string) => () => {
     const m = modifier()
@@ -410,7 +417,13 @@ export function terminalView(events: Events): TerminalView {
   return {
     element: screen,
     keys,
-    write: (bytes, drawn) => terminal.write(bytes, drawn),
+    write(bytes, old, drawn) {
+      if (old) terminal.write('', () => again++)
+      terminal.write(bytes, () => {
+        if (old) again--
+        drawn()
+      })
+    },
     note: (text) => terminal.write(`\r\n\x1b[2m${text}\x1b[0m\r\n`),
     fit() {
       const size = fit.proposeDimensions()
