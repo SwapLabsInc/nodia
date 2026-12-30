@@ -65,6 +65,15 @@ export function guestDoctor(
         status: 'warn',
         message: 'The Git relay could not verify push access.'
       })
+    ],
+    [
+      '{"version":1,"fetch":"ok","push":"elsewhere"}',
+      answer(fetched, {
+        id: 'git.push',
+        status: 'fail',
+        message: 'This branch pushes to a remote other than origin, which this VM cannot reach.',
+        remediation: 'Push to origin here, or push the branch from the host.'
+      })
     ]
   ]
   const unknown = unfetched('Could not verify the Git relay.', 'Check the Luxor setup and retry.')
@@ -80,6 +89,13 @@ if [[ -z "$common" || "$(readlink -f -- "$common")" != '${repository}' ]]; then
   exit 0
 fi
 report=$(timeout 32 '${check}' </dev/null 2>/dev/null) || report=
+# The check knows about origin alone. The relay refuses a push that would go anywhere else.
+branch=$(/usr/bin/git symbolic-ref --quiet --short HEAD) || branch=
+remote=$(/usr/bin/git config "branch.$branch.pushRemote" || /usr/bin/git config remote.pushDefault ||
+  /usr/bin/git config "branch.$branch.remote" || echo origin)
+if [[ "$remote" != origin && "$report" == *'"fetch":"ok"'* ]]; then
+  report=\${report/%'"push":"'*/'"push":"elsewhere"}'}
+fi
 case "$report" in
 ${found.map(([report, line]) => `  '${report}') echo '${line}' ;;`).join('\n')}
   *) echo '${unknown}' ;;

@@ -1169,6 +1169,21 @@ if (process.env.NODIA_ORCA_STANDIN) {
     assert.deepEqual(said('echo "token=SECRET in /home/somebody"'), fetchFailed)
     assert.deepEqual(said('echo SECRET >&2; exit 3'), fetchFailed)
     assert.deepEqual(found('ok', 'SECRET'), fetchFailed)
+    // Origin may well be writable. A plain push of this branch goes elsewhere all the same.
+    const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args])
+    git('symbolic-ref', 'HEAD', 'refs/heads/topic')
+    git('config', 'branch.topic.remote', 'origin')
+    git('config', 'branch.topic.pushRemote', 'fork')
+    assert.deepEqual(found('ok', 'allowed'), [
+      ['git.fetch', 'pass'],
+      ['git.push', 'fail']
+    ])
+    assert.deepEqual(found('failed', 'unknown'), fetchFailed)
+    git('config', 'branch.topic.pushRemote', 'origin')
+    assert.deepEqual(found('ok', 'allowed'), [
+      ['git.fetch', 'pass'],
+      ['git.push', 'pass']
+    ])
     // Another checkout than the workspace's own has nothing to report, and is not even checked.
     assert.deepEqual(said('touch "$0.ran"', elsewhere), [])
     assert.deepEqual(said('touch "$0.ran"', dir), [])
