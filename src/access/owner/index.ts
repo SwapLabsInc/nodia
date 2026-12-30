@@ -22,7 +22,7 @@ import {
   sync
 } from './publish'
 import { serving } from './reach'
-import { change, configured, initialise, ownerKeys, read, type State } from './state'
+import { abandoned, change, configured, initialise, ownerKeys, read, type State } from './state'
 
 export { accessCli, accessUsage } from './cli'
 
@@ -33,10 +33,18 @@ export function capabilities(): AccessResult<'access.capabilities'> {
   const relay = state?.relay ?? (NODIA_RELAY_URL || undefined)
   const app = state?.app ?? (NODIA_APP_URL || publishedApp())
   // A relay needs nothing else. Without one the phone meets this computer in a workspace that runs,
-  // as far as the registry and the last directory know.
+  // as far as the registry and the last directory know. A registry that cannot be read is not a
+  // registry without workspaces: starting to pair finds out.
+  const registered = () => {
+    try {
+      return inventory().some((entry) => entry.state === 'running')
+    } catch {
+      return true
+    }
+  }
   const somewhere =
     relay !== undefined ||
-    inventory().some((entry) => entry.state === 'running') ||
+    registered() ||
     (state?.rows ?? []).some((row) => row.observed.value === 'running')
   return {
     protocol: 1,
@@ -80,6 +88,8 @@ async function start(
     s.app = app
     learn(s, r.labels)
   })
+  // An invitation whose process is gone is cleared away first, with what it left behind.
+  if (abandoned(read()).length) await sync().catch(() => {})
   const state = read()
   const found = await discover(state)
   const shown = (workspace: string) =>

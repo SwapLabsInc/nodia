@@ -16,7 +16,7 @@ import { createInterface } from 'node:readline'
 import { text as readAll } from 'node:stream/consumers'
 import { z } from 'zod'
 import { Fault } from '../../errors'
-import { serveHere } from '../address'
+import { serveHere, tailscaleHere } from '../address'
 import { durable } from '../local/files'
 import { dial, LocalPeer } from '../local/peer'
 import { accept } from '../protocol/channel'
@@ -43,6 +43,7 @@ import { sign } from '../protocol/signed'
 import { checkSealKey, forReader } from '../protocol/snapshot'
 import { startRelay, type Relay } from '../relay/server'
 import { accessResults, type AccessResult } from '../contract'
+import { frontDoor } from './door'
 import { discover } from './inventory'
 import { conclude, isTaken, publish, reconcile, replication, tell, windowMs } from './publish'
 import { endPairing, within } from './reach'
@@ -106,7 +107,14 @@ export async function runBroker() {
   let deferred: (() => void) | undefined
   let closing = false
   let own: Relay | undefined
+  let door: Awaited<ReturnType<typeof frontDoor>> | undefined
   const links = new Set<RelayLink>()
+  // Who Tailscale said was calling, for everything that came in through this computer's address,
+  // and the account this computer is in. Shown beside the number, never in its place.
+  const callers = new Set<string>()
+  let account: string | undefined
+  const sameAccount = () =>
+    account && callers.size === 1 && callers.has(account) ? account : undefined
 
   const status = (): Status => ({
     invitation: input.id,
@@ -114,7 +122,12 @@ export async function runBroker() {
     expiresAt: input.expiresAt,
     candidate:
       state === 'verify' && candidate
-        ? { label: candidate.label, platform: candidate.platform, verification: candidate.digits }
+        ? {
+            label: candidate.label,
+            platform: candidate.platform,
+            verification: candidate.digits,
+            account: sameAccount()
+          }
         : undefined,
     device: winner?.key,
     reason
@@ -216,9 +229,6 @@ export async function runBroker() {
         if (input.include === 'all') s.include = 'all'
         s.selected = [...new Set([...s.selected, ...input.selected])]
         if (input.relay) s.relay = input.relay
-        // From now on the phone decides what is kept, not the invitation it came through.
-        const mine = s.pairings?.find((p) => p.invitation === input.id)
-        if (mine) Object.assign(mine, { paired: true, workspace: undefined })
         s.devices = [
           ...s.devices.filter((d) => d.key !== device),
           {
@@ -248,6 +258,11 @@ export async function runBroker() {
       const host =
         meet.kind === 'workspace' && read().nodes.find((n) => n.workspace === meet.workspace)
       if (host) await within(5000, tell(snapshot, new Set([host.key])))
+      // From now on the phone decides what is kept, not the invitation it came through.
+      await change((s) => {
+        const mine = s.pairings?.find((p) => p.invitation === input.id)
+        if (mine) Object.assign(mine, { paired: true, workspace: undefined })
+      })
       winner = { key: device, seal: chosen.seal, snapshot: forReader(snapshot, device) }
     } catch (error) {
       // Half let in would be the worst outcome: a member that nobody believes exists.
@@ -334,14 +349,17 @@ export async function runBroker() {
       origins: [new URL(meet.app).origin],
       only: { host: owner.key, owner: owner.key, routes: () => [] }
     })
-    const { port } = own
-    const at = `127.0.0.1:${port}`
+    const at = `127.0.0.1:${own.port}`
+    door = await frontDoor(own.port, (login) => callers.add(login ?? ''))
+    const { port } = door
     await change((s) => {
       const mine = s.pairings?.find((p) => p.invitation === input.id)
       if (!mine) throw new Fault('invitation')
       mine.here = port
     })
     const { url } = await serveHere(port).ensure()
+    const here = await tailscaleHere().catch(() => undefined)
+    account = here?.state === 'ready' ? here.account : undefined
     own.core.names = [new URL(url).host, at]
     await lodge(`http://${at}/`, secret, true, true)
     return url
@@ -371,6 +389,7 @@ export async function runBroker() {
   } catch (error) {
     closing = true
     for (const link of links) link.close()
+    await door?.close()
     await own?.close()
     // Only words that were written for a person leave this process.
     const reason = error instanceof AccessFault ? error.message.slice(0, 200) : undefined
@@ -409,6 +428,7 @@ export async function runBroker() {
   for (const link of links) link.close()
   server.close()
   rmSync(path, { force: true })
+  await door?.close()
   await own?.close()
   // With a phone paired, only a server that was this invitation's own is left to take away.
   if ((state as Status['state']) === 'paired' && !own) await change((s) => endPairing(s, input.id))

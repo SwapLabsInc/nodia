@@ -10,7 +10,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs'
-import { connect as dial } from 'node:net'
+import { connect as dial, createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
 import { exportKeys, generateKeys, identity, networkId } from '../../src/access/protocol/keys'
@@ -961,11 +961,50 @@ describe('without a relay', { concurrency: true }, () => {
       const [port] = ts.served()
       assert.deepEqual(ts.served(), [stateOf(pc).pairings[0].here])
       assert.equal(await meetOf(invited.link), `https://127.0.0.1:${port}/`)
-      // Nobody but a phone with this invitation gets anywhere there.
+      // Tailscale passes each request on with the account of whoever sent it. This is that part
+      // of it: the phone comes in through here, as somebody of the account this computer is in.
+      const signedIn = (login: string) =>
+        new Promise<string>((resolve) => {
+          const proxy = createServer((socket) => {
+            const inner = dial(port, '127.0.0.1')
+            socket.once('data', (first) => {
+              const [line, ...rest] = first.toString('latin1').split('\r\n')
+              inner.write([line, `Tailscale-User-Login: ${login}`, ...rest].join('\r\n'), 'latin1')
+              socket.pipe(inner).pipe(socket)
+            })
+            for (const side of [socket, inner]) side.on('error', () => socket.destroy())
+          })
+          undo(() => proxy.close())
+          proxy.listen(0, '127.0.0.1', () =>
+            resolve(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/`)
+          )
+        })
+      const { invitationLink, readInvitation } = await import('../../src/access/protocol/pairing')
+      const through = async (login: string) =>
+        invitationLink(defaultApp, {
+          ...readInvitation(invited.link, defaultApp),
+          meet: await signedIn(login)
+        })
+      const candidate = async () =>
+        (await pc.rpc({ method: 'access.pair.status', invitation: invited.invitation })).candidate
       const digits = Promise.withResolvers<string>()
-      const pairing = pairPhone(phone, invited, digits.resolve)
+      const pairing = pairPhone(phone, { link: await through('ada@example.com') }, digits.resolve)
       pairing.catch(digits.reject)
-      await approve(pc, invited.invitation, await digits.promise)
+      const shown = await digits.promise
+      // The account is told beside the number, which is asked for all the same.
+      assert.deepEqual(await eventually(candidate), {
+        label: 'Test phone',
+        platform: 'iOS',
+        verification: shown,
+        account: 'ada@example.com'
+      })
+      // Somebody from another account knocks, and from then on no account is named at all.
+      await assert.rejects(
+        pairPhone(await actor(), { link: await through('eve@example.net') }, () => {})
+      )
+      assert.equal((await candidate())!.account, undefined)
+      assert.equal((await candidate())!.verification, shown)
+      await approve(pc, invited.invitation, shown)
       const paired = await pairing
       if (!made) return assert.deepEqual(paired.view.rows, [])
       await settled(pc, 1)
