@@ -318,7 +318,9 @@ const cases: Record<string, (w: World) => Promise<void>> = {
       status: 'SUCCEEDED',
       stdout: JSON.stringify({ active: false, inputAt: Date.now() + hour })
     })
+    // Typing that is too old to count takes nothing away from what a running build earns.
     build.building = true
+    build.runtime = quiet.runtime
     const stopped = [quiet, silent, bare, lost, ahead, failed, odd]
     for (const m of [agent, typed, build, ...stopped]) assert.equal(m.state, 'RUNNING')
 
@@ -329,6 +331,7 @@ const cases: Record<string, (w: World) => Promise<void>> = {
     assert.equal(row(last, typed).deadline, input + idle)
     // A build is protected inside the four hour window, as it is while the computer stays on.
     assert.equal(row(last, build).state, 'RUNNING')
+    assert.equal(row(last, build).deadline, Date.now() + idle)
     for (const m of stopped) {
       assert.equal(row(last, m).state, 'PAUSED')
       assert.equal(m.stoppedBy, 'computer')

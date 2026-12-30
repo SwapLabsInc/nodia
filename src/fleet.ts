@@ -119,7 +119,7 @@ async function updateLease(session: Session, vm: Candidate, dir: string, req: Re
       : previous
         ? undefined
         : 'refresh'
-  let seen: number | undefined
+  let since: number | undefined
   if (previous && !reason) {
     const now = Date.now()
     const until = Math.min(previous.limitAt, previous.idleAt)
@@ -127,8 +127,11 @@ async function updateLease(session: Session, vm: Candidate, dir: string, req: Re
     // Ask the machine only near its deadline. After this computer was away that deadline can be
     // long past while an agent or somebody on a phone is still at work there.
     if (until - now <= 180000) {
-      seen = await seenAt(session, dir, vm)
-      if (seen !== undefined && seen + policy.idleMs > Math.max(until, now)) reason = 'active'
+      const seen = await seenAt(session, dir, vm)
+      if (seen !== undefined && seen + policy.idleMs > Math.max(until, now)) {
+        reason = 'active'
+        since = seen
+      }
       // A build defers the idle deadline and never the limit. Not knowing defers nothing.
       else if (
         previous.limitAt !== until &&
@@ -161,7 +164,7 @@ async function updateLease(session: Session, vm: Candidate, dir: string, req: Re
     // Without a readable choice the lease is the only bound: the shortest one, and never a guess.
     unreadable = error
   }
-  if (reason) saveState(dir, await arm(session, box, away, previous, reason, seen))
+  if (reason) saveState(dir, await arm(session, box, away, previous, reason, since))
   else await bound(session, previous!, away)
   vm.timeoutAt = session.timeoutAt.getTime()
   return unreadable
