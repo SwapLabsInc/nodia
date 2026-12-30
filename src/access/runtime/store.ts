@@ -30,6 +30,8 @@ export const enrollment = z.strictObject({
         port: z.number().int().min(1).max(65535)
       }),
       url: relayUrl,
+      // Other public addresses that lead to this same port, such as one shared by a whole network.
+      also: z.array(relayUrl).max(4).optional(),
       origins: z.array(relayUrl).min(1).max(8)
     })
     .optional()

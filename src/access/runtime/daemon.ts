@@ -171,12 +171,12 @@ export async function runDaemon(workspace: string, program: string) {
   chmodSync('control.sock', 0o600)
 
   if (saved.direct) {
-    const { listen, origins, url } = saved.direct
+    const { listen, origins, url, also = [] } = saved.direct
     direct = await startRelay({
       ...listen,
       origins: origins.map((o) => new URL(o).origin),
-      // Its public address, and the loopback one that this runtime itself uses.
-      names: [new URL(url).host, `127.0.0.1:${listen.port}`],
+      // Its public addresses, and the loopback one that this runtime itself uses.
+      names: [...[url, ...also].map((u) => new URL(u).host), `127.0.0.1:${listen.port}`],
       only: {
         host: replica.me.key,
         owner: saved.owner,

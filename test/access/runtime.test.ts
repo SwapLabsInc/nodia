@@ -751,17 +751,21 @@ test('reinstalling with another address, another name or none takes effect and e
   const moved = `http://127.0.0.1:${port}/`
   const answer = (url: string, name: string) =>
     knock(url, who.me, ticket, name).catch(() => undefined)
+  const there = {
+    listen: { host: '127.0.0.1', port },
+    url: 'https://two.example/',
+    origins: ['https://app.example/']
+  }
   const again = await install(node.guest, {
     ...input,
-    direct: {
-      listen: { host: '127.0.0.1', port },
-      url: 'https://two.example/',
-      origins: ['https://app.example/']
-    }
+    direct: { ...there, also: ['https://home.example/'] }
   })
   assert.equal(again.node, node.me.key)
-  // Nothing was delivered again. The runtime answers where it was told to, by the names it has now.
+  // Nothing was delivered again. The runtime answers where it was told to, by the names it has now:
+  // its own, and a second one that leads to the same port.
   assert.equal(await eventually(() => answer(moved, 'two.example')), 'welcome')
+  assert.equal(await answer(moved, 'home.example'), 'welcome')
+  assert.equal(await answer(moved, 'elsewhere.example'), 'unauthorized')
   assert.equal(await answer(moved, `127.0.0.1:${port}`), 'welcome')
   assert.equal(await answer(moved, new URL(node.url).host), 'unauthorized')
   assert.equal(await answer(node.url, new URL(node.url).host), undefined)
@@ -773,6 +777,11 @@ test('reinstalling with another address, another name or none takes effect and e
   await after.attach(listed)
   await after.write(listed, 'echo again=$$\n')
   assert.equal((await after.sees(/again=(\d+)/))[1], pid)
+
+  // The second name can be taken away again while the first stays.
+  await install(node.guest, { ...input, direct: there })
+  assert.equal(await eventually(() => answer(moved, 'two.example')), 'welcome')
+  assert.equal(await answer(moved, 'home.example'), 'unauthorized')
 
   await install(node.guest, input)
   await eventually(async () => (await answer(moved, `127.0.0.1:${port}`)) === undefined)

@@ -101,8 +101,14 @@ export async function install(
     network: string
     owner: string
     target: Target
-    // Serves this one runtime at an address the operator already exposes over TLS.
-    direct?: { listen: { host: string; port: number }; url: string; origins: string[] }
+    // Serves this one runtime at an address the operator already exposes over TLS. `also` lists up
+    // to 4 more addresses that lead to the same port. A phone may come in through any of them.
+    direct?: {
+      listen: { host: string; port: number }
+      url: string
+      also?: string[]
+      origins: string[]
+    }
   }
 ): Promise<Installed> {
   const bundle = Buffer.from(runtimeBundle())
