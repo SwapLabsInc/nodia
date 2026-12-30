@@ -68,6 +68,10 @@ async function dial(replica: Replica, url: string, peer: string, signal: AbortSi
           identity: replica.me,
           ticket,
           denials,
+          // Whoever answers there is a sibling, and that may be one that was broken into. Over
+          // HTTP a reply is read no further than a relay would send. The platform's WebSocket
+          // takes a single message of over a hundred megabytes before it gives up.
+          transport: 'http',
           signal: reaching.signal
         })
         break
