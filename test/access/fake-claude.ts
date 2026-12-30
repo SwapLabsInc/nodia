@@ -488,7 +488,7 @@ async function main() {
     if (reason === 'aborted') say('Interrupted')
     await raise('turn.complete', $, { turnId, reason, isAborted: reason === 'aborted' }, (e) => e)
     running = undefined
-    hooked('Stop')
+    hooked('Stop', { background_tasks: Array(helpers).fill({ type: 'subagent' }) })
     // Idle after every turn, also when a prompt waits for it.
     if (!helpers) state('idle')
     const next = waiting.shift()

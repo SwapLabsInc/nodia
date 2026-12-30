@@ -1,7 +1,7 @@
 import { basename, dirname } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { dial } from '../local/peer'
-import { movedFrom, onScreen } from './chat/bridge'
+import { movedFrom } from './chat/bridge'
 import { loose, words } from './chat/rows'
 
 // `runtime.cjs hook STATE`, started by Claude Code when a session begins, works or stops. It runs inside
@@ -18,9 +18,14 @@ export async function hook(state: string) {
   }
   // A conversation that is made shorter begins again, in the middle of the work.
   if (event.source === 'compact') return
+  // A helper that works on beside it begins another turn when it is done.
+  const tasks = Array.isArray(event.background_tasks) ? event.background_tasks : []
+  if (tasks.some((task) => loose(task).type === 'subagent')) state = 'active'
   const session = words(event.session_id)?.slice(0, 200)
-  // Sessions in the background of this terminal have the same hooks and the same socket.
-  const more = session && !onScreen(socket) ? { behind: true, from: movedFrom() } : {}
+  // Sessions in the background of this terminal have the same hooks and the same socket, and a folder
+  // for their job.
+  const behind = session !== undefined && process.env.CLAUDE_JOB_DIR !== undefined
+  const more = behind ? { behind, from: movedFrom() } : {}
   // A socket's full path may be longer than the system allows. Its name never is.
   process.chdir(dirname(socket))
   const peer = await dial(basename(socket))

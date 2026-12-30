@@ -130,6 +130,9 @@ async function talking(t: TestContext, env?: Record<string, string>) {
 
 test('a workspace is at work as long as any session of its agent is', async (t) => {
   const w = await workspace(t)
+  const who = await actor()
+  await w.publish(1, [who])
+  const p = await w.phone(who)
   const at = await w.terminal({}, { NODIA_TEST_BEHIND_MS: '1500' })
   const { peer } = w.speaker(at)
   const hook = (state: 'active' | 'idle', session?: string, more = {}) =>
@@ -160,9 +163,22 @@ test('a workspace is at work as long as any session of its agent is', async (t) 
   await hook('active', 'killed', behind)
   assert.equal(await active(), true)
   await eventually(async () => !(await active()))
-  // A hook from before sessions were told apart.
+  // A hook from before sessions were told apart. And a turn that somebody stops: no hook says so.
   await hook('active')
   assert.equal(await active(), true)
+  const agent = w.speaker(at)
+  await agent.says({ do: 'chat.join', session: 'front' })
+  await agent.says({ do: 'chat.ended', how: 'aborted' })
+  assert.equal(await active(), false)
+  // The program on the screen ends, and a session in the background works on.
+  await hook('active', 'fork', behind)
+  w.end(at)
+  await eventually(async () => (await p.channel.call('terminal.list', {}))[0].state === 'exited')
+  await hook('active', 'fork', behind)
+  assert.equal(await active(), true)
+  await hook('idle', 'fork', behind)
+  await hook('active', 'front')
+  assert.equal(await active(), false)
 })
 
 test('a message from a phone becomes a turn of the agent, and the phone reads all of it', async (t) => {

@@ -580,6 +580,9 @@ test('a helper agent asks at the computer only, and what it says is its own', as
   await c.until(() => c.shows('Do you want to proceed?'))
   await c.drawn()
   assert.deepEqual(c.asks, [])
+  // And its hooks have not called the terminal idle since the prompt: the helper is at work.
+  const states = c.acts.map(({ state }) => state)
+  assert.ok(!states.slice(states.indexOf('active')).includes('idle'), String(states))
   // No turn of the main agent is running that a phone could stop.
   assert.deepEqual(c.told.at(-1), { do: 'chat.state', status: 'waiting' })
   c.type('\r')
@@ -593,6 +596,7 @@ test('a helper agent asks at the computer only, and what it says is its own', as
     `person do-helper,tool Agent running,tool done,${finished}`
   )
   assert.match(String(said.slice(4)), /^agent [^,]*$/)
+  await c.until(() => c.acts.at(-1)?.state === 'idle')
   assert.ok(existsSync(join(c.work, 'made')))
   assert.deepEqual(c.asks, [])
 })

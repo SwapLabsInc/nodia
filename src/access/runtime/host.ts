@@ -105,8 +105,9 @@ const notConfirmed =
   'The agent was given this message from a phone and never said so. It may not have run:'
 
 // The conversation of the agent in one terminal: what its adapter reports is kept here, and phones
-// read it, send into it and answer its requests through the daemon. `typed` counts as a person's input.
-function chatOf(spec: Launch, typed: () => void) {
+// read it, send into it and answer its requests through the daemon. `typed` counts as a person's input,
+// and `cutOff` is a turn that somebody stopped: the agent's own hooks say nothing about that.
+function chatOf(spec: Launch, typed: () => void, cutOff: () => void) {
   const planned = spec.chat !== undefined && spec.chat.why === undefined
   let journal = new Journal()
   let adapter: Viewer | undefined
@@ -337,6 +338,7 @@ function chatOf(spec: Launch, typed: () => void) {
       if (ordered) stopped = undefined
       else if (said.how === 'aborted') halted = true
       if (said.turn === undefined || said.turn === turn) turn = undefined
+      if (said.how === 'aborted') cutOff()
       if (said.text) journal.upsert({ kind: 'note', text: said.text }, Date.now())
     } else sent(said.send, said.how)
     pair()
@@ -543,7 +545,10 @@ export async function hostTerminal(dir: string, spec: Launch) {
   const heard = new Set<string>()
   const viewers = new Set<Viewer>()
   const writes = new Map<string, string[]>()
-  const chat = chatOf(spec, typed)
+  const chat = chatOf(spec, typed, () => {
+    state = 'idle'
+    announce()
+  })
 
   const save = () =>
     durable(
@@ -574,7 +579,8 @@ export async function hostTerminal(dir: string, spec: Launch) {
     cols,
     rows,
     writer,
-    activity: exited ? 'idle' : behind.size ? 'active' : state,
+    // The agent goes on in the background when the program on the screen has ended.
+    activity: behind.size ? 'active' : exited ? 'idle' : state,
     inputAt,
     workedAt
   })
@@ -643,7 +649,9 @@ export async function hostTerminal(dir: string, spec: Launch) {
     }
     announce()
     chat.end()
-    setTimeout(finish, stopping ? 0 : keepExitedMs)
+    // Whatever works in the background says so here, and nowhere else.
+    const end = () => void (behind.size ? setTimeout(end, 60_000) : finish())
+    setTimeout(stopping ? finish : end, stopping ? 0 : keepExitedMs)
   })
 
   function resize(next: { cols: number; rows: number }) {
@@ -710,10 +718,12 @@ export async function hostTerminal(dir: string, spec: Launch) {
         return {}
       case 'activity':
         // Sent by the hooks that this process gave the agent it started.
-        if (spec.kind === 'claude' && !exited) {
+        if (spec.kind === 'claude') {
           const next = activity.parse(message.state)
           const session = typeof message.session === 'string' ? message.session : undefined
-          if (session && message.behind === true) {
+          const hidden = session !== undefined && message.behind === true
+          if (exited && !hidden) return {}
+          if (hidden) {
             // At its first word: the one on the screen was moved there, and says nothing more here.
             if (front && message.from === front && !heard.has(session)) state = 'idle'
             heard.add(session)
@@ -728,7 +738,7 @@ export async function hostTerminal(dir: string, spec: Launch) {
             state = next
             front = session
           }
-          chat.alive()
+          if (!exited) chat.alive()
           if (next === 'active') workedAt = Date.now()
           announce()
         }
