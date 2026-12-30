@@ -261,6 +261,9 @@ async function manage(args: string[]) {
         throw new Error(
           'This forgets every phone and creates a new network. Pass --confirm, then pair again.'
         )
+      // Its leases would stay, with nothing left here that could end them.
+      if (delegations().length)
+        throw new Error('Remove the lifecycle authority first with nodia access authority remove.')
       if (configured()) {
         // First every phone is revoked, and every workspace that can be reached hears of it. What
         // follows can fail half way or leave something behind, and then no phone uses it.

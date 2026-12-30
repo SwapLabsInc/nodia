@@ -297,6 +297,23 @@ async function relayed4(t: TestContext) {
   const [way] = relayed(after.view.routes).slice(-1)
   const node = after.view.rows[0].node!
   const last = await new Phone(kept).connect({ url, ticket: way.ticket }, node)
+  // Not while an authority holds a lease: with everything forgotten, nothing here could end it.
+  // This one has not answered, so no pass touches the record of what it holds.
+  const service = await actor()
+  const set = ['access', 'authority', 'set', `--key=${service.me.key}`, `--seal=${service.seal}`]
+  assert.equal((await pc.nodia([...set, one.workspaceId])).code, 0)
+  const { workspace, incarnation, generation } = after.view.rows[0]
+  const lease = { workspace, incarnation, generation, instance: 'box.vm', epoch: 0 }
+  writeFileSync(
+    join(pc.home, '.nodia', 'access', 'delegations.json'),
+    JSON.stringify({ version: 1, delegations: [{ ...lease, authority: service.me.key }] }),
+    { mode: 0o600 }
+  )
+  const refused = await pc.nodia(['access', 'reset', '--confirm'])
+  assert.notEqual(refused.code, 0)
+  assert.match(refused.stderr, /authority remove/)
+  assert.deepEqual(await last.channel.call('terminal.list', {}), [])
+  assert.equal((await pc.nodia(['access', 'authority', 'remove', '--force'])).code, 0)
   const reset = await pc.nodia(['access', 'reset', '--confirm'])
   assert.equal(reset.code, 0, reset.stderr)
   await last.channel.closed
