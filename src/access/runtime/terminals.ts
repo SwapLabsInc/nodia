@@ -6,6 +6,7 @@ import { hex, random } from '../protocol/bytes'
 import { AccessFault, faults, type TerminalInfo } from '../protocol/schema'
 import { record, type HostInfo, type HostRecord, type Launch } from './host'
 import { dial, type LocalPeer } from '../local/peer'
+import { takeLock } from './store'
 
 const maxTerminals = 32
 type Kind = TerminalInfo['kind']
@@ -108,7 +109,20 @@ export class Terminals {
       })
     )
   }
-  async create(
+  // One after the other, whoever asks: the phones through the daemon, and each command at the computer.
+  // Otherwise every one of them sees the last free place, and there are more than a list can hold.
+  async create(...asked: Parameters<Terminals['begin']>): Promise<HostInfo> {
+    for (let tries = 0; !takeLock('create.lock'); tries++) {
+      if (tries === 100) throw new AccessFault('unavailable', 'Another terminal is being started')
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    try {
+      return await this.begin(...asked)
+    } finally {
+      rmSync('create.lock', { force: true })
+    }
+  }
+  private async begin(
     input: {
       kind: Kind
       title?: string

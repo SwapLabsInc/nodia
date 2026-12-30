@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttp } from 'node:http'
@@ -27,6 +27,7 @@ import {
   type Snapshot,
   type Target
 } from '../../src/access/protocol/schema'
+import { takeLock } from '../../src/access/runtime/store'
 import { sign } from '../../src/access/protocol/signed'
 import { forReader, openEnvelope, verifySnapshot } from '../../src/access/protocol/snapshot'
 import { startRelay } from '../../src/access/relay/server'
@@ -91,6 +92,13 @@ async function world(t: TestContext, count = 1, options: { websocket?: boolean }
 }
 const size = { cols: 80, rows: 24 }
 
+// This file, started again by one of its own tests: tries for a lock at one moment with others.
+if (process.env.NODIA_TEST_LOCK) {
+  while (Date.now() < Number(process.env.NODIA_TEST_AT));
+  console.log(takeLock(process.env.NODIA_TEST_LOCK) ? 'taken' : 'busy')
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  process.exit(0)
+}
 const envs = new Map<string, NodeJS.ProcessEnv>()
 // Runtimes that answer at addresses of their own. No relay runs anywhere.
 async function alone(t: TestContext, count = 1) {
@@ -1165,6 +1173,34 @@ test('what a program asked a terminal once is not answered again when it is show
   // And a new question is answered again.
   again.type(ask.replace('live', 'later') + '\n')
   await eventually(() => again.screen.includes('later [?62;22c[7;3R'))
+})
+
+test('only one of many that start at once clears an old lock, and only one gets it', async (t) => {
+  const dir = scratch()
+  t.after(() => sweep(dir))
+  const taken: number[] = []
+  for (let round = 0; round < 4; round++) {
+    // Left by a process that is gone.
+    writeFileSync(join(dir, 'lock'), '999999999 1')
+    const at = Date.now() + 700
+    const children = Array.from({ length: 8 }, () =>
+      fork(process.argv[1], [], {
+        env: { ...process.env, NODIA_TEST_LOCK: join(dir, 'lock'), NODIA_TEST_AT: String(at) },
+        stdio: ['ignore', 'pipe', 'ignore', 'ipc']
+      })
+    )
+    const said = await Promise.all(
+      children.map(async (child) => {
+        let text = ''
+        child.stdout!.on('data', (chunk) => (text += chunk))
+        await once(child, 'close')
+        return text.trim()
+      })
+    )
+    assert.equal(said.filter(Boolean).length, 8)
+    taken.push(said.filter((word) => word === 'taken').length)
+  }
+  assert.deepEqual(taken, [1, 1, 1, 1])
 })
 
 test('typing at the computer takes a terminal back with its first word, and removing leaves nothing', async (t) => {

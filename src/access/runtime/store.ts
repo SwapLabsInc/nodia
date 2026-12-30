@@ -161,17 +161,32 @@ export function takeLock(path: string) {
   const file = openSync(temp, 'w', 0o600)
   writeSync(file, `${process.pid} ${startOf(process.pid)}`)
   closeSync(file)
-  try {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        linkSync(temp, path)
-        return true
-      } catch {
-        if (runningPid(path) !== undefined) return false
-        rmSync(path, { force: true })
-      }
+  const link = (to: string) => {
+    try {
+      linkSync(temp, to)
+      return true
+    } catch {
+      return false
     }
-    return false
+  }
+  // Two that find the same old lock must not both clear it: the second would clear the first one's
+  // new lock. So only one at a time clears, and it looks again before it does.
+  const clearing = path + '.clearing'
+  try {
+    if (link(path)) return true
+    if (runningPid(path) !== undefined) return false
+    if (!link(clearing)) {
+      if (runningPid(clearing) !== undefined) return false
+      rmSync(clearing, { force: true })
+      if (!link(clearing)) return false
+    }
+    try {
+      if (runningPid(path) !== undefined) return false
+      rmSync(path, { force: true })
+      return link(path)
+    } finally {
+      rmSync(clearing, { force: true })
+    }
   } finally {
     rmSync(temp, { force: true })
   }
