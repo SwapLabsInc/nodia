@@ -430,6 +430,7 @@ export async function luxorCloud() {
     lose: undefined as { call: string; from: number } | undefined
   }
   let made = 0
+  let closed = false
   const refuse = (error: string, message: string) => {
     throw Object.assign(new Error(message), { luxor: error })
   }
@@ -519,8 +520,11 @@ export async function luxorCloud() {
     for await (const chunk of request) text += chunk
     const { call, args } = JSON.parse(text) as { call: string; args: never[] }
     calls.push(call)
+    // A call that was kept waiting when the test ended does nothing any more: an address made
+    // then would listen for as long as the test's process lives.
     const held = async (when: () => boolean) => {
-      while (when()) await new Promise((resolve) => setTimeout(resolve, 50))
+      while (when() && !closed) await new Promise((resolve) => setTimeout(resolve, 50))
+      if (closed) refuse('UnavailableError', 'closed')
     }
     try {
       await held(() => settings.stall || settings.hold === call)
@@ -544,6 +548,7 @@ export async function luxorCloud() {
     // What the account holds right now: one line for each address.
     addresses: () => urls.map((u) => ({ slug: u.slug, session: u.session, port: u.port })),
     close() {
+      closed = true
       server.close()
       server.closeAllConnections()
       for (const url of urls) void url.stop()

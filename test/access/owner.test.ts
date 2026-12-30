@@ -877,6 +877,15 @@ describe('without a relay', { concurrency: 6 }, () => {
     stayed.phone = phone.me.key
     writeFileSync(file + '.test', JSON.stringify(records))
     renameSync(file + '.test', file)
+    // Gone for everybody, not only stopped.
+    await eventually(() => {
+      try {
+        process.kill(stayed.pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    })
     const told = /was let in, but this computer was interrupted before the phone was told/
     assert.match((await pc.nodia(['access', 'sync'])).stdout, told)
     assert.match((await pc.nodia(['devices'])).stdout, told)
@@ -1522,23 +1531,34 @@ describe('without a relay', { concurrency: 6 }, () => {
     assert.equal(ts.served().length, 1)
     // Taking the address away takes a while, and a pass comes along in the middle of it.
     ts.set({ hang: 'after' })
-    const resetting = pc.nodia(['access', 'reset', '--confirm'])
+    const reset = spawn(
+      process.execPath,
+      [process.env.NODIA_TEST_CLI!, 'access', 'reset', '--confirm'],
+      {
+        cwd: pc.home,
+        env: pc.env,
+        stdio: 'ignore'
+      }
+    )
+    const resetting = new Promise<number | null>((resolve) => reset.once('close', resolve))
     await eventually(() => !ts.served().length)
     ts.set({ hang: '' })
-    const before = readFileSync(join(pc.home, '.nodia', 'access', 'state.json'), 'utf8')
+    const access = join(pc.home, '.nodia', 'access')
+    const before = readFileSync(join(access, 'state.json'), 'utf8')
     let passed = false
     const passing = pc.nodia(['access', 'sync']).then((ran) => ((passed = true), ran))
-    // It does not begin: two and a half seconds on it has written nothing, signed nothing and
-    // not ended, where a pass with nothing in its way signs within one.
+    // The turn is the reset's, and stays it: two and a half seconds on the pass has not ended,
+    // and nothing was written or signed meanwhile.
     await new Promise((resolve) => setTimeout(resolve, 2500))
+    assert.equal(readFileSync(join(access, 'sync.lock'), 'utf8'), String(reset.pid))
     assert.equal(passed, false)
-    assert.equal(readFileSync(join(pc.home, '.nodia', 'access', 'state.json'), 'utf8'), before)
-    assert.equal((await resetting).code, 0)
+    assert.equal(readFileSync(join(access, 'state.json'), 'utf8'), before)
+    assert.equal(await resetting, 0)
     // The pass waited its turn and then found nothing to do. Nothing is served that nothing
     // remembers.
     assert.notEqual((await passing).code, 0)
     assert.deepEqual(ts.served(), [])
-    assert.equal(existsSync(join(pc.home, '.nodia', 'access', 'state.json')), false)
+    assert.equal(existsSync(join(access, 'state.json')), false)
   })
 
   test('a workspace made while a person is walked through pairing is not taken for deleted', async (t) => {
@@ -1716,7 +1736,9 @@ describe('without a relay', { concurrency: 6 }, () => {
       await pc.rpc({ method: 'access.pair.cancel', invitation })
       await pairing
     }
-    await Promise.all([busy(), named()])
+    // Both to their end, so that neither is left running when the other one fails.
+    for (const ended of await Promise.allSettled([busy(), named()]))
+      if (ended.status === 'rejected') throw ended.reason
   })
 
   test('one phone is let in at a time, and an undo takes back no more than its approval wrote', async (t) => {
@@ -1787,7 +1809,7 @@ describe('without a relay', { concurrency: 6 }, () => {
   })
 
   test('a reset waits for an address that pairing is making, and takes it along', async (t) => {
-    const { pc, cloud, machines } = await withCloud(t)
+    const { pc, cloud, machines, undo } = await withCloud(t)
     machines.add('cloud', 'a')
     // The provider takes the request for an address and does not begin with it yet.
     cloud.settings.hold = 'expose'
