@@ -80,6 +80,8 @@ export class LocalPeer {
   }
   close() {
     this.socket.end()
+    // The other end may be frozen and never hang up. That keeps nobody here from ending.
+    this.socket.unref()
   }
 }
 

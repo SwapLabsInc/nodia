@@ -10,7 +10,7 @@ import type { AccessRequest, AccessResult } from '../contract'
 import { decided } from './approval'
 import { askBroker, runBroker } from './broker'
 import { access, capabilities, startPairing, untold } from './index'
-import { forgetEverything, hasten, latest, sync } from './publish'
+import { forgetEverything, hasten, latest, revoke, sync } from './publish'
 import { kindOf, serving } from './reach'
 import {
   change,
@@ -127,12 +127,21 @@ async function pair(args: string[]) {
         throw new Error('Pairing cancelled.')
       }
       const attach = !values['list-only']
-      const { replication } = await call({
-        method: 'access.pair.approve',
-        invitation,
-        verification,
-        scopes: attach ? ['inventory', 'attach'] : ['inventory'],
-        acceptShellAccess: attach ? true : undefined
+      const approve = () =>
+        call({
+          method: 'access.pair.approve',
+          invitation,
+          verification,
+          scopes: attach ? ['inventory', 'attach'] : ['inventory'],
+          acceptShellAccess: attach ? true : undefined
+        })
+      // Another phone may be on its way in, which has been waited for already. Once more is enough.
+      const { replication } = await approve().catch(async (error: unknown) => {
+        const { state } = await call({ method: 'access.pair.status', invitation })
+        if (state !== 'verify') throw error
+        stdout.write((error instanceof Error ? error.message : 'That took too long.') + '\n')
+        await wait(5000)
+        return approve()
       })
       finished = true
       stdout.write('Paired.\n')
@@ -241,6 +250,15 @@ async function manage(args: string[]) {
           'This forgets every phone and creates a new network. Pass --confirm, then pair again.'
         )
       if (configured()) {
+        // First every phone is revoked, and every workspace that can be reached hears of it. What
+        // follows can fail half way or leave something behind, and then no phone uses it.
+        try {
+          const paired = read().devices
+          for (const { key } of paired) await revoke(key)
+          if (paired.length) await sync({ force: true })
+        } catch {
+          // Records that cannot be read are what a reset is for.
+        }
         // A reset forgets what there is to take away, so this is the last chance to do it.
         const left = await forgetEverything(
           (invitation) => askBroker(invitation, { do: 'cancel' }),

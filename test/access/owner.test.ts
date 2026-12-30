@@ -291,6 +291,15 @@ async function relayed4(t: TestContext) {
   const after = await refresh(t, kept, keptPhone, before.view.revision + 1)
   assert.equal(after.view.routes.length, 2)
   assert.equal(after.view.rows.length, 2)
+
+  // A reset forgets this phone, and does not leave it a shell in workspaces that run on.
+  const [way] = relayed(after.view.routes).slice(-1)
+  const node = after.view.rows[0].node!
+  const last = await new Phone(kept).connect({ url, ticket: way.ticket }, node)
+  const reset = await pc.nodia(['access', 'reset', '--confirm'])
+  assert.equal(reset.code, 0, reset.stderr)
+  await last.channel.closed
+  await assert.rejects(new Phone(kept).connect({ url, ticket: way.ticket }, node), code('revoked'))
 }
 
 async function relayed5(t: TestContext) {
@@ -508,7 +517,10 @@ describe('through a relay', { concurrency: 4 }, () => {
   test('one pairing before any workspace exists also covers the ones created later', relayed1)
   test('two phones race for one invitation, and the winner survives a lost reply', relayed2)
   test('a typed code pairs too, and a phone cannot search for a number that matches', relayed3)
-  test('a revocation is pending until every workspace has confirmed it', relayed4)
+  test(
+    'a revocation is pending until every workspace has confirmed it, and a reset ends the rest',
+    relayed4
+  )
   test(
     'destroying, recreating and failing to list never merge or lose the wrong workspace',
     relayed5
