@@ -271,8 +271,10 @@ test(
     const w = await world(t, { hosts: ['checkout-api', 'billing-worker'] })
     const [a, b] = w.hosts
     const { page } = await w.phone()
+    // Every row also names an address of its own where nothing listens, so opening falls back.
+    const dead = `http://127.0.0.1:${await freePort()}/`
     await w.pair(page, async (r) => {
-      const s = await w.snapshot(r)
+      const s = await w.snapshot(r, w.hosts, { change: (row) => ({ ...row, direct: [dead] }) })
       for (const host of w.hosts) await deliver(host.guest, host.target, s)
       return s
     })
