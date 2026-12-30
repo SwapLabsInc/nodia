@@ -30,7 +30,7 @@ type Call = { method: string; params: Record<string, unknown> }
 // A workspace that is nothing but a script. It holds a key that the owner's list names, answers at
 // a relay as a workspace does, and says about the chat whatever a test tells it to. `old` is one
 // from before there was a chat: it does not know the question.
-async function world(t: TestContext, options: { scopes?: Scope[]; old?: boolean } = {}) {
+async function world(t: TestContext, options: { old?: boolean } = {}) {
   const site = await serveApp({ relay: null })
   t.after(site.close)
   const relay = await startRelay({ origins: [site.origin] })
@@ -40,7 +40,8 @@ async function world(t: TestContext, options: { scopes?: Scope[]; old?: boolean 
   const net = await network([url])
   const node = { ...(await actor()), target: targetOf(1), label: 'checkout-api' }
   const calls: Call[] = []
-  const open = new Set<Channel<'runtime'>>()
+  // Every connection that is open, with what it was asked.
+  const open = new Map<Channel<'runtime'>, Set<string>>()
   const say = {
     page: pages.idle as ChatPage,
     callers: ['inventory', 'attach'] as Scope[],
@@ -66,31 +67,35 @@ async function world(t: TestContext, options: { scopes?: Scope[]; old?: boolean 
           'chat.stop': () => ({})
         })
   }
-  const handlers = Object.fromEntries(
-    Object.entries(script).map(([method, usual]) => [
-      method,
-      (params: never) => {
-        calls.push({ method, params })
-        return (say.on[method] ?? usual)(params)
-      }
-    ])
-  ) as Handlers<'runtime'>
+  const handlers = (served: Set<string>) =>
+    Object.fromEntries(
+      Object.entries(script).map(([method, usual]) => [
+        method,
+        (params: never) => {
+          served.add(method)
+          calls.push({ method, params })
+          return (say.on[method] ?? usual)(params)
+        }
+      ])
+    ) as Handlers<'runtime'>
   const link = await connectRelay({
     url,
     identity: node.me,
     ticket: await net.ticket(node.me.key, 'node'),
-    incoming: (pipe) =>
+    incoming: (pipe) => {
+      const served = new Set<string>()
       void accept<'runtime'>(pipe, node.me, () => ({
         welcome: { software: 'test' },
         callers: () => say.callers,
-        handlers
+        handlers: handlers(served)
       })).then(
         (channel) => {
-          open.add(channel)
+          open.set(channel, served)
           void channel.closed.then(() => open.delete(channel))
         },
         () => {}
       )
+    }
   })
   t.after(() => link.close())
   const profile = join(scratch(), 'profile')
@@ -99,29 +104,31 @@ async function world(t: TestContext, options: { scopes?: Scope[]; old?: boolean 
   t.after(() => phone.context.close().catch(() => {}))
   const { page } = phone
   await pairAt(page, { app: site.origin, meet: url, net }, (device) =>
-    net.snapshot(1, { devices: [{ ...device, scopes: options.scopes }], nodes: [node] })
+    net.snapshot(1, { devices: [device], nodes: [node] })
   )
   return {
     ...phone,
     say,
     calls,
     asked: (method: string) => calls.filter((call) => call.method === method),
+    // How many connections that were asked this are still open.
+    held: (method: string) => [...open.values()].filter((served) => served.has(method)).length,
     // Something changed, which is all that a workspace ever says about it.
     changed: () => {
-      for (const channel of open) channel.emit({ event: 'chat.changed', ...target(info) })
+      for (const channel of open.keys()) channel.emit({ event: 'chat.changed', ...target(info) })
     },
     // What a phone hears when it loses its access to the terminal and stays connected.
     detached: () => {
       const gone = { event: 'terminal.detached', ...target(info), reason: 'access' } as const
-      for (const channel of open) channel.emit(gone)
+      for (const channel of open.keys()) channel.emit(gone)
     },
     // Every connection is lost at once, as when a phone goes through a tunnel.
     drop: () => {
-      for (const channel of open) channel.close()
+      for (const channel of open.keys()) channel.close()
     },
     show: async (next: ChatPage, sign: string | RegExp) => {
       say.page = next
-      for (const channel of open) channel.emit({ event: 'chat.changed', ...target(info) })
+      for (const channel of open.keys()) channel.emit({ event: 'chat.changed', ...target(info) })
       await page.getByText(sign).first().waitFor()
     },
     enter: () => page.getByRole('button', { name: 'Open checkout-api' }).click()
@@ -150,6 +157,10 @@ const button = (page: Page, name: string, disabled = false) =>
   page.getByRole('button', { name, exact: true, disabled })
 const gone = (page: Page, text: string | RegExp) =>
   eventually(async () => (await page.getByText(text).count()) === 0)
+const middle = (box: { x: number; y: number; width: number; height: number } | null) => ({
+  x: Math.round(box!.x + box!.width / 2),
+  y: Math.round(box!.y + box!.height / 2)
+})
 // Everything this origin keeps: its records, and whatever else a page can put away.
 const stored = (page: Page) =>
   page.evaluate(async () => {
@@ -184,6 +195,10 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     // The chat is fetched when somebody opens one, and the terminal is not fetched for it.
     assert.equal((await scripts()).length, before + 1)
     await shotBoth(page, 'chat-starting')
+    // An agent that takes this long to start may be asking something first, which the terminal shows.
+    assert.equal(await button(page, 'Open terminal').count(), 0)
+    await button(page, 'Open terminal').waitFor()
+    await shot(page, 'chat-starting-slow-light')
     const states: [keyof typeof pages, string | RegExp][] = [
       ['empty', 'Nothing asked yet.'],
       ['idle', 'The cookie is renewed'],
@@ -193,7 +208,7 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       ['tooLong', /too long to show whole/],
       ['helper', /A helper of Claude/],
       ['question', 'Which database should the tests use?'],
-      ['plan', 'Approve'],
+      ['plan', 'Keep planning'],
       ['halted', /was stopped on the computer/],
       ['lost', 'Earlier messages'],
       ['stopped', /has stopped/],
@@ -204,11 +219,22 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       await settled(page)
       await shotBoth(page, 'chat-' + name)
     }
-    // The narrowest screen, text twice the size, more contrast, and the phone's own few colours.
+    // A session that has finished may not name its conversation any more. What was read stays.
+    const reads = w.asked('chat.read').length
+    w.say.page = { ...pages.ended, chat: undefined, revision: 0, entries: [] }
+    w.changed()
+    await eventually(() => w.asked('chat.read').length > reads)
+    await page.waitForTimeout(200)
+    assert.equal(await page.getByText('The cookie is renewed').count(), 1)
+    // The narrowest screen, lying down, as little room as an open keyboard leaves, text twice the
+    // size, more contrast, and the phone's own few colours. The two buttons of a request are in
+    // sight in all of them, under each other where the text is large.
     await w.show(distinct(pages.permission), 'Allow once')
     await settled(page)
     for (const [suffix, width, height, text] of [
       ['-320', 320, 700, ''],
+      ['-landscape', 844, 390, ''],
+      ['-keyboard', 390, 420, ''],
       ['-large', 390, 844, '200%'],
       ['-320-large', 320, 700, '200%'],
       ['', 390, 844, '']
@@ -216,6 +242,12 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       await page.setViewportSize({ width, height })
       await page.evaluate((size) => (document.documentElement.style.fontSize = size), text)
       await page.waitForTimeout(150)
+      const [no, yes] = [
+        (await button(page, 'Deny').boundingBox())!,
+        (await button(page, 'Allow once').boundingBox())!
+      ]
+      assert.ok(no.y >= 0 && yes.y + yes.height <= height, 'in sight' + suffix)
+      assert.equal(no.y < yes.y, text !== '', 'under each other' + suffix)
       if (suffix) await shotBoth(page, 'chat-permission' + suffix)
     }
     await page.emulateMedia({ contrast: 'more' })
@@ -256,7 +288,7 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     ]
     for (const [name, sign] of none) {
       await w.show(pages[name], sign)
-      await shotBoth(page, 'chat-none-' + name)
+      await shot(page, 'chat-none-' + name + '-light')
     }
     await button(page, 'Open terminal').click()
     await pressed(page, 'Terminal')
@@ -279,7 +311,9 @@ describe('the chat of a session', { concurrency: 3 }, () => {
           said(3, 'W'.repeat(5000) + ' https://evil.example/' + 'a'.repeat(900)),
           said(4, Array.from({ length: 1000 }, (_, i) => `- ${i}`).join('\n')),
           said(5, '```html\n' + evil + '\n```\n' + hidden),
-          { ...said(6, ''), kind: 'tool', name: evil.slice(0, 80), title: evil, detail: true }
+          { ...said(6, ''), kind: 'tool', name: evil.slice(0, 80), title: evil, detail: true },
+          said(7, '```sh said on the fence\nls\n``` and after it'),
+          said(8, '`'.repeat(16_000))
         ]
       },
       { title: evil, body: hidden + '\n' + 'x'.repeat(3000), tool: '<b>Bash</b>' }
@@ -298,6 +332,9 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       '.chat a, .chat img, .chat script, .chat b, .chat iframe, .chat [onerror], .chat [href]'
     assert.equal(await page.locator(made).count(), 0)
     assert.equal(await page.locator('.said li').count(), 1000)
+    // Whatever stands on the lines of a code fence is part of the message, and is shown.
+    for (const kept of ['sh said on the fence', 'and after it'])
+      assert.equal(await page.locator('.said', { hasText: kept }).count(), 1, kept)
     assert.deepEqual(w.problems, [])
     await shotBoth(page, 'chat-hostile')
     await page.setViewportSize({ width: 320, height: 700 })
@@ -357,65 +394,73 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       [1, 1]
     )
 
-    // Another conversation than before starts over. Its older entries come as a page of their own,
-    // and what such a page says about the revision is not remembered.
+    // Another conversation than before starts over. A change to the oldest entry that is loaded
+    // is taken. Its older entries come as a page of their own, and what such a page says about
+    // the revision is not remembered.
+    const run = (from: number, to: number, word: string) =>
+      Array.from({ length: to - from + 1 }, (_, i) => said(from + i, `${word} ${from + i}`))
     w.say.on['chat.read'] = ({ chat: about, before, after }) => ({
       ...pages.lost,
       chat: other,
-      revision: before ? 999 : about === other && after === 20 ? 21 : 20,
+      revision: before ? 999 : about !== other ? 20 : Math.min(after + 1, 23),
       earlier: !before,
       entries: before
-        ? [said(9, 'From before')]
+        ? run(1, 10, 'Older')
         : about !== other
-          ? [said(11, 'A new beginning', 'person')]
+          ? run(11, 60, 'Entry')
           : after === 20
-            ? [said(12, 'And what came then')]
-            : []
+            ? [{ ...said(11, 'Entry 11, as it was changed'), revision: 21 }, said(61, 'Entry 61')]
+            : after === 21
+              ? [said(62, 'And what came then')]
+              : after === 22
+                ? [said(63, 'Last of all')]
+                : []
     })
     w.changed()
-    await page.getByText('A new beginning').waitFor()
+    await page.getByText('Entry 60').waitFor()
     assert.equal(await page.getByText('Eighth').count(), 0)
+    w.changed()
+    await page.getByText('Entry 61').waitFor()
+    const oldest = page.getByText('Entry 11, as it was changed')
+    assert.equal(await oldest.count(), 1)
+    // Whoever reads at the top stays there: when older entries come in above, and when new text
+    // arrives below. A button leads to the end.
+    const talk = page.locator('.talk')
+    await talk.evaluate((list) => list.scrollTo(0, 0))
+    const was = (await oldest.boundingBox())!.y
+    // Asked for while another read is under way, the older entries are fetched right after it.
+    const slow = Promise.withResolvers<void>()
+    const answer = w.say.on['chat.read']
+    w.say.on['chat.read'] = async (params) => (
+      params.before || (await slow.promise),
+      answer(params)
+    )
+    asked = reads().length
+    w.changed()
+    await eventually(() => reads().length === asked + 1)
     await button(page, 'Earlier messages').click()
-    await page.getByText('From before').waitFor()
-    await page.getByText('The chat begins here. What came before is in the terminal.').waitFor()
+    slow.resolve()
+    await page.getByText('Older 1', { exact: true }).waitFor({ state: 'attached' })
     assert.deepEqual(reads().at(-1)!.params, { ...target(info), v: 1, chat: other, before: 11 })
-    w.changed()
-    await page.getByText('And what came then').waitFor()
+    assert.equal(await page.getByText('And what came then').count(), 1)
+    assert.ok(Math.abs((await oldest.boundingBox())!.y - was) < 3)
     await shot(page, 'chat-earlier-light')
-
-    // New text does not pull the list away from somebody who has scrolled up to read.
-    const long = Array.from({ length: 80 }, (_, i) => `Line ${i}`).join('\n\n')
-    w.say.on['chat.read'] = ({ after }) => ({
-      ...pages.working,
-      chat: other,
-      revision: 30,
-      entries: after < 30 ? [said(13, long)] : []
-    })
+    const at = await talk.evaluate((list) => list.scrollTop)
     w.changed()
-    await page.getByText('Line 79').waitFor()
-    const talkAt = () => page.locator('.talk').evaluate((list) => list.scrollTop)
-    await page.locator('.talk').evaluate((list) => list.scrollTo(0, 200))
-    await button(page, 'Newest messages').waitFor()
-    w.say.on['chat.read'] = ({ after }) => ({
-      ...pages.working,
-      chat: other,
-      revision: 31,
-      entries: after < 31 ? [said(14, 'Said while somebody was reading')] : []
-    })
-    w.changed()
-    await page.getByText('Said while somebody was reading').waitFor({ state: 'attached' })
-    assert.equal(await talkAt(), 200)
+    await page.getByText('Last of all').waitFor({ state: 'attached' })
+    assert.equal(await talk.evaluate((list) => list.scrollTop), at)
+    await talk.evaluate((list) => list.scrollTo(0, 0))
+    await page.getByText('The chat begins here. What came before is in the terminal.').waitFor()
     await shot(page, 'chat-scrolled-up-light')
     await button(page, 'Newest messages').click()
-    await page.getByText('Said while somebody was reading').waitFor()
-    assert.ok((await talkAt()) > 200)
+    await page.getByText('Last of all').waitFor()
 
     // A phone that loses its access to the terminal and stays connected is told so, and nothing
     // else. What was shown goes with the access.
     w.say.callers = ['inventory']
     w.detached()
     await page.getByText('This phone may only see the list now.').waitFor()
-    assert.equal(await page.getByText('A new beginning').count(), 0)
+    assert.equal(await page.getByText('Entry 60').count(), 0)
     await shotBoth(page, 'chat-refused')
   })
 
@@ -429,6 +474,8 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await w.enter()
     await page.getByText('The cookie is renewed').waitFor()
     await button(page, 'Send', true).waitFor()
+    // A browser would keep what is written in the field with its session, on disk.
+    assert.equal(await box.getAttribute('autocomplete'), 'off')
     await box.fill('Does it still fail?')
     await button(page, 'Send').click()
     await eventually(() => sent().length === 1)
@@ -438,6 +485,16 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await box.fill('  /clear')
     await page.getByText('What begins with / or ! only works in the terminal.').waitFor()
     await button(page, 'Send', true).waitFor()
+    // The button that sent becomes the one that stops. A second tap of the same finger was meant
+    // for what it was, and stops nothing.
+    await w.show(pages.working, 'Working…')
+    await box.fill('Run them twice')
+    const spot = middle(await button(page, 'Send').boundingBox())
+    await page.touchscreen.tap(spot.x, spot.y)
+    await page.waitForTimeout(120)
+    await page.touchscreen.tap(spot.x, spot.y)
+    await page.waitForTimeout(600)
+    assert.deepEqual([sent().length, w.asked('chat.stop').length], [2, 0])
 
     // The reply is lost with the connection. It may have arrived, so it is shown and not repeated.
     w.say.on['chat.send'] = () => (w.drop(), new Promise(() => {}))
@@ -448,13 +505,18 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await eventually(() => w.asked('chat.read').length > reads)
     await button(page, 'Send again').waitFor()
     await page.waitForTimeout(500)
-    assert.equal(sent().length, 2)
+    assert.equal(sent().length, 3)
     await shotBoth(page, 'chat-unconfirmed')
+    // It is still there after a look at the terminal.
+    await button(page, 'Terminal').click()
+    await pressed(page, 'Terminal')
+    await button(page, 'Chat').click()
+    await unconfirmed.waitFor()
     // Only a person sends it again, and then under the name it had: it cannot become two.
     delete w.say.on['chat.send']
     await button(page, 'Send again').click()
-    await eventually(() => sent().length === 3)
-    assert.equal(sent()[2].params.send, sent()[1].params.send)
+    await eventually(() => sent().length === 4)
+    assert.equal(sent()[3].params.send, sent()[2].params.send)
     await gone(page, 'This may not have arrived. Look before you send it again.')
 
     // A refusal is an answer. The words go back to where they were written.
@@ -479,9 +541,25 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     }
     await w.show(pages.working, 'Working…')
     await button(page, 'Send').click()
+    await button(page, 'Take back').waitFor()
+    // Nothing more can be sent while one waits, so the button stops whatever is written.
+    await box.fill('Something else')
+    await button(page, 'Stop').waitFor()
+    await box.fill('')
     await button(page, 'Take back').click()
     await has('And once more')
     await gone(page, 'Take back')
+    // Taken back, and the reply is lost with the connection. Gone from the next page, it is shown
+    // as not confirmed, and whoever wants to write it another way gets it back.
+    const taken = w.say.on['chat.unsend']
+    w.say.on['chat.unsend'] = () => ((w.say.page = pages.working), w.drop(), new Promise(() => {}))
+    await button(page, 'Send').click()
+    await button(page, 'Take back').click()
+    await unconfirmed.waitFor()
+    assert.equal(await box.inputValue(), '')
+    await button(page, 'Edit').click()
+    await has('And once more')
+    w.say.on['chat.unsend'] = taken
     // Stopped at the computer while it waited, or cleared away with its conversation: nobody says
     // whether it went out, so it is shown as not confirmed and never put back as if it had not.
     for (const next of [pages.halted, { ...pages.empty, chat: other }]) {
@@ -491,9 +569,9 @@ describe('the chat of a session', { concurrency: 3 }, () => {
       w.changed()
       await unconfirmed.waitFor()
       assert.equal(await box.inputValue(), '')
-      await button(page, 'Discard').click()
+      await button(page, 'Edit').click()
       await w.show(pages.working, 'Working…')
-      await box.fill('And once more')
+      await has('And once more')
     }
     // The same when the workspace answers that it does not know: only a clear no gives it back.
     w.say.on['chat.send'] = () => {
@@ -502,7 +580,7 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await button(page, 'Send').click()
     await unconfirmed.waitFor()
     assert.equal(await box.inputValue(), '')
-    await button(page, 'Discard').click()
+    await button(page, 'Edit').click()
 
     // One button: with nothing written it stops this turn, and what waited for its end comes back.
     await box.fill('')
@@ -560,13 +638,24 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await w.show(numbered('A long one', { body: lines }), 'A long one')
     await settled(page)
     await button(page, 'Allow once', true).waitFor()
-    await page.getByText('There is more below. Scroll to the end before you answer.').waitFor()
+    await page.getByText('There is more below. Scroll to the end before you allow it.').waitFor()
+    // What the agent says about it stands under it as the agent's words, and is no heading.
+    await page.getByText('Claude says: A long one').waitFor()
+    assert.equal(await page.locator('.ask :is(h1, h2, h3, strong, b)').count(), 0)
     await shotBoth(page, 'chat-permission-long')
     await page.locator('.ask-body').evaluate((body) => body.scrollTo(0, body.scrollHeight))
     await allow.click()
     await eventually(() => answers().length === 1)
     assert.deepEqual(answers()[0].params.answer, { is: 'allow' })
     assert.equal(answers()[0].params.ask, w.say.page.ask!.ask)
+    // It has its answer from here: its buttons stay off, and nothing is said about who gave it.
+    await page.waitForTimeout(300)
+    await button(page, 'Allow once', true).waitFor()
+    await w.show(pages.working, 'Working…')
+    assert.equal(await page.getByText('Answered on the computer').count(), 0)
+    // One that goes away while its turn goes on was answered at the computer.
+    await w.show(numbered('Answered there'), 'Answered there')
+    await w.show(pages.working, 'Answered on the computer')
 
     // Somebody at the computer was quicker.
     w.say.on['chat.answer'] = () => {
@@ -579,12 +668,12 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     delete w.say.on['chat.answer']
 
     // The request changes while the finger is on its way down. The tap was meant for the one
-    // before, so it answers neither.
+    // before, so it answers neither. What was said about the one before goes with it.
     const [one, two] = [numbered('The first request'), numbered('The second request')]
     await w.show(one, 'The first request')
+    assert.equal(await page.getByText('Answered on the computer').count(), 0)
     await settled(page)
-    const box = (await allow.boundingBox())!
-    const at = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) }
+    const at = middle(await allow.boundingBox())
     const old = (await allow.elementHandle())!
     const cdp = await page.context().newCDPSession(page)
     const asked = answers().length
@@ -605,15 +694,32 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     await eventually(() => answers().length === asked + 1)
     assert.equal(answers().at(-1)!.params.ask, w.say.page.ask!.ask)
 
+    // A request that arrives under a sheet has been seen by nobody. Its moment begins when the
+    // sheet is gone, and a tap that closes the sheet and comes again answers nothing.
+    await button(page, 'More').click()
+    await page.getByRole('dialog').waitFor()
+    await w.show(numbered('Arrived under a sheet'), 'Arrived under a sheet')
+    await page.waitForTimeout(700)
+    await page.keyboard.press('Escape')
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    await page.touchscreen.tap(at.x, at.y)
+    await page.waitForTimeout(700)
+    assert.equal(answers().length, asked + 1)
+    await page.touchscreen.tap(at.x, at.y)
+    await eventually(() => answers().length === asked + 2)
+
     await w.show(distinct(pages.question), 'Which database should the tests use?')
     await settled(page)
     await button(page, 'Answer', true).waitFor()
     await page.getByRole('radio', { name: /Postgres/ }).check()
     await button(page, 'Answer').click()
-    await w.show(distinct(pages.plan), 'Keep planning')
+    // A plan is shown as it was written, with whatever stands on the lines of a code fence.
+    const plan = '1. Read the logs\n```sh && rm -rf ~\nls\n``` and then delete them'
+    await w.show(distinct(pages.plan, { body: plan }), 'Keep planning')
+    assert.equal(await page.locator('.ask-body').innerText(), plan)
     await settled(page)
     await button(page, 'Keep planning').click()
-    await eventually(() => answers().length === asked + 3)
+    await eventually(() => answers().length === asked + 4)
     assert.deepEqual(
       answers()
         .slice(-2)
@@ -636,15 +742,39 @@ describe('the chat of a session', { concurrency: 3 }, () => {
     assert.deepEqual(w.problems, [])
   })
 
-  test('a phone that may only see the list asks for no conversation', { skip }, async (t) => {
-    const w = await world(t, { scopes: ['inventory'] })
-    await button(w.page, 'About checkout-api').click()
-    await w.page.getByText('This phone can see the list only.').waitFor()
-    assert.equal(await button(w.page, 'Open').count(), 0)
-    await w.page.waitForTimeout(500)
-    assert.deepEqual(
-      w.calls.filter(({ method }) => method !== 'directory.fetch'),
-      []
-    )
+  test('leaving a view leaves no connection behind', { skip }, async (t) => {
+    const w = await world(t)
+    const { page } = w
+    // Left during the first read, before anybody has answered it.
+    const held = Promise.withResolvers<void>()
+    w.say.on['chat.read'] = async () => (await held.promise, w.say.page)
+    await w.enter()
+    await eventually(() => w.held('chat.read') === 1)
+    await button(page, 'Back').click()
+    await eventually(() => w.held('chat.read') === 0)
+    held.resolve()
+    delete w.say.on['chat.read']
+    // Left for the terminal while it follows the conversation.
+    await w.enter()
+    await page.getByText('The cookie is renewed').waitFor()
+    assert.equal(w.held('chat.read'), 1)
+    const attach = Promise.withResolvers<void>()
+    const attached = { cursor: 0, gap: false, info, leaseUntil: Date.now() + 300_000 }
+    w.say.on['terminal.attach'] = async () => (await attach.promise, attached)
+    await button(page, 'Terminal').click()
+    await eventually(() => w.held('terminal.attach') === 1 && w.held('chat.read') === 0)
+    // The terminal left while it is still being attached: its connection goes, and what it hears
+    // afterwards is not said under the chat.
+    await button(page, 'Chat').click()
+    await page.getByText('The cookie is renewed').waitFor()
+    attach.resolve()
+    await eventually(() => w.held('terminal.attach') === 0)
+    await page.waitForTimeout(300)
+    assert.equal(await page.getByText('Someone else is typing on another device.').count(), 0)
+    // And the terminal left for the list.
+    await button(page, 'Terminal').click()
+    await eventually(() => w.held('terminal.attach') === 1)
+    await button(page, 'Back').click()
+    await eventually(() => w.held('terminal.attach') === 0)
   })
 })
